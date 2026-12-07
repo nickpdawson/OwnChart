@@ -14,7 +14,7 @@ infra/demo_data/sample_patient.json
 ## What ships in this repo
 
 `sample_patient.json` — **Avery T. Walker** (DOB 1972-04-18, female,
-synthetic). A hand-curated 68-resource FHIR R4 bundle covering a
+synthetic). A hand-curated 71-resource FHIR R4 bundle covering a
 five-year primary-care story:
 
 - **12 encounters** at Memorial Family Medicine, 2019 → 2026 (annual
@@ -23,8 +23,10 @@ five-year primary-care story:
   hypertension (2024-05-12).
 - **2 prescriptions**: Lisinopril 10 mg started 2024-06-03 after the
   HTN diagnosis; Cholecalciferol 2000 IU started 2023-02-08.
-- **11 immunizations**: 3 COVID-19 mRNA doses (March / April /
-  November 2021), 7 annual flu shots (2019-2025), 1 Tdap (2023).
+- **14 immunizations**: 3 COVID-19 mRNA doses (March / April /
+  November 2021), 7 annual flu shots (2019-2025), 1 Tdap (2023), and
+  three pharmacy-reported doses: 2 Shingrix (November 2022, March 2023)
+  and a 2024-2025 COVID-19 dose (October 2024).
 - **12 BP readings**: pre-Rx baseline 118/76 → creep to 150/94 →
   post-Rx normalization to 124/78.
 - **9 HR readings** + **14 nights of sleep duration** (May 2026).
@@ -35,6 +37,12 @@ The bundle supports the canonical demo questions:
 - "What changed around starting lisinopril?"
 - "How has my sleep looked recently?"
 - "What does my record say about blood pressure?"
+
+`api/ownchart/tests/fixtures/avery_walker_cvs_vaccination_history.pdf` is
+a synthetic pharmacy "Vaccination History" PDF for the same persona, built
+by `generate_cvs_fixture.py` next to it. Nine of its eleven rows match bundle
+doses on vaccine group and date; a 2025 COVID-19 dose and a 2018 Hepatitis A
+dose exist only in the PDF. Import and dedup tests use it.
 
 Avery Walker is not a real person. The address (100 Demo Lane,
 Demoville, CA 94000), phone (555-0100), and email (demo@ownchart.me)

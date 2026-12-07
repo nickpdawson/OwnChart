@@ -943,6 +943,102 @@
     },
     {
       "resource": {
+        "resourceType": "Immunization",
+        "id": "imm-zoster-1",
+        "status": "completed",
+        "vaccineCode": {
+          "text": "Shingrix (zoster recombinant), dose 1",
+          "coding": [
+            {
+              "system": "http://hl7.org/fhir/sid/cvx",
+              "code": "187",
+              "display": "zoster recombinant"
+            }
+          ]
+        },
+        "patient": {
+          "reference": "Patient/patient-avery-walker-demo"
+        },
+        "occurrenceDateTime": "2022-11-03T11:00:00-07:00",
+        "primarySource": false,
+        "reportOrigin": {
+          "coding": [
+            {
+              "system": "http://terminology.hl7.org/CodeSystem/immunization-origin",
+              "code": "record",
+              "display": "Written Record"
+            }
+          ],
+          "text": "Pharmacy record"
+        }
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Immunization",
+        "id": "imm-zoster-2",
+        "status": "completed",
+        "vaccineCode": {
+          "text": "Shingrix (zoster recombinant), dose 2",
+          "coding": [
+            {
+              "system": "http://hl7.org/fhir/sid/cvx",
+              "code": "187",
+              "display": "zoster recombinant"
+            }
+          ]
+        },
+        "patient": {
+          "reference": "Patient/patient-avery-walker-demo"
+        },
+        "occurrenceDateTime": "2023-03-07T11:00:00-08:00",
+        "primarySource": false,
+        "reportOrigin": {
+          "coding": [
+            {
+              "system": "http://terminology.hl7.org/CodeSystem/immunization-origin",
+              "code": "record",
+              "display": "Written Record"
+            }
+          ],
+          "text": "Pharmacy record"
+        }
+      }
+    },
+    {
+      "resource": {
+        "resourceType": "Immunization",
+        "id": "imm-covid-2024",
+        "status": "completed",
+        "vaccineCode": {
+          "text": "COVID-19 mRNA vaccine, 2024-2025 formula",
+          "coding": [
+            {
+              "system": "http://hl7.org/fhir/sid/cvx",
+              "code": "309",
+              "display": "COVID-19, mRNA, LNP-S, PF, tris-sucrose, 30 mcg/0.3 mL"
+            }
+          ]
+        },
+        "patient": {
+          "reference": "Patient/patient-avery-walker-demo"
+        },
+        "occurrenceDateTime": "2024-10-02T11:00:00-07:00",
+        "primarySource": false,
+        "reportOrigin": {
+          "coding": [
+            {
+              "system": "http://terminology.hl7.org/CodeSystem/immunization-origin",
+              "code": "record",
+              "display": "Written Record"
+            }
+          ],
+          "text": "Pharmacy record"
+        }
+      }
+    },
+    {
+      "resource": {
         "resourceType": "Observation",
         "id": "bp-2019",
         "status": "final",
