@@ -439,9 +439,9 @@ def test_runner_filename_map_includes_pictal_json():
 def test_runner_dispatches_pictal_json_branch():
     import inspect
     from ownchart.exports import runner
-    src = inspect.getsource(runner.run_export_job)
+    src = inspect.getsource(runner._text_chunks)
     assert 'file_type == "pictal_json"' in src
-    assert "pictal_health_json_mapper(snapshot)" in src
+    assert "iter_pictal_health_json(snapshot)" in src
 
 
 # ---------------------------------------------------------------------------

@@ -96,24 +96,26 @@ def test_export_subject_type_is_pinned():
 
 
 def test_routes_use_the_five_user_initiated_audit_event_types():
-    """Static check: the routes module references the FIVE
-    user-initiated audit event-type constants. EXPORT_EXPIRED is
-    intentionally NOT here — it's system-initiated and emitted by
-    the TTL purge worker (see test_purge_emits_export_expired_*
+    """Static check: the five lifecycle audit event types of a
+    user-requested export are each emitted somewhere. Since #26 the
+    request, download and delete events come from the routes module and
+    the completed/failed events from the export worker job.
+    EXPORT_EXPIRED is intentionally NOT here — it's system-initiated and
+    emitted by the TTL purge worker (see test_purge_emits_export_expired_*
     below)."""
     from ownchart.routes import exports as exports_routes
+    from ownchart.workers import export_job
     src = inspect.getsource(exports_routes)
-    user_initiated = (
-        "EXPORT_REQUESTED",
-        "EXPORT_COMPLETED",
-        "EXPORT_FAILED",
-        "EXPORT_DOWNLOADED",
-        "EXPORT_DELETED",
-    )
-    for const_name in user_initiated:
+    worker_src = inspect.getsource(export_job)
+    for const_name in ("EXPORT_REQUESTED", "EXPORT_DOWNLOADED", "EXPORT_DELETED"):
         assert const_name in src, (
             f"routes module never references {const_name}"
         )
+    for const_name in ("EXPORT_COMPLETED", "EXPORT_FAILED"):
+        assert const_name in worker_src, (
+            f"export worker never references {const_name}"
+        )
+    assert "EXPORT_EXPIRED" not in worker_src
     # And the system-attributed EXPORT_EXPIRED stays OUT of the
     # routes module — purges run from the worker, not from a user
     # request.
@@ -490,31 +492,33 @@ def test_create_export_stamps_record_id_on_new_job():
 
 
 def test_runner_sets_expires_at_via_compute_export_expiry():
-    """The runner uses compute_export_expiry — not a hard-coded
+    """The export worker uses compute_export_expiry — not a hard-coded
     timedelta — so the TTL constant in expiry.py is the single
     source of truth."""
-    from ownchart.exports.runner import run_export_job
-    src = inspect.getsource(run_export_job)
+    from ownchart.workers.export_job import _run_claimed
+    src = inspect.getsource(_run_claimed)
     assert "compute_export_expiry" in src
     assert "job.expires_at" in src
 
 
-def test_runner_re_raises_on_failure_so_route_can_audit_failed():
-    """On runner exception, the route emits EXPORT_FAILED. The
-    runner must re-raise after transitioning the job to ``failed``."""
-    from ownchart.exports.runner import run_export_job
-    src = inspect.getsource(run_export_job)
-    assert "raise" in src
+def test_worker_marks_failed_and_audits_on_failure():
+    """On a render failure the worker transitions the job to
+    ``failed`` and emits EXPORT_FAILED (the route no longer runs the
+    export, #26)."""
+    from ownchart.workers import export_job
+    src = inspect.getsource(export_job)
     assert 'job.status = "failed"' in src
     assert 'job.status = "completed"' in src
+    assert "EXPORT_FAILED" in inspect.getsource(export_job._mark_failed)
 
 
-def test_runner_is_idempotent_on_already_terminal_job():
-    """Re-running a completed/failed job is a no-op — protects
-    against an arq retry of a job whose first run succeeded."""
-    from ownchart.exports.runner import run_export_job
-    src = inspect.getsource(run_export_job)
-    assert 'job.status in ("completed", "failed")' in src
+def test_worker_is_idempotent_on_already_terminal_job():
+    """Only a ``pending`` job is claimed: re-running a completed/failed
+    job is a no-op — protects against an arq retry of a job whose first
+    run succeeded."""
+    from ownchart.workers.export_job import run_export
+    src = inspect.getsource(run_export)
+    assert 'job.status != "pending"' in src
 
 
 # ---------------------------------------------------------------------------
@@ -538,7 +542,7 @@ def test_delete_route_soft_deletes_via_update():
     from ownchart.routes.exports import delete_export
     src = inspect.getsource(delete_export)
     assert "update(ExportJob)" in src
-    assert "deleted_at=now" in src
+    assert '"deleted_at": now' in src
     # And on-disk files are removed up-front so the user-visible
     # delete is honored immediately.
     assert "delete_job_files_on_disk" in src

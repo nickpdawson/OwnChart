@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from arq import cron
+from arq import cron, func
 from arq.connections import RedisSettings
 from sqlalchemy import select
 
@@ -210,6 +210,12 @@ async def extract_pages_task(ctx: dict[str, Any], job_id: str) -> dict[str, Any]
 
 
 from .auto_export_job import process_auto_export_push  # noqa: E402
+from .export_job import (  # noqa: E402
+    EXPORT_JOB_TIMEOUT_SECONDS,
+    reenqueue_stranded_exports,
+    run_export,
+    sweep_stale_exports_cron,
+)
 from .pdf_render_job import (  # noqa: E402
     reenqueue_stranded_pdf_renders,
     render_pdf_source,
@@ -266,8 +272,9 @@ async def _reenqueue_stranded_jobs(ctx: dict[str, Any]) -> None:
 
 
 async def _on_startup(ctx: dict[str, Any]) -> None:
-    """Recover work a previous worker left half done: vision jobs, then
-    PDF renders (#21). One failing must not skip the other."""
+    """Recover work a previous worker left half done: vision jobs, PDF
+    renders (#21), then exports (#26). One failing must not skip the
+    others."""
     try:
         await _reenqueue_stranded_jobs(ctx)
     except Exception as e:  # noqa: BLE001
@@ -276,6 +283,10 @@ async def _on_startup(ctx: dict[str, Any]) -> None:
         await reenqueue_stranded_pdf_renders(ctx)
     except Exception as e:  # noqa: BLE001
         log.warning("pdf_render_recovery_crashed", error_type=type(e).__name__)
+    try:
+        await reenqueue_stranded_exports(ctx)
+    except Exception as e:  # noqa: BLE001
+        log.warning("export_recovery_crashed", error_type=type(e).__name__)
 
 
 async def process_personal_photo(ctx: dict[str, Any], source_id: str) -> dict[str, Any]:
@@ -556,6 +567,8 @@ class WorkerSettings:
         process_personal_photo,
         sync_google_calendar_source,
         render_pdf_source,
+        # #26: exports get their own, shorter timeout than the 4 h default.
+        func(run_export, timeout=EXPORT_JOB_TIMEOUT_SECONDS),
     ]
     # HIGH-6: run the export purge at the top of every hour. `cron` with
     # only `minute` set fires once per hour (arq matches any hour/day).
@@ -571,6 +584,8 @@ class WorkerSettings:
         # #21: requeue PDF renders whose enqueue was lost or whose api-side
         # fallback died, without waiting for a worker restart.
         cron(sweep_stale_pdf_renders_cron, minute={5, 20, 35, 50}, run_at_startup=False),
+        # #26: same for exports, offset from the PDF sweep.
+        cron(sweep_stale_exports_cron, minute={10, 25, 40, 55}, run_at_startup=False),
     ]
     on_startup = _on_startup
     max_jobs = 2  # one extraction is plenty heavy; cap concurrency

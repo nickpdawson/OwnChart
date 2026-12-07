@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from collections.abc import Iterator
 from datetime import date, datetime
 
 from .snapshot import ExportSnapshot
@@ -91,15 +92,22 @@ def canonical_ownchart_json_mapper(snapshot: ExportSnapshot) -> bytes:
 
     Pure function — same input always produces byte-identical output.
     """
+    return "".join(iter_canonical_ownchart_json(snapshot)).encode("utf-8")
+
+
+def iter_canonical_ownchart_json(snapshot: ExportSnapshot) -> Iterator[str]:
+    """Same text as ``canonical_ownchart_json_mapper``, yielded in pieces
+    so the export runner can count bytes and stop at the size cap before
+    the whole document exists in memory (#26)."""
     data = snapshot.model_dump(mode="json")
     data["disclaimer"] = EXPORT_DISCLAIMER
-    return json.dumps(
-        data,
+    encoder = json.JSONEncoder(
         indent=2,
         sort_keys=True,
         ensure_ascii=False,
         default=_json_default,
-    ).encode("utf-8")
+    )
+    yield from encoder.iterencode(data)
 
 
 # ---------------------------------------------------------------------------
@@ -141,6 +149,19 @@ def _wrap_for_txt(
 
 def human_readable_txt_mapper(snapshot: ExportSnapshot) -> bytes:
     """Render a snapshot as a sectioned, human-readable text file.
+
+    See ``_txt_lines`` for the layout."""
+    return "".join(iter_human_readable_txt(snapshot)).encode("utf-8")
+
+
+def iter_human_readable_txt(snapshot: ExportSnapshot) -> Iterator[str]:
+    """``human_readable_txt_mapper`` one line at a time (#26)."""
+    for line in _txt_lines(snapshot):
+        yield line + "\n"
+
+
+def _txt_lines(snapshot: ExportSnapshot) -> list[str]:
+    """Lines of the human-readable text export, without newlines.
 
     The skeleton emits a useful-but-minimal layout — enough to be
     legible printed or emailed. Mapper expansion (per-fact-type
@@ -258,7 +279,7 @@ def human_readable_txt_mapper(snapshot: ExportSnapshot) -> bytes:
         lines.append("  (none)")
     lines.append("")
 
-    return ("\n".join(lines) + "\n").encode("utf-8")
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -530,6 +551,11 @@ def pictal_health_json_mapper(snapshot: ExportSnapshot) -> bytes:
     See module docstring for the design contract. Pure: same snapshot
     in → byte-identical JSON out.
     """
+    return "".join(iter_pictal_health_json(snapshot)).encode("utf-8")
+
+
+def iter_pictal_health_json(snapshot: ExportSnapshot) -> Iterator[str]:
+    """``pictal_health_json_mapper`` in pieces (#26)."""
     sections: dict[str, list[dict]] = {k: [] for k in _PICTAL_SECTIONS}
 
     for f in snapshot.facts:
@@ -558,9 +584,5 @@ def pictal_health_json_mapper(snapshot: ExportSnapshot) -> bytes:
         "patient": _pictal_patient(snapshot.record),
         **out_sections,
     }
-    return json.dumps(
-        payload,
-        indent=2,
-        sort_keys=True,
-        ensure_ascii=False,
-    ).encode("utf-8")
+    encoder = json.JSONEncoder(indent=2, sort_keys=True, ensure_ascii=False)
+    yield from encoder.iterencode(payload)

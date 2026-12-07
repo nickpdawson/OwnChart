@@ -14,55 +14,76 @@ PM revised Group-C: owner/caregiver only on writes; viewer can list
 + download (their own record's exports). The role split mirrors
 Slice 3's calendar split.
 
-The skeleton runs the export INLINE from the POST handler — a real
-arq enqueue lands in M03 wiring. The runner function signature is
-already arq-serializable (db session + job_id), so this is a
-one-line swap when scheduling is wired.
+POST stores the job as ``pending`` and hands it to the ``run_export``
+arq job (#26); the snapshot and files are built off the request path,
+under the ``export_max_bytes`` cap. Each record may have at most
+MAX_IN_FLIGHT_PER_RECORD exports pending or running at once.
 
-Five audit events emitted across the lifecycle:
-  POST /api/exports               → EXPORT_REQUESTED (always)
-                                    + EXPORT_COMPLETED or
-                                    EXPORT_FAILED (on inline run)
+Audit events across the lifecycle:
+  POST /api/exports               → EXPORT_REQUESTED
+  worker (workers/export_job.py)  → EXPORT_COMPLETED or EXPORT_FAILED
   GET  /api/exports/{id}/download → EXPORT_DOWNLOADED
   DELETE /api/exports/{id}        → EXPORT_DELETED
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.auth_context import AuthContext, require_role
 from ..core.config import get_settings
 from ..core.db import get_session
+from ..core.demo_session import apply_demo_session_scope, demo_session_matches
 from ..exports import (
-    EXPORT_COMPLETED,
     EXPORT_DELETED,
     EXPORT_DOWNLOADED,
-    EXPORT_FAILED,
     EXPORT_REQUESTED,
 )
+from ..exports import job_state
 from ..exports.audit import EXPORT_SUBJECT_TYPE
 from ..exports.runner import (
     delete_job_files_on_disk,
     resolve_file_path_for_download,
-    run_export_job,
 )
 from ..models.audit_event import AuditEvent
 from ..models.export_file import ExportFile
-from ..models.export_job import REQUESTED_FORMATS, ExportJob
+from ..models.export_job import ExportJob
+from ..workers.export_job import (
+    CANCELLED,
+    EXPORT_JOB_TIMEOUT_SECONDS,
+    enqueue_export,
+    run_export,
+)
 
 router = APIRouter()
 log = logging.getLogger("ownchart.routes.exports")
+
+# Pending + running exports allowed per record (per visitor in demo
+# mode). Each one holds a snapshot in memory and up to export_max_bytes
+# on disk; two covers "one running, one queued behind it".
+MAX_IN_FLIGHT_PER_RECORD = 2
+# POST waits this long for a small export to finish so the response can
+# carry the files, as it did when exports ran inline. The wait is an
+# await on the job, not work on the event loop.
+INLINE_WAIT_SECONDS = 2.0
+_POLL_SECONDS = 0.1
+# Namespace for the per-record advisory lock that serializes the
+# in-flight count check with the insert.
+_EXPORT_LOCK_NAMESPACE = 0x0E5C
+# Strong references to in-process fallback runs (Redis down); the event
+# loop only keeps weak ones.
+_fallback_tasks: set[asyncio.Task[Any]] = set()
 
 
 # ---------------------------------------------------------------------------
@@ -117,6 +138,15 @@ class ExportJobOut(BaseModel):
     # "From the last 90 days, clinical + body signals" next to each
     # job. None for pre-Section-D rows.
     filters: dict | None = None
+    # #26 progress. stage: queued | snapshot | rendering | completed |
+    # failed. items_* count files; bytes_written is the total on disk.
+    stage: str | None = None
+    progress_pct: int = 0
+    items_done: int = 0
+    items_total: int | None = None
+    bytes_written: int | None = None
+    error_code: str | None = None
+    max_bytes: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -126,6 +156,12 @@ class ExportJobOut(BaseModel):
 def _job_to_out(
     job: ExportJob, files: list[ExportFile],
 ) -> ExportJobOut:
+    state = job_state.run_state(job.filters)
+    stage = state.get("stage")
+    if stage is None:
+        # Rows from before #26 carry no run state.
+        stage = {"pending": job_state.STAGE_QUEUED}.get(job.status, job.status)
+    items_total = state.get("items_total")
     return ExportJobOut(
         id=str(job.id),
         requested_format=job.requested_format,
@@ -145,8 +181,101 @@ def _job_to_out(
             )
             for f in files
         ],
-        filters=job.filters,
+        filters=job_state.user_filters(job.filters),
+        stage=stage,
+        progress_pct=job_state.progress_pct(job.status, state),
+        items_done=int(state.get("items_done") or 0),
+        items_total=int(items_total) if items_total is not None else None,
+        bytes_written=(
+            int(state["bytes_written"]) if state.get("bytes_written") is not None else None
+        ),
+        error_code=state.get("error_code"),
+        max_bytes=int(get_settings().export_max_bytes),
     )
+
+
+def _visible(job: ExportJob, request: Request) -> bool:
+    """Demo mode: each visitor of the shared demo account sees only the
+    exports they requested. Always True outside demo mode."""
+    return demo_session_matches(job_state.run_state(job.filters), request)
+
+
+async def _lock_record_exports(db: AsyncSession, record_id: uuid.UUID) -> None:
+    """Serialize export creation per record so two concurrent POSTs
+    cannot both pass the in-flight check. Released at commit. No-op on
+    non-Postgres backends (the test fakes)."""
+    try:
+        dialect_name = db.get_bind().dialect.name
+    except Exception:  # noqa: BLE001 — test fakes have no bind
+        return
+    if dialect_name != "postgresql":
+        return
+    await db.execute(
+        text("SELECT pg_advisory_xact_lock(:ns, hashtext(:rid))"),
+        {"ns": _EXPORT_LOCK_NAMESPACE, "rid": str(record_id)},
+    )
+
+
+async def _in_flight_count(
+    db: AsyncSession, record_id: uuid.UUID, request: Request,
+) -> int:
+    jobs = (await db.execute(
+        select(ExportJob)
+        .where(ExportJob.person_record_id == record_id)
+        .where(ExportJob.status.in_(("pending", "running")))
+        .where(ExportJob.deleted_at.is_(None))
+    )).scalars().all()
+    return sum(1 for j in jobs if _visible(j, request))
+
+
+def _start_fallback(job_id: str) -> asyncio.Task[Any]:
+    # Same time limit arq applies in the worker, so a stuck in-process
+    # run is cancelled (and hands the row back) rather than left for
+    # the sweep to race.
+    task = asyncio.create_task(
+        asyncio.wait_for(run_export({}, job_id), timeout=EXPORT_JOB_TIMEOUT_SECONDS)
+    )
+    _fallback_tasks.add(task)
+    task.add_done_callback(_fallback_tasks.discard)
+    return task
+
+
+async def _schedule(job_id: str) -> asyncio.Task[Any] | None:
+    """Queue the job for the worker. If Redis is down, run it in this
+    process as a task; the job keeps rendering in a thread either way,
+    and the worker's sweep requeues it if this process dies first.
+    Returns the fallback task, or None when queued."""
+    try:
+        await enqueue_export(job_id)
+        return None
+    except Exception as e:  # noqa: BLE001
+        log.warning(
+            "export_enqueue_failed",
+            extra={"export_job_id": job_id, "error_type": type(e).__name__},
+        )
+    return _start_fallback(job_id)
+
+
+async def _wait_briefly(
+    db: AsyncSession, job_id: uuid.UUID, task: asyncio.Task[Any] | None,
+) -> None:
+    """Give a small export up to INLINE_WAIT_SECONDS to finish. Never
+    cancels the job: a timeout just means the client polls."""
+    if task is not None:
+        await asyncio.wait({task}, timeout=INLINE_WAIT_SECONDS)
+        return
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + INLINE_WAIT_SECONDS
+    while loop.time() < deadline:
+        status_now = (await db.execute(
+            select(ExportJob.status).where(ExportJob.id == job_id)
+        )).scalar_one_or_none()
+        # End the read transaction between polls. Commit, not rollback:
+        # rollback would expire the request's loaded rows.
+        await db.commit()
+        if status_now in ("completed", "failed", None):
+            return
+        await asyncio.sleep(_POLL_SECONDS)
 
 
 def _filters_to_jsonb(f: "ExportFilters") -> dict:
@@ -212,20 +341,40 @@ async def create_export(
 ) -> ExportJobOut:
     """Request a new export.
 
-    The skeleton runs the export INLINE — for any realistic dataset
-    this will block the HTTP request for a beat. M03 wiring swaps
-    in an arq enqueue + returns 202 with status=pending; the runner
-    function signature is already arq-serializable.
+    Stores the job as ``pending``, emits EXPORT_REQUESTED, commits, and
+    queues the ``run_export`` worker job. Returns 201 with the job; a
+    small export usually finishes within INLINE_WAIT_SECONDS and comes
+    back ``completed`` with its files, a larger one comes back
+    ``pending``/``running`` and the client polls GET /api/exports.
 
-    Three audit events emit per call:
-      EXPORT_REQUESTED  — always
-      EXPORT_COMPLETED — on successful inline run
-      EXPORT_FAILED    — on runner exception (runner re-raises;
-                          route catches, transitions job to failed,
-                          surfaces 500 with bounded detail)
+    429 when the record already has MAX_IN_FLIGHT_PER_RECORD exports
+    pending or running.
     """
+    # Ids are read up front: the handler ends transactions below, and
+    # ctx's ORM rows belong to this session.
+    record_id = ctx.active_record_id
+    user_id = ctx.user.id
+    await _lock_record_exports(db, record_id)
+    if await _in_flight_count(db, record_id, request) >= MAX_IN_FLIGHT_PER_RECORD:
+        # Releases the advisory lock; commit (unlike rollback) does not
+        # expire loaded rows, and nothing was written.
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": "export_in_progress",
+                "message": (
+                    "An export for this record is already in progress. "
+                    "Wait for it to finish, or delete it, then try again."
+                ),
+            },
+        )
+
     now = datetime.now(timezone.utc)
     filters_jsonb = _filters_to_jsonb(body.filters)
+    run_init = apply_demo_session_scope(
+        {"stage": job_state.STAGE_QUEUED, "attempts": 0}, request,
+    )
     job = ExportJob(
         id=uuid.uuid4(),
         person_record_id=ctx.active_record_id,
@@ -233,7 +382,7 @@ async def create_export(
         requested_at=now,
         requested_format=body.requested_format,
         status="pending",
-        filters=filters_jsonb,
+        filters={**filters_jsonb, job_state.RUN_KEY: run_init},
     )
     db.add(job)
     await db.flush()  # establish job.id
@@ -241,8 +390,8 @@ async def create_export(
     await _emit_audit(
         db,
         event_type=EXPORT_REQUESTED,
-        user_id=ctx.user.id,
-        person_record_id=ctx.active_record_id,
+        user_id=user_id,
+        person_record_id=record_id,
         subject_id=job.id,
         detail={
             "requested_format": body.requested_format,
@@ -250,58 +399,38 @@ async def create_export(
         },
         request=request,
     )
+    job_id = job.id
+    await db.commit()
 
-    settings = get_settings()
-    try:
-        await run_export_job(
-            db, job_id=job.id, data_dir=Path(settings.data_dir),
-        )
-    except Exception:  # noqa: BLE001
-        # The runner already transitioned the job to ``failed`` and
-        # set error_message before re-raising. Surface a clean 500
-        # with bounded detail (no PHI in the message).
-        await _emit_audit(
-            db,
-            event_type=EXPORT_FAILED,
-            user_id=ctx.user.id,
-            person_record_id=ctx.active_record_id,
-            subject_id=job.id,
-            detail={"status": "failed"},
-            request=request,
-        )
-        await db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Export failed; see job error_message",
-        )
+    # The row is committed before the job is queued, so the worker
+    # always finds it.
+    task = await _schedule(str(job_id))
+    await _wait_briefly(db, job_id, task)
 
-    await _emit_audit(
-        db,
-        event_type=EXPORT_COMPLETED,
-        user_id=ctx.user.id,
-        person_record_id=ctx.active_record_id,
-        subject_id=job.id,
-        detail={"requested_format": body.requested_format},
-        request=request,
-    )
-
-    # Reload with files for the response.
+    fresh = (await db.execute(
+        select(ExportJob)
+        .where(ExportJob.id == job_id)
+        .where(ExportJob.person_record_id == record_id)
+        .execution_options(populate_existing=True)
+    )).scalar_one()
     files = (await db.execute(
         select(ExportFile)
-        .where(ExportFile.export_job_id == job.id)
-        .where(ExportFile.person_record_id == ctx.active_record_id)
+        .where(ExportFile.export_job_id == job_id)
+        .where(ExportFile.person_record_id == record_id)
     )).scalars().all()
+    out = _job_to_out(fresh, list(files))
     await db.commit()
     log.info(
-        "export_completed",
+        "export_requested",
         extra={
-            "export_job_id": str(job.id),
+            "export_job_id": str(job_id),
             "requested_format": body.requested_format,
-            "person_record_id": str(ctx.active_record_id),
-            "file_count": len(files),
+            "person_record_id": str(record_id),
+            "status": out.status,
+            "queued": task is None,
         },
     )
-    return _job_to_out(job, list(files))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -310,17 +439,18 @@ async def create_export(
 
 @router.get("", response_model=list[ExportJobOut])
 async def list_exports(
+    request: Request,
     ctx: AuthContext = Depends(require_role("caregiver")),
     db: AsyncSession = Depends(get_session),
 ) -> list[ExportJobOut]:
     """List the active (non-deleted) exports for the active record,
     most-recent first."""
-    jobs = (await db.execute(
+    jobs = [j for j in (await db.execute(
         select(ExportJob)
         .where(ExportJob.person_record_id == ctx.active_record_id)
         .where(ExportJob.deleted_at.is_(None))
         .order_by(ExportJob.requested_at.desc())
-    )).scalars().all()
+    )).scalars().all() if _visible(j, request)]
     if not jobs:
         return []
     job_ids = [j.id for j in jobs]
@@ -342,6 +472,7 @@ async def list_exports(
 @router.get("/{export_id}", response_model=ExportJobOut)
 async def get_export(
     export_id: uuid.UUID,
+    request: Request,
     ctx: AuthContext = Depends(require_role("caregiver")),
     db: AsyncSession = Depends(get_session),
 ) -> ExportJobOut:
@@ -351,7 +482,7 @@ async def get_export(
         .where(ExportJob.person_record_id == ctx.active_record_id)
         .where(ExportJob.deleted_at.is_(None))
     )).scalar_one_or_none()
-    if job is None:
+    if job is None or not _visible(job, request):
         raise HTTPException(status.HTTP_404_NOT_FOUND)
     files = (await db.execute(
         select(ExportFile)
@@ -390,7 +521,7 @@ async def download_export(
         .where(ExportJob.person_record_id == ctx.active_record_id)
         .where(ExportJob.deleted_at.is_(None))
     )).scalar_one_or_none()
-    if job is None:
+    if job is None or not _visible(job, request):
         raise HTTPException(status.HTTP_404_NOT_FOUND)
     if job.status != "completed":
         raise HTTPException(
@@ -452,6 +583,8 @@ async def download_export(
         path=path,
         media_type=media_type,
         filename=filename_for_user,
+        # A full-record export must not sit in a browser or proxy cache.
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
     )
 
 
@@ -473,20 +606,39 @@ async def delete_export(
     from the UI and starts the on-disk cleanup. The audit row stays
     forever — it's append-only.
     """
+    # FOR UPDATE: the worker's completion step locks the same row, so a
+    # delete never overwrites a completion it did not see.
     job = (await db.execute(
         select(ExportJob)
         .where(ExportJob.id == export_id)
         .where(ExportJob.person_record_id == ctx.active_record_id)
         .where(ExportJob.deleted_at.is_(None))
+        .with_for_update()
     )).scalar_one_or_none()
-    if job is None:
+    if job is None or not _visible(job, request):
         raise HTTPException(status.HTTP_404_NOT_FOUND)
 
     now = datetime.now(timezone.utc)
+    values: dict[str, Any] = {"deleted_at": now, "updated_at": now}
+    if job.status in ("pending", "running"):
+        # Stop an unfinished export: a pending one is never claimed, and
+        # a running one loses its claim, so the worker stops at its next
+        # checkpoint and removes anything it wrote after this point.
+        values.update(
+            status="failed",
+            failed_at=now,
+            error_message=CANCELLED,
+            filters=job_state.with_run_state(
+                job.filters,
+                stage=job_state.STAGE_FAILED,
+                error_code=CANCELLED,
+                claim=None,
+            ),
+        )
     await db.execute(
         update(ExportJob)
         .where(ExportJob.id == job.id)
-        .values(deleted_at=now, updated_at=now)
+        .values(**values)
     )
 
     # Clean the on-disk directory up-front so the file bytes are
