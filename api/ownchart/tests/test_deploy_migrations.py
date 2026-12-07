@@ -225,22 +225,15 @@ class DemoDeploy(Deploy):
         super().__init__(tmp_path)
         shutil.copy2(INFRA / "deploy-demo.sh", self.repo / "infra" / "deploy-demo.sh")
         (self.repo / "infra" / ".env.demo").write_text("POSTGRES_PASSWORD=demo\n")
-        # deploy-demo.sh rsyncs the whole tree; the "remote" only needs the
-        # smoke helper it runs after `up -d`.
-        _write_exec(
-            self.bin / "rsync",
-            "#!/usr/bin/env bash\n"
-            'mkdir -p "$FAKE_REMOTE_DIR/infra"\n'
-            'cp "$FAKE_REPO/infra/post-deploy-smoke.sh" "$FAKE_REMOTE_DIR/infra/"\n',
-        )
+        self.commit("add deploy-demo.sh")
         _write_exec(self.bin / "docker", DOCKER_SHIM)
         # The demo script hands data dirs to uid 1000; the test user may not be it.
         _write_exec(self.bin / "chown", "#!/usr/bin/env bash\nexit 0\n")
 
-    def run_demo(self, **env: str) -> subprocess.CompletedProcess[str]:
+    def run_demo(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
         assert BASH is not None
         return subprocess.run(  # noqa: S603 - fixed script path, shimmed PATH
-            [BASH, str(self.repo / "infra" / "deploy-demo.sh")],
+            [BASH, str(self.repo / "infra" / "deploy-demo.sh"), *args],
             env={
                 "PATH": f"{self.bin}:/usr/bin:/bin",
                 "HOME": str(self.repo),

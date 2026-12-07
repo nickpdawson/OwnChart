@@ -7,7 +7,8 @@ ssh, rsync, curl, sleep and docker. The ssh shim runs the "remote" command local
 directory, so the remote half of the deploy is exercised too.
 
 No network, no docker, no real deploy target: the scripts are copied into
-a throwaway repo so a developer's infra/deploy.env is never sourced.
+a throwaway git repo (committed, so deploy.sh's clean-tree check passes)
+so a developer's infra/deploy.env is never sourced.
 """
 
 from __future__ import annotations
@@ -50,12 +51,34 @@ shift  # user@host
 exec bash -c "$*"
 """
 
-# rsync shim: the deploy only needs the helper scripts on the "remote".
+# rsync shim: copies the source (the staged git-archive tree, or a single
+# file) to the "remote" path, without --delete semantics. It records the
+# source dir in rsync_sources.log and its file list in rsync_tree.txt
+# (rsync_tree_dry.txt for -n). With REAL_RSYNC set it hands the same
+# arguments, minus the user@host: prefix, to a real rsync instead.
 RSYNC_SHIM = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$SHIM_LOG_DIR/rsync_argv.log"
-mkdir -p "$FAKE_REMOTE_DIR/infra"
-cp "$FAKE_REPO/infra/pre-deploy-backup.sh" "$FAKE_REPO/infra/post-deploy-smoke.sh" \
-  "$FAKE_REMOTE_DIR/infra/"
+dry=0
+for a in "$@"; do [[ "$a" == -n ]] && dry=1; done
+src="${@: -2:1}"
+dst="${@: -1}"
+dst="${dst#*:}"
+if [[ -d "$src" ]]; then
+  echo "$src" >> "$SHIM_LOG_DIR/rsync_sources.log"
+  suffix=""; [[ $dry == 1 ]] && suffix=_dry
+  find "${src%/}" -type f | sed "s|^${src%/}|.|" | LC_ALL=C sort \
+    > "$SHIM_LOG_DIR/rsync_tree${suffix}.txt"
+fi
+if [[ -n "${REAL_RSYNC:-}" ]]; then
+  exec "$REAL_RSYNC" "${@:1:$#-1}" "$dst"
+fi
+[[ $dry == 1 ]] && exit 0
+if [[ -d "$src" ]]; then
+  mkdir -p "$dst"
+  cp -R "${src%/}/." "$dst"
+else
+  cp "$src" "$dst"
+fi
 """
 
 # curl shim for the post-deploy smoke. Healthy by default. Per-URL status
@@ -232,6 +255,42 @@ def _write_exec(path: Path, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+# Files a developer keeps in a real checkout that git ignores; the fixture
+# repo ignores the same ones so the clean-tree check passes.
+FIXTURE_GITIGNORE = (
+    "anthropic_dev_key.txt\n"
+    "/Working Docs/\n"
+    "/private/\n"
+    "infra/deploy.env\n"
+    "infra/.env\n"
+    "infra/.env.demo\n"
+    "infra/config.yaml\n"
+)
+
+
+def git(repo: Path, *args: str) -> str:
+    """Run git in the fixture repo, isolated from the developer's git config."""
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(repo),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "Deploy Test",
+        "GIT_AUTHOR_EMAIL": "deploy-test@example.invalid",
+        "GIT_COMMITTER_NAME": "Deploy Test",
+        "GIT_COMMITTER_EMAIL": "deploy-test@example.invalid",
+    }
+    r = subprocess.run(  # noqa: S603 - fixed git argv in a temp repo
+        ["git", "-C", str(repo), *args],  # noqa: S607
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    return r.stdout.strip()
+
+
 class Deploy:
     def __init__(self, tmp_path: Path) -> None:
         self.repo = tmp_path / "repo"
@@ -244,6 +303,9 @@ class Deploy:
         shutil.copy2(BACKUP_SH, self.repo / "infra" / "pre-deploy-backup.sh")
         shutil.copy2(SMOKE_SH, self.repo / "infra" / "post-deploy-smoke.sh")
         (self.repo / "anthropic_dev_key.txt").write_text(ANTHROPIC_KEY + "\n")
+        (self.repo / ".gitignore").write_text(FIXTURE_GITIGNORE)
+        git(self.repo, "init", "-q", "-b", "dev")
+        self.commit("fixture")
         (self.remote / "infra" / ".env").write_text(
             "POSTGRES_USER=ownchart\n"
             f"POSTGRES_PASSWORD={DB_PASSWORD}\n"
@@ -257,6 +319,11 @@ class Deploy:
         _write_exec(self.bin / "docker", DOCKER_SHIM)
         _write_exec(self.bin / "curl", CURL_SHIM)
         _write_exec(self.bin / "sleep", NOOP_SHIM)
+
+    def commit(self, message: str) -> str:
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", message)
+        return git(self.repo, "rev-parse", "HEAD")
 
     @property
     def backups(self) -> Path:
