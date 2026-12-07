@@ -72,9 +72,10 @@ def _row(
     equivalence_key: str | None = None,
     patient_marked: bool = False,
     codes: tuple[str, ...] = (),
+    fact_id: uuid.UUID | None = None,
 ) -> EventRow:
     return EventRow(
-        fact_id=uuid.uuid4(),
+        fact_id=fact_id or uuid.uuid4(),
         label=label,
         fact_type=fact_type,
         date_start=when,
@@ -221,13 +222,98 @@ def test_event_codes_reads_ccda_and_plain_shapes() -> None:
 def test_shared_equivalence_key_merges_different_wordings() -> None:
     day = datetime(2026, 8, 2, tzinfo=UTC)
     rows = [
-        _row("Appendectomy", day, equivalence_key="proc:44970|2026-08-02"),
+        _row("Appendectomy", day, equivalence_key="proc:44970|2026-08-02",
+             fact_id=_LOW_ID),
         _row("Laparoscopic appendectomy", day, source=SRC_B,
-             source_label="Hospital B FHIR", equivalence_key="proc:44970|2026-08-02"),
+             source_label="Hospital B FHIR", equivalence_key="proc:44970|2026-08-02",
+             fact_id=_HIGH_ID),
     ]
     events = consolidate_events(rows, NOW)
     assert len(events) == 1
-    assert events[0].other_labels in (["Laparoscopic appendectomy"], ["Appendectomy"])
+    assert events[0].label == "Appendectomy"
+    assert events[0].other_labels == ["Laparoscopic appendectomy"]
+
+
+_LOW_ID = uuid.UUID("00000000-0000-0000-0000-000000000000")
+_HIGH_ID = uuid.UUID("ffffffff-ffff-ffff-ffff-ffffffffffff")
+
+
+@pytest.mark.parametrize("encounter_first", [True, False])
+def test_procedure_leads_encounter_whatever_the_fact_ids(encounter_first: bool) -> None:
+    """Regression for #97: the lead was picked by random fact id on a tie."""
+    day = datetime(2026, 10, 3, 9, 0, tzinfo=UTC)
+    encounter = _row("Knee arthroscopy", day, fact_type="encounter", source=SRC_C,
+                     source_label="Scanned op note", fact_id=_LOW_ID)
+    procedure = _row("Knee arthroscopy", day, source=SRC_B,
+                     source_label="Hospital B FHIR", fact_id=_HIGH_ID)
+    rows = [encounter, procedure] if encounter_first else [procedure, encounter]
+    e = consolidate_events(rows, NOW)[0]
+    assert e.fact_id == str(_HIGH_ID)
+    assert e.fact_types == ["procedure", "encounter"]
+    assert e.fact_ids == [str(_HIGH_ID), str(_LOW_ID)]
+
+
+def test_fact_types_rank_clinical_then_unlisted_then_visit_then_relationship() -> None:
+    day = datetime(2026, 10, 3, tzinfo=UTC)
+    types = ["provider_relationship", "encounter", "some_future_type", "lab_result",
+             "condition"]
+    rows = [_row("Knee arthroscopy", day, fact_type=t, fact_id=uuid.UUID(int=i))
+            for i, t in enumerate(types)]
+    e = consolidate_events(rows, NOW)[0]
+    assert e.fact_types == ["condition", "lab_result", "some_future_type", "encounter",
+                            "provider_relationship"]
+
+
+def test_same_instant_events_keep_one_order_whatever_the_input_order() -> None:
+    day = datetime(2026, 10, 3, 9, tzinfo=UTC)
+    a = _row("Knee arthroscopy", day, fact_id=_LOW_ID)
+    b = _row("Skin biopsy", day, fact_id=_HIGH_ID)
+    first = [e.label for e in consolidate_events([a, b], NOW)]
+    second = [e.label for e in consolidate_events([b, a], NOW)]
+    assert first == second == ["Skin biopsy", "Knee arthroscopy"]
+
+
+def test_unlabelled_sources_with_equal_counts_sort_by_source_id() -> None:
+    day = datetime(2026, 10, 3, tzinfo=UTC)
+    lo, hi = uuid.UUID(int=1), uuid.UUID(int=2)
+    rows = [
+        _row("Knee arthroscopy", day, source=hi, source_label=None),
+        _row("Knee arthroscopy", day, source=lo, source_label=None),
+    ]
+    e = consolidate_events(rows, NOW)[0]
+    assert [s.source_id for s in e.sources] == [str(lo), str(hi)]
+
+
+def test_same_fact_type_ties_fall_back_to_fact_id() -> None:
+    day = datetime(2026, 10, 3, tzinfo=UTC)
+    rows = [
+        _row("Knee arthroscopy", day, source=SRC_B, fact_id=_HIGH_ID),
+        _row("Knee arthroscopy", day, fact_id=_LOW_ID),
+    ]
+    assert consolidate_events(rows, NOW)[0].fact_id == str(_LOW_ID)
+
+
+def test_patient_correction_outranks_fact_type() -> None:
+    day = datetime(2026, 10, 3, tzinfo=UTC)
+    rows = [
+        _row("Knee arthroscopy", day, fact_id=_LOW_ID),
+        _row("Knee arthroscopy", day, fact_type="encounter", label_corrected=True,
+             fact_id=_HIGH_ID),
+    ]
+    e = consolidate_events(rows, NOW)[0]
+    assert e.fact_id == str(_HIGH_ID)
+    assert e.fact_types == ["encounter", "procedure"]
+
+
+def test_stronger_date_outranks_fact_type() -> None:
+    day = datetime(2026, 10, 3, tzinfo=UTC)
+    rows = [
+        _row("Knee arthroscopy", day, provenance="issued_approximate", fact_id=_LOW_ID),
+        _row("Knee arthroscopy", day, fact_type="encounter", fact_id=_HIGH_ID),
+    ]
+    e = consolidate_events(rows, NOW)[0]
+    assert e.fact_id == str(_HIGH_ID)
+    assert e.date_status == "occurred"
 
 
 def test_patient_correction_leads_the_card() -> None:
