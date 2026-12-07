@@ -6,11 +6,16 @@
 # No backup step: the demo database holds synthetic data only.
 #
 # Usage:
-#   bash infra/deploy-demo.sh             # full deploy of HEAD
+#   bash infra/deploy-demo.sh             # full deploy of the local main branch
 #   bash infra/deploy-demo.sh --ref <ref> # full deploy of a branch, tag or SHA
 #   bash infra/deploy-demo.sh --dry-run   # show what rsync would change, then stop
 #   bash infra/deploy-demo.sh --logs      # tail remote logs
 #   bash infra/deploy-demo.sh --down      # stop remote stack
+#
+# The public demo runs what has been released, so with no --ref the deploy
+# ships refs/heads/main, whatever branch is checked out. Running it from
+# dev does not ship dev. Fetch and fast-forward local main first; the
+# script does not talk to origin.
 #
 # What gets shipped: `git archive <sha>` of the resolved ref, unpacked into
 # a temp dir and rsynced from there, plus the local infra/.env.demo by
@@ -28,13 +33,15 @@
 #
 # Requires: infra/.env.demo and infra/deploy.env on the LOCAL host
 # (both gitignored). See infra/.env.demo.example and
-# infra/deploy.env.example for the shape.
+# infra/deploy.env.example for the shape. Exported variables work in
+# place of infra/deploy.env. The demo host comes only from
+# OWNCHART_DEMO_USER + OWNCHART_DEMO_HOST (+ optional OWNCHART_DEMO_DIR,
+# default /opt/ownchart-demo; on a new host it must already exist or be
+# writable by OWNCHART_DEMO_USER). OWNCHART_DEPLOY_* is never read
+# here, so a half-set demo block cannot borrow the personal host or dir.
 
 set -euo pipefail
 
-# Reuse the same deploy.env layout as production. The demo deploy
-# uses the OWNCHART_DEMO_HOST var (falls back to OWNCHART_DEPLOY_HOST
-# so a single-host setup doesn't need a separate file).
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ -f "${REPO_ROOT}/infra/deploy.env" ]]; then
   # shellcheck disable=SC1091
@@ -47,7 +54,7 @@ usage() {
 
 MODE=deploy
 DRY_RUN=0
-REF=HEAD
+REF=main
 REF_GIVEN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -75,9 +82,12 @@ if [[ ! "$REF" =~ $ref_re ]]; then
   exit 2
 fi
 
-REMOTE_USER="${OWNCHART_DEMO_USER:-${OWNCHART_DEPLOY_USER:-}}"
-REMOTE_HOST="${OWNCHART_DEMO_HOST:-${OWNCHART_DEPLOY_HOST:-}}"
-REMOTE_DIR="${OWNCHART_DEMO_DIR:-${OWNCHART_DEPLOY_DIR:-/home/${REMOTE_USER}/ownchart-demo}}"
+REMOTE_USER="${OWNCHART_DEMO_USER:-}"
+REMOTE_HOST="${OWNCHART_DEMO_HOST:-}"
+# Default matches where the live demo runs (DEVOPS.md: discovery
+# /opt/ownchart-demo); a different dir would start a second stack under
+# the same compose project name on an empty data-demo.
+REMOTE_DIR="${OWNCHART_DEMO_DIR:-/opt/ownchart-demo}"
 PROJECT_NAME="ownchart-demo"
 COMPOSE_FILE="infra/docker-compose.demo.yml"
 ENV_FILE="infra/.env.demo"
@@ -90,8 +100,18 @@ SMOKE_API_PORT=9981
 SMOKE_WEB_PORT=9988
 
 if [[ -z "$REMOTE_USER" || -z "$REMOTE_HOST" ]]; then
-  echo "Set OWNCHART_DEMO_HOST + OWNCHART_DEMO_USER (or the OWNCHART_DEPLOY_* equivalents)." >&2
+  echo "Set both OWNCHART_DEMO_USER and OWNCHART_DEMO_HOST (OWNCHART_DEPLOY_* is not used for the demo)." >&2
   echo "Put them in infra/deploy.env or export before running." >&2
+  exit 1
+fi
+# Same rules as deploy.sh: no leading '-' (ssh option injection), no
+# user@ or :path smuggled into the host.
+if [[ ! "$REMOTE_USER" =~ ^[A-Za-z_][A-Za-z0-9._-]*$ ]]; then
+  echo "OWNCHART_DEMO_USER is not a valid user name (got '${REMOTE_USER}')" >&2
+  exit 1
+fi
+if [[ ! "$REMOTE_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]]; then
+  echo "OWNCHART_DEMO_HOST is not a valid host name (got '${REMOTE_HOST}')" >&2
   exit 1
 fi
 
@@ -150,9 +170,22 @@ if [[ "$MODE" == deploy ]]; then
     printf '%s\n' "$dirty" | head -n 20 >&2
     exit 1
   fi
-  DEPLOY_SHA="$(git -C "$REPO_ROOT" rev-parse --verify --quiet "${REF}^{commit}" || true)"
+  # "main" (the default, or --ref main) names the branch outright: a bare
+  # "main" would resolve a tag called main ahead of the branch, and
+  # DEPLOYED.json would still say "main".
+  if [[ "$REF" == main ]]; then
+    resolve="refs/heads/main"
+  else
+    resolve="$REF"
+  fi
+  DEPLOY_SHA="$(git -C "$REPO_ROOT" rev-parse --verify --quiet "${resolve}^{commit}" || true)"
   if [[ ! "$DEPLOY_SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
-    echo "--ref '${REF}' does not resolve to a commit." >&2
+    if [[ $REF_GIVEN -eq 1 ]]; then
+      echo "--ref '${REF}' does not resolve to a commit." >&2
+    else
+      echo "No local main branch. The demo deploys main by default; create it" >&2
+      echo "(git fetch origin && git branch main origin/main) or pass --ref <git-ref>." >&2
+    fi
     exit 1
   fi
   if [[ ! -f "infra/.env.demo" ]]; then

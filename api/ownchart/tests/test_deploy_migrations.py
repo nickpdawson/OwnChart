@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 import yaml
 
-from ownchart.tests.test_deploy_backup import BASH, DOCKER_SHIM, Deploy, _write_exec
+from ownchart.tests.test_deploy_backup import BASH, DOCKER_SHIM, Deploy, _write_exec, git
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 INFRA = REPO_ROOT / "infra"
@@ -28,7 +28,8 @@ COMPOSE_FILES = ["docker-compose.yml", "docker-compose.demo.yml"]
 
 def _load(name: str) -> dict[str, Any]:
     with (INFRA / name).open() as f:
-        return yaml.safe_load(f)
+        data: dict[str, Any] = yaml.safe_load(f)
+    return data
 
 
 def _command_text(service: dict[str, Any]) -> str:
@@ -226,25 +227,39 @@ class DemoDeploy(Deploy):
         shutil.copy2(INFRA / "deploy-demo.sh", self.repo / "infra" / "deploy-demo.sh")
         (self.repo / "infra" / ".env.demo").write_text("POSTGRES_PASSWORD=demo\n")
         self.commit("add deploy-demo.sh")
+        # deploy-demo.sh ships local main by default (ownchart#94); the
+        # fixture repo works on dev, so main starts at the same commit.
+        git(self.repo, "branch", "main")
         _write_exec(self.bin / "docker", DOCKER_SHIM)
         # The demo script hands data dirs to uid 1000; the test user may not be it.
         _write_exec(self.bin / "chown", "#!/usr/bin/env bash\nexit 0\n")
 
-    def run_demo(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
-        assert BASH is not None
+    def run_demo(
+        self, *args: str, unset: str = "", bash: str = "", **env: str
+    ) -> subprocess.CompletedProcess[str]:
+        """Run deploy-demo.sh.
+
+        `unset` is a space-separated list of default env vars to drop; `bash`
+        picks the shell. Both are str so callers can still pass **dict[str, str].
+        """
+        shell = bash or BASH
+        assert shell is not None
+        full_env = {
+            "PATH": f"{self.bin}:/usr/bin:/bin",
+            "HOME": str(self.repo),
+            "OWNCHART_DEMO_USER": "deployer",
+            "OWNCHART_DEMO_HOST": "demo.invalid",
+            "OWNCHART_DEMO_DIR": str(self.remote),
+            "SHIM_LOG_DIR": str(self.logs),
+            "FAKE_REMOTE_DIR": str(self.remote),
+            "FAKE_REPO": str(self.repo),
+            **env,
+        }
+        for name in unset.split():
+            full_env.pop(name, None)
         return subprocess.run(  # noqa: S603 - fixed script path, shimmed PATH
-            [BASH, str(self.repo / "infra" / "deploy-demo.sh"), *args],
-            env={
-                "PATH": f"{self.bin}:/usr/bin:/bin",
-                "HOME": str(self.repo),
-                "OWNCHART_DEMO_USER": "deployer",
-                "OWNCHART_DEMO_HOST": "demo.invalid",
-                "OWNCHART_DEMO_DIR": str(self.remote),
-                "SHIM_LOG_DIR": str(self.logs),
-                "FAKE_REMOTE_DIR": str(self.remote),
-                "FAKE_REPO": str(self.repo),
-                **env,
-            },
+            [shell, str(self.repo / "infra" / "deploy-demo.sh"), *args],
+            env=full_env,
             capture_output=True,
             text=True,
             timeout=60,

@@ -1,10 +1,11 @@
 """Deploys ship a committed git ref, never the working tree (ownchart#15).
 
 deploy.sh and deploy-demo.sh refuse a dirty tree, resolve --ref (default
-HEAD) to a commit, `git archive` it into a temp staging dir, rsync from
-there, and write DEPLOYED.json (+ DEPLOY_HISTORY.jsonl) on the host after
-the rollout. These tests run the real scripts against the shims in
-test_deploy_backup.py, in a throwaway git repo.
+HEAD for deploy.sh, main for deploy-demo.sh) to a commit, `git archive` it
+into a temp staging dir, rsync from there, and write DEPLOYED.json
+(+ DEPLOY_HISTORY.jsonl) on the host after the rollout. These tests run the
+real scripts against the shims in test_deploy_backup.py, in a throwaway git
+repo.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import re
 import shutil
 import stat
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -52,8 +54,9 @@ class RefDeploy(Deploy):
     def shipped(self, dry: bool = False) -> list[str]:
         return self.log("rsync_tree_dry.txt" if dry else "rsync_tree.txt").splitlines()
 
-    def record(self) -> dict[str, str]:
-        return json.loads((self.remote / "DEPLOYED.json").read_text())
+    def record(self) -> dict[str, Any]:
+        rec: dict[str, Any] = json.loads((self.remote / "DEPLOYED.json").read_text())
+        return rec
 
     def staging_leftovers(self) -> list[Path]:
         return list(self.tmpdir.glob("ownchart-deploy.*"))
@@ -513,7 +516,7 @@ def demo(tmp_path: Path) -> DemoDeploy:
 def test_demo_ships_staged_tree_env_by_name_and_records(demo: DemoDeploy) -> None:
     r = demo.run_demo()
     assert r.returncode == 0, r.stderr
-    head = git(demo.repo, "rev-parse", "HEAD")
+    main = git(demo.repo, "rev-parse", "main")
     shipped = demo.log("rsync_tree.txt").splitlines()
     assert "./infra/deploy-demo.sh" in shipped
     for local_only in (
@@ -525,7 +528,7 @@ def test_demo_ships_staged_tree_env_by_name_and_records(demo: DemoDeploy) -> Non
         assert local_only not in shipped
     assert (demo.remote / "infra" / ".env.demo").read_text() == "POSTGRES_PASSWORD=demo\n"
     rec = json.loads((demo.remote / "DEPLOYED.json").read_text())
-    assert rec["sha"] == head and rec["ref"] == "HEAD" and rec["script"] == "deploy-demo.sh"
+    assert rec["sha"] == main and rec["ref"] == "main" and rec["script"] == "deploy-demo.sh"
     assert rec["images_built"] is True
 
 
