@@ -25,6 +25,11 @@
 #                image and major version infra/docker-compose.yml runs): the
 #                migration graph has exactly one head, `alembic upgrade head`
 #                runs clean from nothing, and `alembic current` ends on it.
+#                Then the live-Postgres race tests (test_pg_advisory_locks.py)
+#                run against that migrated database: concurrent first-owner
+#                bootstraps and last-admin removals, each in its own cloned
+#                database. They skip everywhere else (api-tests has no DB), so
+#                this step fails unless every one of them ran.
 #
 # --frozen / npm ci both fail loudly if a lockfile is missing or out of sync
 # with its manifest, which is the whole point of committing the lockfiles.
@@ -446,5 +451,37 @@ jobs:
           rev=$(printf '%s\n' "${current}" | awk 'NR == 1 {print $1}')
           if [ "${lines}" -ne 1 ] || [ "${rev}" != "${ALEMBIC_HEAD}" ]; then
             echo "::error::After upgrade, current is '${current}', expected ${ALEMBIC_HEAD}."
+            exit 1
+          fi
+
+      # ownchart#86. Runs only after the migration gates above, against the
+      # migrated, still-empty database (the tests clone it per test and drop
+      # the clones). Redis points at a closed port so the rate limiter falls
+      # back to in-process at once. `-rs` lists any skip and the grep fails
+      # the step on one, and the passed count must equal the collected count:
+      # a silently skipped or missing race test is a failed race test.
+      - name: Live-Postgres advisory-lock race tests
+        env:
+          OWNCHART_LIVE_PG_TESTS: "1"
+          OWNCHART_REDIS_URL: redis://127.0.0.1:1/0
+        run: |
+          set -euo pipefail
+          # Cookies in these tests are signed and checked in-process; a fresh
+          # random secret per run keeps a fixed one out of the repo.
+          OWNCHART_SESSION_SECRET=$(openssl rand -hex 32)
+          export OWNCHART_SESSION_SECRET
+          tests=ownchart/tests/test_pg_advisory_locks.py
+          collected=$(uv run --frozen pytest "${tests}" --collect-only -q -p no:cacheprovider \
+            | grep -c '::' || true)
+          uv run --frozen pytest "${tests}" -v -rs -p no:cacheprovider \
+            | tee "${RUNNER_TEMP}/pg-locks.txt"
+          if grep -Eq '(SKIPPED|[0-9]+ skipped)' "${RUNNER_TEMP}/pg-locks.txt"; then
+            echo "::error::Live-Postgres race tests were skipped."
+            exit 1
+          fi
+          # Every collected test passed, and there was at least one.
+          if [ "${collected}" -lt 1 ] \
+             || ! grep -Eq "^=+ ${collected} passed(,| in )" "${RUNNER_TEMP}/pg-locks.txt"; then
+            echo "::error::Expected ${collected} passed race tests."
             exit 1
           fi

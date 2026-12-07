@@ -1,0 +1,647 @@
+"""Live-Postgres races for the first-owner bootstrap and last-admin locks (ownchart#86).
+
+``test_setup_token_bootstrap.py`` and ``test_admin_invariant_locking.py`` only
+check that the advisory-lock SQL is issued. These tests race real requests
+against a real Postgres and check the outcome.
+
+How a race is forced, not hoped for:
+  * Every request runs through the real FastAPI app (httpx ASGITransport) with
+    ``get_session`` bound to a NullPool engine, so each request has its own
+    connection and its own transaction. Nothing shares an AsyncSession.
+  * Before the requests start, a separate "gate" connection takes the same
+    advisory lock the handler takes. Each request runs its pre-lock reads
+    (auth, target lookup) and then blocks in ``pg_advisory_xact_lock``. The
+    test polls ``pg_locks`` until every request is a distinct waiting backend,
+    then releases the gate. At that point all of them have already read the
+    pre-race state; only the lock decides who goes first.
+  * Postgres hands a released lock to waiters in queue order, so the admin
+    cases control arrival order and check both orders.
+
+Isolation: each test clones the migrated database named in
+OWNCHART_DATABASE_URL (``CREATE DATABASE ... TEMPLATE``) and drops the clone
+afterwards. The template is never written to, and the fixture refuses a
+template that has users in it, so pointing this at a real instance cannot copy
+or touch real records.
+
+Enabled only with OWNCHART_LIVE_PG_TESTS=1 and OWNCHART_DATABASE_URL set (CI's
+alembic-check job, after ``alembic upgrade head``). Skipped otherwise.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import secrets
+import uuid
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Literal
+
+import httpx
+import pytest
+from sqlalchemy import func, select, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.pool import NullPool
+
+from ownchart.core import setup_token as st
+from ownchart.core.app_config import AppConfig, AuthConfig
+from ownchart.core.config import get_settings
+from ownchart.core.db import get_session
+from ownchart.core.security import hash_password, sign_session
+from ownchart.models.user import User
+from ownchart.routes import account as account_routes
+from ownchart.routes import admin as admin_routes
+from ownchart.routes import auth as auth_routes
+
+LIVE = os.environ.get("OWNCHART_LIVE_PG_TESTS") == "1"
+DATABASE_URL = os.environ.get("OWNCHART_DATABASE_URL", "")
+
+pytestmark = pytest.mark.skipif(
+    not (LIVE and DATABASE_URL),
+    reason="live Postgres race tests need OWNCHART_LIVE_PG_TESTS=1 and OWNCHART_DATABASE_URL",
+)
+
+SCRATCH_PREFIX = "oc_lock_"
+SAFE_DB_NAME = re.compile(r"^[A-Za-z0-9_]+$")
+WAIT_SECONDS = 30.0
+
+BOOTSTRAP_KEY = auth_routes._BOOTSTRAP_ADVISORY_LOCK_KEY
+ADMIN_KEY = admin_routes._ADMIN_MUTATION_LOCK_KEY
+
+
+# ---------------------------------------------------------------------------
+# Scratch database per test
+
+
+@dataclass
+class Scratch:
+    name: str
+    engine: AsyncEngine
+    sessions: async_sessionmaker[AsyncSession]
+
+
+def _quote(name: str) -> str:
+    if not SAFE_DB_NAME.match(name):
+        pytest.fail(f"refusing database name {name!r}: letters, digits and _ only")
+    return f'"{name}"'
+
+
+async def _users_in(engine: AsyncEngine) -> int:
+    async with engine.connect() as conn:
+        return int((await conn.execute(text("SELECT count(*) FROM users"))).scalar_one())
+
+
+async def _scratch_databases(maintenance: AsyncEngine) -> list[str]:
+    async with maintenance.connect() as conn:
+        rows = await conn.execute(
+            text("SELECT datname FROM pg_database WHERE starts_with(datname, :p)"),
+            {"p": SCRATCH_PREFIX},
+        )
+        return [str(r[0]) for r in rows]
+
+
+def _maintenance_engine() -> AsyncEngine:
+    url = make_url(DATABASE_URL).set(database="postgres")
+    return create_async_engine(url, poolclass=NullPool, isolation_level="AUTOCOMMIT")
+
+
+@pytest.fixture
+async def scratch() -> AsyncIterator[Scratch]:
+    base = make_url(DATABASE_URL)
+    template = base.database or ""
+    template_q = _quote(template)
+
+    template_engine = create_async_engine(base, poolclass=NullPool)
+    try:
+        populated = await _users_in(template_engine)
+    finally:
+        await template_engine.dispose()
+    if populated:
+        pytest.fail(
+            f"{template} has {populated} users; point OWNCHART_DATABASE_URL at a freshly "
+            "migrated, empty database"
+        )
+
+    name = f"{SCRATCH_PREFIX}{uuid.uuid4().hex[:12]}"
+    maintenance = _maintenance_engine()
+    async with maintenance.connect() as conn:
+        await conn.execute(text(f"CREATE DATABASE {_quote(name)} TEMPLATE {template_q}"))
+
+    engine = create_async_engine(base.set(database=name), poolclass=NullPool)
+    try:
+        yield Scratch(name, engine, async_sessionmaker(engine, expire_on_commit=False))
+    finally:
+        await engine.dispose()
+        async with maintenance.connect() as conn:
+            await conn.execute(text(f"DROP DATABASE IF EXISTS {_quote(name)} WITH (FORCE)"))
+        leftover = await _scratch_databases(maintenance)
+        await maintenance.dispose()
+        assert name not in leftover, f"scratch database {name} was not dropped"
+
+
+@pytest.fixture
+async def client(scratch: Scratch) -> AsyncIterator[httpx.AsyncClient]:
+    from ownchart.main import app
+
+    async def scratch_session() -> AsyncIterator[AsyncSession]:
+        async with scratch.sessions() as session:
+            yield session
+
+    previous = app.dependency_overrides.get(get_session)
+    app.dependency_overrides[get_session] = scratch_session
+    # raise_app_exceptions=False: a handler crash comes back as a 500 response
+    # the test can count, instead of an exception that hides the other results.
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as c:
+            yield c
+    finally:
+        if previous is None:
+            app.dependency_overrides.pop(get_session, None)
+        else:
+            app.dependency_overrides[get_session] = previous
+
+
+# ---------------------------------------------------------------------------
+# Lock gate
+
+
+class LockGate:
+    """Holds an advisory lock on its own connection so requests pile up behind it."""
+
+    def __init__(self, engine: AsyncEngine, key: int) -> None:
+        # pg_locks splits the key as two unsigned 32-bit halves; both lock
+        # keys are small positive constants.
+        assert 0 < key < 2**63
+        self._engine = engine
+        self._key = key
+        self._conn: AsyncConnection | None = None
+
+    async def __aenter__(self) -> LockGate:
+        self._conn = await self._engine.connect()
+        await self._conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": self._key})
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        if self._conn is not None:
+            await self._conn.rollback()
+            await self._conn.close()
+            self._conn = None
+
+    async def waiting_pids(self) -> set[int]:
+        assert self._conn is not None
+        # A bigint advisory key shows up as classid = high 32 bits,
+        # objid = low 32 bits, objsubid = 1.
+        rows = await self._conn.execute(
+            text(
+                "SELECT pid FROM pg_locks WHERE locktype = 'advisory' "
+                "AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+                "AND classid = :hi AND objid = :lo AND objsubid = 1 AND NOT granted"
+            ),
+            {"hi": (self._key >> 32) & 0xFFFFFFFF, "lo": self._key & 0xFFFFFFFF},
+        )
+        return {int(r[0]) for r in rows}
+
+    async def wait_for(self, count: int, tasks: list[asyncio.Task[httpx.Response]]) -> set[int]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + WAIT_SECONDS
+        while True:
+            pids = await self.waiting_pids()
+            if len(pids) >= count:
+                return pids
+            finished = [t for t in tasks if t.done()]
+            if finished:
+                detail = [
+                    t.exception() or (t.result().status_code, t.result().text) for t in finished
+                ]
+                pytest.fail(f"a request finished before reaching the lock: {detail}")
+            if loop.time() > deadline:
+                pytest.fail(f"only {len(pids)} of {count} requests reached the lock")
+            await asyncio.sleep(0.02)
+
+    async def release(self) -> None:
+        assert self._conn is not None
+        await self._conn.commit()
+
+    async def own_pid(self) -> int:
+        assert self._conn is not None
+        return int((await self._conn.execute(text("SELECT pg_backend_pid()"))).scalar_one())
+
+
+async def _finish(tasks: list[asyncio.Task[httpx.Response]]) -> list[httpx.Response]:
+    return await asyncio.wait_for(asyncio.gather(*tasks), WAIT_SECONDS)
+
+
+def _assert_no_server_errors(responses: list[httpx.Response]) -> None:
+    crashes = [(r.request.method, r.request.url.path, r.status_code, r.text) for r in responses]
+    assert all(r.status_code < 500 for r in responses), crashes
+
+
+def _code(response: httpx.Response) -> str | None:
+    detail = response.json().get("detail")
+    return detail.get("code") if isinstance(detail, dict) else None
+
+
+# ---------------------------------------------------------------------------
+# Shared setup
+
+
+async def _count(scratch: Scratch, *where: Any) -> int:
+    async with scratch.sessions() as s:
+        stmt = select(func.count()).select_from(User)
+        for clause in where:
+            stmt = stmt.where(clause)
+        return int((await s.execute(stmt)).scalar_one())
+
+
+async def _active_admins(scratch: Scratch) -> int:
+    return await _count(scratch, User.is_instance_admin.is_(True), User.disabled.is_(False))
+
+
+async def _no_rate_limit(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+@pytest.fixture
+def setup_token(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> str:
+    """A setup token on disk in a throwaway data dir; self-registration closed."""
+    token = st.generate_setup_token()
+    monkeypatch.setattr(st, "get_settings", lambda: SimpleNamespace(data_dir=tmp_path))
+    monkeypatch.delenv("OWNCHART_SETUP_TOKEN", raising=False)
+    (tmp_path / "setup_token").write_text(token, encoding="utf-8")
+    # The limiter is not under test, and a shared per-IP bucket would turn
+    # some racers into 429s before they reach the lock.
+    monkeypatch.setattr(auth_routes, "enforce_rate_limit", _no_rate_limit)
+    closed = AppConfig(auth=AuthConfig(allow_self_registration=False))
+    monkeypatch.setattr(auth_routes, "get_app_config", lambda: closed)
+    return token
+
+
+def _register(client: httpx.AsyncClient, i: int, token: str) -> Coroutine[Any, Any, httpx.Response]:
+    return client.post(
+        "/api/auth/register",
+        json={
+            "email": f"race-owner-{i}@example.com",
+            "password": secrets.token_urlsafe(16),
+            "setup_token": token,
+        },
+    )
+
+
+Account = tuple[uuid.UUID, str, str]  # id, session cookie header, password
+
+
+async def _seed(scratch: Scratch, admins: tuple[str, ...]) -> dict[str, Account]:
+    """The named admins plus one ordinary member, so self-deletion by the last
+    admin is the guarded multi-user case, not the solo-host carve-out."""
+    password = secrets.token_urlsafe(16)
+    digest = hash_password(password)
+    now = datetime.now(UTC)
+    users = {
+        label: User(
+            email=f"{label}@example.com",
+            password_hash=digest,
+            is_instance_admin=label != "member",
+            email_verified=True,
+            email_verified_at=now,
+        )
+        for label in (*admins, "member")
+    }
+    async with scratch.sessions() as s:
+        s.add_all(users.values())
+        await s.commit()
+    cookie_name = get_settings().session_cookie_name
+    accounts: dict[str, Account] = {}
+    for label, u in users.items():
+        payload = auth_routes._compose_session_payload(
+            user_id=str(u.id), session_token_version=u.session_token_version
+        )
+        accounts[label] = (u.id, f"{cookie_name}={sign_session(payload)}", password)
+    return accounts
+
+
+Op = Literal["revoke", "disable", "delete"]
+
+
+def _admin_op(
+    client: httpx.AsyncClient, op: Op, *, actor: Account, target: Account
+) -> Callable[[], Coroutine[Any, Any, httpx.Response]]:
+    """revoke / disable ``target`` as ``actor``; delete is ``target`` deleting
+    its own account (``actor`` must be the same account)."""
+    if op == "delete":
+        assert actor == target, "an account can only delete itself"
+        return lambda: client.request(
+            "DELETE",
+            "/api/account",
+            json={"current_password": target[2]},
+            headers={"cookie": target[1]},
+        )
+    path = "revoke-admin" if op == "revoke" else "disable"
+    return lambda: client.post(f"/api/admin/users/{target[0]}/{path}", headers={"cookie": actor[1]})
+
+
+async def _race_in_order(
+    gate: LockGate, sends: list[Callable[[], Coroutine[Any, Any, httpx.Response]]]
+) -> list[httpx.Response]:
+    """Queue the requests on the held lock one at a time, in list order, then
+    release. Postgres grants a released lock to its waiters in queue order."""
+    tasks: list[asyncio.Task[httpx.Response]] = []
+    for send in sends:
+        tasks.append(asyncio.create_task(send()))
+        waiting = await gate.wait_for(len(tasks), tasks)
+    assert len(waiting) == len(sends)
+    await gate.release()
+    return await _finish(tasks)
+
+
+async def _enabled_admin(scratch: Scratch, account: Account) -> bool:
+    return (
+        await _count(
+            scratch,
+            User.id == account[0],
+            User.is_instance_admin.is_(True),
+            User.disabled.is_(False),
+        )
+        == 1
+    )
+
+
+# ---------------------------------------------------------------------------
+# Bootstrap
+
+
+async def test_concurrent_bootstrap_creates_exactly_one_owner(
+    scratch: Scratch, client: httpx.AsyncClient, setup_token: str
+) -> None:
+    racers = 6
+    async with LockGate(scratch.engine, BOOTSTRAP_KEY) as gate:
+        tasks = [asyncio.create_task(_register(client, i, setup_token)) for i in range(racers)]
+        waiting = await gate.wait_for(racers, tasks)
+        # One backend per request: the requests really hold separate
+        # connections and are all inside the handler at the same time.
+        assert len(waiting) == racers
+        assert await gate.own_pid() not in waiting
+        await gate.release()
+        responses = await _finish(tasks)
+
+    _assert_no_server_errors(responses)
+    statuses = sorted(r.status_code for r in responses)
+    assert statuses == [201] + [403] * (racers - 1), [(r.status_code, r.text) for r in responses]
+    assert {_code(r) for r in responses if r.status_code == 403} == {"invite_required"}
+
+    winner = next(r for r in responses if r.status_code == 201).json()
+    assert await _count(scratch) == 1
+    assert await _count(scratch, User.is_instance_admin.is_(True)) == 1
+    assert await _count(scratch, User.email == winner["email"]) == 1
+    # The winner's commit closed the bootstrap path.
+    assert st.active_setup_token() is None
+
+
+async def test_bootstrap_refusals_without_a_token_still_hold_under_the_lock(
+    scratch: Scratch, client: httpx.AsyncClient, setup_token: str
+) -> None:
+    """Racers with no token or a wrong token never become the owner, even
+    when they reach the empty-table check before the real owner commits."""
+    async with LockGate(scratch.engine, BOOTSTRAP_KEY) as gate:
+        tasks = [
+            asyncio.create_task(_register(client, 0, "")),
+            asyncio.create_task(_register(client, 1, st.generate_setup_token())),
+        ]
+        await gate.wait_for(2, tasks)
+        tasks.append(asyncio.create_task(_register(client, 2, setup_token)))
+        await gate.wait_for(3, tasks)
+        await gate.release()
+        responses = await _finish(tasks)
+
+    _assert_no_server_errors(responses)
+    assert [r.status_code for r in responses] == [403, 403, 201]
+    assert [_code(r) for r in responses[:2]] == ["setup_token_required", "setup_token_invalid"]
+    assert await _count(scratch) == 1
+    assert await _count(scratch, User.email == "race-owner-2@example.com") == 1
+
+
+# ---------------------------------------------------------------------------
+# Last admin
+
+
+OPS: tuple[Op, ...] = ("revoke", "disable", "delete")
+
+
+@pytest.mark.parametrize("first", OPS)
+@pytest.mark.parametrize("second", OPS)
+async def test_racing_admin_removals_leave_an_enabled_admin(
+    scratch: Scratch, client: httpx.AsyncClient, first: Op, second: Op
+) -> None:
+    """Two requests that would each remove one of the last two enabled admins.
+
+    ``first`` targets admin A (sent by B, or by A for delete) and queues on
+    the lock first; ``second`` targets B. Both have authenticated and loaded
+    their target before either runs its check. Every ordered pair of
+    revoke / disable / delete is covered, so each mixed pair runs in both
+    orders."""
+    acc = await _seed(scratch, ("a", "b"))
+    a, b = acc["a"], acc["b"]
+    async with LockGate(scratch.engine, ADMIN_KEY) as gate:
+        responses = await _race_in_order(
+            gate,
+            [
+                _admin_op(client, first, actor=a if first == "delete" else b, target=a),
+                _admin_op(client, second, actor=b if second == "delete" else a, target=b),
+            ],
+        )
+
+    _assert_no_server_errors(responses)
+    detail = [(r.status_code, r.text) for r in responses]
+    assert responses[0].status_code in (200, 204), detail
+    # A is gone as an enabled admin. B deleting itself is the last-admin
+    # refusal; revoke / disable of B were sent by A, who is no longer an
+    # admin by the time its request holds the lock.
+    if second == "delete":
+        assert (responses[1].status_code, _code(responses[1])) == (
+            409,
+            "last_admin_transfer_required",
+        ), detail
+    else:
+        assert (responses[1].status_code, _code(responses[1])) == (
+            403,
+            "instance_admin_required",
+        ), detail
+    assert not await _enabled_admin(scratch, a)
+    assert await _enabled_admin(scratch, b)
+
+
+async def test_admin_removal_storm_leaves_an_enabled_admin(
+    scratch: Scratch, client: httpx.AsyncClient
+) -> None:
+    """All six removals (revoke, disable, delete for both admins) at once."""
+    acc = await _seed(scratch, ("a", "b"))
+    pairs = ((acc["a"], acc["b"]), (acc["b"], acc["a"]))
+    sends = [
+        _admin_op(client, op, actor=target if op == "delete" else other, target=target)
+        for op in OPS
+        for target, other in pairs
+    ]
+    async with LockGate(scratch.engine, ADMIN_KEY) as gate:
+        tasks = [asyncio.create_task(send()) for send in sends]
+        waiting = await gate.wait_for(len(sends), tasks)
+        assert len(waiting) == len(sends)
+        await gate.release()
+        responses = await _finish(tasks)
+
+    _assert_no_server_errors(responses)
+    assert {r.status_code for r in responses} <= {200, 204, 403, 404, 409}, [
+        (r.status_code, r.text) for r in responses
+    ]
+    assert await _active_admins(scratch) >= 1
+    assert await _count(scratch, User.email == "member@example.com") == 1
+
+
+# (first op, its actor, its target, second op, its actor, its target,
+#  the second's status and code). Three admins, so no last-admin guard fires:
+# the second request must notice the first changed its actor or target while
+# it waited on the lock.
+STALE_CASES = [
+    ("delete", "b", "b", "revoke", "a", "b", 404, "user_not_found"),
+    ("delete", "b", "b", "disable", "a", "b", 404, "user_not_found"),
+    ("delete", "a", "a", "revoke", "a", "c", 403, "instance_admin_required"),
+    ("delete", "a", "a", "disable", "a", "c", 403, "instance_admin_required"),
+    ("revoke", "a", "b", "revoke", "b", "c", 403, "instance_admin_required"),
+    ("revoke", "a", "b", "disable", "b", "c", 403, "instance_admin_required"),
+    ("disable", "a", "b", "revoke", "b", "c", 403, "instance_admin_required"),
+    ("disable", "a", "b", "disable", "b", "c", 403, "instance_admin_required"),
+]
+
+
+@pytest.mark.parametrize(
+    ("op1", "actor1", "target1", "op2", "actor2", "target2", "status", "code"), STALE_CASES
+)
+async def test_queued_admin_request_rereads_actor_and_target(
+    scratch: Scratch,
+    client: httpx.AsyncClient,
+    op1: Op,
+    actor1: str,
+    target1: str,
+    op2: Op,
+    actor2: str,
+    target2: str,
+    status: int,
+    code: str,
+) -> None:
+    acc = await _seed(scratch, ("a", "b", "c"))
+    async with LockGate(scratch.engine, ADMIN_KEY) as gate:
+        responses = await _race_in_order(
+            gate,
+            [
+                _admin_op(client, op1, actor=acc[actor1], target=acc[target1]),
+                _admin_op(client, op2, actor=acc[actor2], target=acc[target2]),
+            ],
+        )
+
+    _assert_no_server_errors(responses)
+    detail = [(r.status_code, r.text) for r in responses]
+    assert responses[0].status_code in (200, 204), detail
+    assert (responses[1].status_code, _code(responses[1])) == (status, code), detail
+    if target2 == "c":
+        assert await _enabled_admin(scratch, acc["c"])
+    assert await _active_admins(scratch) == 2
+
+
+# ---------------------------------------------------------------------------
+# The harness must be able to fail. With the lock replaced by a stand-in
+# that holds every request at its commit until all of them get there (so
+# every check runs before any write lands), the same races break the
+# invariants. If these ever pass with the lock gone, the tests above prove
+# nothing.
+
+
+def _no_lock_commit_together(
+    monkeypatch: pytest.MonkeyPatch, racers: int
+) -> Callable[[AsyncSession], Coroutine[Any, Any, bool]]:
+    barrier = asyncio.Barrier(racers)
+
+    async def no_lock(db: AsyncSession) -> bool:
+        real_commit = db.commit
+
+        async def commit_together() -> None:
+            await asyncio.wait_for(barrier.wait(), WAIT_SECONDS)
+            await real_commit()
+
+        monkeypatch.setattr(db, "commit", commit_together)
+        # Report "locked" so the post-lock re-read still runs: only the lock
+        # itself is missing.
+        return True
+
+    return no_lock
+
+
+async def test_harness_detects_a_missing_bootstrap_lock(
+    scratch: Scratch,
+    client: httpx.AsyncClient,
+    setup_token: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        auth_routes, "_serialize_bootstrap", _no_lock_commit_together(monkeypatch, 2)
+    )
+    responses = await _finish(
+        [asyncio.create_task(_register(client, i, setup_token)) for i in range(2)]
+    )
+    assert [r.status_code for r in responses] == [201, 201]
+    assert await _count(scratch, User.is_instance_admin.is_(True)) == 2
+
+
+@pytest.mark.parametrize("op", OPS)
+async def test_harness_detects_a_missing_admin_lock(
+    scratch: Scratch, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, op: Op
+) -> None:
+    stand_in = _no_lock_commit_together(monkeypatch, 2)
+    # account.py imports the helper by name, so patch both modules.
+    monkeypatch.setattr(admin_routes, "serialize_admin_mutation", stand_in)
+    monkeypatch.setattr(account_routes, "serialize_admin_mutation", stand_in)
+    acc = await _seed(scratch, ("a", "b"))
+    a, b = acc["a"], acc["b"]
+    sends = [
+        _admin_op(client, op, actor=a if op == "delete" else b, target=a),
+        _admin_op(client, op, actor=b if op == "delete" else a, target=b),
+    ]
+    responses = await _finish([asyncio.create_task(send()) for send in sends])
+    assert all(r.status_code in (200, 204) for r in responses), [
+        (r.status_code, r.text) for r in responses
+    ]
+    assert await _active_admins(scratch) == 0
+
+
+# ---------------------------------------------------------------------------
+# Isolation
+
+
+@pytest.fixture(scope="module", autouse=True)
+def no_scratch_left_behind() -> Iterator[None]:
+    """After the module: every clone was dropped and the migrated template
+    the clones came from still has no users. Not set up when the module is
+    skipped."""
+    yield
+
+    async def check() -> tuple[list[str], int]:
+        maintenance = _maintenance_engine()
+        template = create_async_engine(DATABASE_URL, poolclass=NullPool)
+        try:
+            return await _scratch_databases(maintenance), await _users_in(template)
+        finally:
+            await maintenance.dispose()
+            await template.dispose()
+
+    leftover, users = asyncio.run(check())
+    assert leftover == [], f"scratch databases left behind: {leftover}"
+    assert users == 0, "the template database gained users"

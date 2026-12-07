@@ -389,16 +389,26 @@ def test_make_admin_grants(app_fixture):
     assert session.commits == 1
 
 
-def test_revoke_admin_blocked_for_last_admin(app_fixture):
+@pytest.mark.parametrize(
+    ("counts", "code"),
+    [
+        ([1], "last_admin"),  # _admin_count → 1
+        # ownchart#86: two admins, but the other one is disabled, so revoking
+        # this one would leave no enabled admin. _admin_count → 2; other
+        # enabled admins → 0.
+        ([2, 0], "last_active_admin"),
+    ],
+)
+def test_revoke_admin_blocked_for_last_admin(app_fixture, counts, code):
     target = _user(is_instance_admin=True)
     session = _QueueSession(
         get_map={target.id: target},
-        results=[_R([1])],  # _admin_count → 1
+        results=[_R([n]) for n in counts],
     )
     c = _admin_client(app_fixture, session)
     r = c.post(f"/api/admin/users/{target.id}/revoke-admin")
     assert r.status_code == 409, r.text
-    assert r.json()["detail"]["code"] == "last_admin"
+    assert r.json()["detail"]["code"] == code
     assert target.is_instance_admin is True  # untouched
     assert session.commits == 0
 
@@ -407,7 +417,7 @@ def test_revoke_admin_ok_when_two_admins(app_fixture):
     target = _user(is_instance_admin=True)
     session = _QueueSession(
         get_map={target.id: target},
-        results=[_R([2])],  # _admin_count → 2
+        results=[_R([2]), _R([1])],  # _admin_count → 2; other enabled admins → 1
     )
     c = _admin_client(app_fixture, session)
     r = c.post(f"/api/admin/users/{target.id}/revoke-admin")
