@@ -163,9 +163,10 @@ def test_verify_setup_token_uses_constant_time_compare(monkeypatch, tmp_path):
 
     assert st.verify_setup_token("CORRECT") is True
     assert st.verify_setup_token("WRONG") is False
-    # Both real comparisons went through secrets.compare_digest.
-    assert ("CORRECT", "CORRECT") in calls
-    assert ("WRONG", "CORRECT") in calls
+    # Both real comparisons went through secrets.compare_digest (as bytes,
+    # so a non-ASCII guess can't raise TypeError).
+    assert (b"CORRECT", b"CORRECT") in calls
+    assert (b"WRONG", b"CORRECT") in calls
 
 
 def test_verify_false_when_no_token_provided_or_active(monkeypatch, tmp_path):
