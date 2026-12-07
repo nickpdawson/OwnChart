@@ -95,8 +95,8 @@ trail, OAuth tokens).
 > **Container UID invariant.** The api and web containers run as UID
 > 1000. On the host, the directories under `data/` must be owned by a
 > UID-1000 user (typically the deploy user). The deploy script handles
-> this; if you bootstrap by hand, `chown -R 1000:1000 data/` before
-> first start.
+> this; if you bootstrap by hand, run `mkdir -p data && sudo chown
+> 1000:1000 data/` before first start.
 
 ## First-time setup
 
@@ -182,60 +182,140 @@ Health-check:
 curl -sf http://localhost:8800/healthz && echo OK
 ```
 
-### 5. First user / admin
+### 5. Create the owner account
 
-OwnChart's account-creation model is **"first registration creates
-the owner; everyone else needs an invite."**
+The first account on a new instance is the owner (instance admin).
+Creating it needs a one-time **setup token**. Without the token,
+anyone who reached your server between "the stack is up" and "you
+registered" could make themselves the owner.
 
-- On a fresh DB, the **first** call to `POST /api/auth/register`
-  creates the owner account — flagged `is_instance_admin=true`,
-  with a personal `person_record` and an `owner` membership on
-  that record, all in one transaction. This bootstrap call
-  **requires a one-time setup token** (see below). No invite
-  token is needed on this path.
-- Once any user exists, subsequent calls to `/api/auth/register`
-  **require a valid `invite_token`** by default. Public
-  unauthenticated registration is closed unless an operator
-  explicitly opens it (see the `auth.allow_self_registration`
-  knob below).
+How the token works:
 
-**The setup token.** Without a gate, anyone who reaches the
-instance in the window between "DB is up" and "you registered"
-could claim ownership — a takeover race. To close it, the API
-mints a high-entropy **setup token** on startup, but *only* while
-the DB has zero users. Retrieve it either way:
+- The `api` container creates a token each time it starts while the
+  database has no users. Unless you pinned the token (see "Choose it
+  yourself" below), every restart before you create the owner
+  replaces the token, and the old one stops working.
+- The token is printed once to the `api` log and written to
+  `data/setup_token` (inside the container: `/data/setup_token`). The
+  file has mode `0600` and belongs to UID 1000, the container user.
+- It works once. As soon as the owner account exists, `api` deletes
+  `data/setup_token`, and no new token is ever created on that
+  database. Everyone after the owner joins through an invite (below).
+
+#### Get the token
+
+Use any one of these. All commands run from the repo root.
+
+**From the log.** The line is JSON with the event
+`setup_token_provisioned`; the token is the `setup_token` field.
 
 ```sh
-# From the container log (minted once per unclaimed restart):
-docker compose -f infra/docker-compose.yml logs api | grep setup_token
+docker compose -f infra/docker-compose.yml --env-file infra/.env logs api \
+  | grep setup_token_provisioned | tail -n 1
+```
 
-# Or from the data dir the api process owns (mode 0600):
+If `api` has restarted since the stack came up, there is more than
+one such line. Only the last one is valid. If a
+`setup_token_file_write_failed` line follows it, that token does not
+work (unless you pinned it): fix the `data/` ownership as shown in the
+table further down, then restart `api`.
+
+**From the file.**
+
+```sh
 cat data/setup_token
 ```
 
-The token is required to create the owner and is **invalidated
-the instant the owner exists** (the `data/setup_token` file is
-deleted and the bootstrap path closes permanently). If you
-restart before claiming it, a fresh token is minted — an old one
-glimpsed in a rotated log stops working. For unattended
-provisioning you can pin it with `OWNCHART_SETUP_TOKEN` in
-`infra/.env` instead of using the random per-boot value.
-- Invites are owner-issued, single-use, hashed at rest, and
-  expire after 24h / 7d / 30d (owner picks at creation). The
-  owner copies the resulting URL out of band — there is no
-  outbound email in 0.1.
-- Multi-user / caregiver / household support is the Beta 1 use
-  case the invite flow enables. See [SHIPPED_VS_ROADMAP.md](./SHIPPED_VS_ROADMAP.md).
+If your host user is not UID 1000, that fails with `Permission
+denied`. Use `sudo cat data/setup_token`, or read it through the
+container:
 
-**Creating the owner account.** Visit
-`https://your-instance.example.com/setup` (or
-`http://localhost:8800/setup` for a no-proxy local trial — set
-`OWNCHART_ENV=dev` in `.env` so the session cookie isn't
-`Secure`-required). The login page also links there via
-**Setting up this server? Create the owner account.** Paste the
-setup token, pick your owner email + password, and submit. The
-login page no longer offers a bare "create account" button — owner
-creation only happens through the token-gated `/setup` flow.
+```sh
+docker compose -f infra/docker-compose.yml --env-file infra/.env exec api cat /data/setup_token
+```
+
+**Choose it yourself.** For scripted installs you can set the token
+ahead of time with `OWNCHART_SETUP_TOKEN`. The stock compose file
+does not pass this variable to the `api` container, so putting it in
+`infra/.env` alone does nothing. Add it with a second compose file:
+
+1. Generate a value and add it to `infra/.env`:
+
+   ```sh
+   echo "OWNCHART_SETUP_TOKEN=$(tr -dc 'A-Za-z0-9_-' </dev/urandom | head -c 43)" >> infra/.env
+   ```
+
+2. Create `infra/docker-compose.setup.yml`:
+
+   ```yaml
+   services:
+     api:
+       environment:
+         OWNCHART_SETUP_TOKEN: ${OWNCHART_SETUP_TOKEN:?set in infra/.env}
+   ```
+
+3. Start the stack with both files:
+
+   ```sh
+   docker compose -f infra/docker-compose.yml -f infra/docker-compose.setup.yml \
+     --env-file infra/.env up -d --build
+   ```
+
+While the database has no users, `api` uses your value instead of a
+random one (and still copies it to `data/setup_token`). Restarts keep
+the same token. After you create the owner, the value stops working
+but stays in the container's environment: delete the
+`OWNCHART_SETUP_TOKEN` line from `infra/.env`, delete
+`infra/docker-compose.setup.yml`, and run step 4's `up -d` command
+again with only `infra/docker-compose.yml` so `api` is recreated
+without it.
+
+#### Use the token
+
+Open `https://your-instance.example.com/setup`. For a local trial with
+no proxy, open `http://localhost:8800/setup` and set `OWNCHART_ENV=dev`
+in `infra/.env` first, so the session cookie works over plain HTTP.
+The login page links to the same place: **Setting up this server?
+Create the owner account.**
+
+Paste the token, enter the owner email and a password (at least 8
+characters), and click **Create owner account**. The page trims
+spaces and line breaks around the token, so a sloppy copy still
+works.
+
+#### If the token is lost or rejected
+
+Before the owner exists, you can always get a working token:
+
+| Situation | What to do |
+|---|---|
+| The page says "That setup token isn't valid" | Copy the token again from the last `setup_token_provisioned` log line or from `data/setup_token` and retry. A token from before the latest `api` restart no longer works. |
+| `data/setup_token` is gone or you can't find the log line | Restart `api` and read the new token: `docker compose -f infra/docker-compose.yml --env-file infra/.env restart api`. With a pinned token, the same value comes back. |
+| Log shows `setup_token_file_write_failed` | `data/` is not writable by UID 1000, often because Docker created it as root on first start. Without a pinned token, the token in the log does not work. Run `sudo chown 1000:1000 data/` (not `-R`: `data/postgres/` belongs to the Postgres container user), restart `api`, and use the new token. |
+| The page says "Something went wrong" | Usually the password is shorter than 8 characters, or you hit the rate limit: 10 account-creation attempts per 5 minutes, counted per IP address and per email. Use a longer password, or wait 5 minutes and try again. |
+
+After the owner exists there is no setup token and `/setup` cannot
+create another owner. With the default
+`auth.allow_self_registration: false` it answers "This server already
+has an owner." To start over on a throwaway trial install,
+stop the stack:
+
+```sh
+docker compose -f infra/docker-compose.yml --env-file infra/.env down
+```
+
+Then delete `data/postgres/`, which erases the whole database (you
+may need `sudo`; the files belong to the Postgres container user).
+Also delete `data/evidence/`, `data/renders/` and `data/exports/`, or
+their files stay behind with no database rows pointing at them. The
+next `up` starts with an empty database and a new token.
+
+### 6. Invite other people
+
+After the owner exists, new accounts need an invite. Invites are
+single-use, stored hashed, and expire after 24 hours, 7 days or 30
+days (you pick when you create one). Household and caregiver use is
+described in [SHIPPED_VS_ROADMAP.md](./SHIPPED_VS_ROADMAP.md).
 
 **Inviting a family member or caregiver.** Sign in as an owner.
 Go to **Settings → Records → New invite**. Pick:
@@ -247,7 +327,8 @@ Go to **Settings → Records → New invite**. Pick:
 - expiry window.
 
 Click **Create invite** and you'll see a URL once. Copy it and
-send it to the invitee. The URL contains a token that lets them
+send it to the invitee. If SMTP is configured, OwnChart also emails
+the link to them. The URL contains a token that lets them
 register one new account against this invite; after that, the
 URL stops working. If they don't accept before the expiry, or
 you change your mind, click **Revoke** on the invite row.
@@ -322,7 +403,8 @@ anything operator-affecting before upgrading.
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `set in infra/.env` error on compose up | `POSTGRES_PASSWORD`, `SESSION_SECRET`, or `OWNCHART_TOKEN_DEK` unset or still placeholder | Edit `infra/.env`, generate the missing value, redo `up -d`. |
-| `api` container restarts in a loop with `permission denied: '/data'` | Host `data/` not owned by UID 1000 | `sudo chown -R 1000:1000 data/`. |
+| `api` container restarts in a loop with `permission denied: '/data'` | Host `data/` not owned by UID 1000 | `sudo chown 1000:1000 data/`, then restart `api`. Skip `-R`: `data/postgres/` belongs to the Postgres container user. |
+| `/setup` says the setup token isn't valid | Token from before the latest `api` restart, or a copy error | See "If the token is lost or rejected" under step 5. |
 | Logins succeed in the UI but every subsequent request redirects to `/login` | Cookies marked `Secure` while you're testing over HTTP | Set `OWNCHART_ENV=dev` in `.env` and restart `api`. Flip back to `prod` once HTTPS is in front. |
 | OAuth callbacks 4xx from the EHR | `OWNCHART_PUBLIC_BASE_URL` doesn't match what you registered with the vendor (the YAML `instance.public_base_url` is parsed but not consulted — only the env var is live in alpha) | Update `OWNCHART_PUBLIC_BASE_URL` in `infra/.env` so it matches the vendor registration byte-for-byte and restart the api container. |
 | Photos / PDFs upload and 413 at the proxy | Reverse proxy body-size cap too low | See [REVERSE_PROXY.md](./REVERSE_PROXY.md): `client_max_body_size 200m;`. |
