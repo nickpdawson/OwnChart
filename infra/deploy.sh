@@ -1,17 +1,37 @@
 #!/usr/bin/env bash
-# OwnChart deploy: rsync the repo to the host, build, back up, migrate, roll out.
+# OwnChart deploy: ship one committed git ref to the host, build, back up,
+# migrate, roll out.
 #
 # Usage:
-#   bash infra/deploy.sh                  # full deploy
+#   bash infra/deploy.sh                  # full deploy of HEAD
+#   bash infra/deploy.sh --ref <ref>      # full deploy of a branch, tag or SHA
 #   bash infra/deploy.sh --no-build       # rsync + up without rebuilding images
+#   bash infra/deploy.sh --dry-run        # show what rsync would change, then stop
 #   bash infra/deploy.sh --logs           # tail remote logs
 #   bash infra/deploy.sh --down           # stop remote stack (does NOT delete data)
+#
+# What gets shipped: `git archive <sha>` of the resolved ref, unpacked into
+# a temp dir and rsynced from there. Untracked and ignored files in the
+# working tree (Working Docs/, private/, infra/deploy.env, infra/.env.demo,
+# key files, docs/) never reach the host. The deploy refuses to start when
+# the working tree has uncommitted changes or untracked files, so "what is
+# on the host" is always "what is in git at that SHA". --logs and --down
+# skip that check.
+#
+# Host-owned files that rsync --delete never touches: data/, data-demo/,
+# infra/.env, infra/.env.demo, infra/config.yaml, DEPLOYED.json and
+# DEPLOY_HISTORY.jsonl. infra/config.yaml is per-instance and not in git:
+# edit it on the host (template: infra/config.example.yaml).
+#
+# After a successful rollout the host gets DEPLOYED.json (sha, ref, UTC
+# time, operator) in the deploy dir, and the same line is appended to
+# DEPLOY_HISTORY.jsonl.
 #
 # Order on every path that runs `compose up` (full and --no-build):
 #   1. build images (skipped with --no-build)
 #   2. verified pg_dump of the existing database (infra/pre-deploy-backup.sh)
 #   3. `alembic upgrade head` in a one-shot migrate container
-#   4. `compose up -d` rolls out api/worker/web
+#   4. `compose up -d` rolls out api/worker/web, then DEPLOYED.json is written
 #   5. post-deploy smoke (infra/post-deploy-smoke.sh): /readyz ready,
 #      alembic current == head, web /login 200, each retried
 # A failure in 1-3 stops the deploy while the old api/worker/web keep
@@ -37,6 +57,42 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ -f "${REPO_ROOT}/infra/deploy.env" ]]; then
   # shellcheck disable=SC1091
   source "${REPO_ROOT}/infra/deploy.env"
+fi
+
+usage() {
+  sed -n '5,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+MODE=deploy
+NO_BUILD=0
+DRY_RUN=0
+REF=HEAD
+REF_GIVEN=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --logs|--down) MODE="${1#--}" ;;
+    --no-build) NO_BUILD=1 ;;
+    --dry-run) DRY_RUN=1 ;;
+    --ref)
+      [[ $# -ge 2 ]] || { echo "--ref needs a value" >&2; exit 2; }
+      REF="$2"; REF_GIVEN=1; shift ;;
+    --ref=*) REF="${1#--ref=}"; REF_GIVEN=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+if [[ "$MODE" != deploy && ( $NO_BUILD -eq 1 || $DRY_RUN -eq 1 || $REF_GIVEN -eq 1 ) ]]; then
+  echo "--${MODE} takes no other options" >&2
+  exit 2
+fi
+# Letters, digits and . _ / ~ ^ @ { } -, not starting with '-': covers
+# branches, tags, SHAs and HEAD~1, keeps option injection out of git and
+# keeps the value JSON-safe for DEPLOYED.json.
+ref_re='^[A-Za-z0-9][A-Za-z0-9._/~^@{}-]*$'
+if [[ ! "$REF" =~ $ref_re ]]; then
+  echo "--ref '${REF}' is not a valid git ref" >&2
+  exit 2
 fi
 
 REMOTE_USER="${OWNCHART_DEPLOY_USER:-}"
@@ -75,7 +131,7 @@ esac
 
 # Checked up front so a bad value fails before anything changes, but not
 # for --logs/--down, which the smoke failure message tells you to run.
-if [[ "${1:-}" != --logs && "${1:-}" != --down ]]; then
+if [[ "$MODE" == deploy ]]; then
   for knob in SMOKE_ATTEMPTS SMOKE_TIMEOUT; do
     case "${!knob}" in
       ''|*[!0-9]*|0*)
@@ -94,6 +150,90 @@ if [[ "${1:-}" != --logs && "${1:-}" != --down ]]; then
 fi
 
 cd "$REPO_ROOT"
+
+# --- stage the git ref ------------------------------------------------------
+# Runs before anything touches the host. The staging dir is removed on
+# every exit path, including Ctrl-C.
+STAGE_DIR=""
+cleanup_stage() {
+  if [[ -n "$STAGE_DIR" && -d "$STAGE_DIR" ]]; then
+    rm -rf -- "$STAGE_DIR"
+  fi
+}
+trap cleanup_stage EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [[ "$MODE" == deploy ]]; then
+  top="$(git -C "$REPO_ROOT" rev-parse --show-toplevel 2>/dev/null || true)"
+  if [[ -z "$top" || "$(cd "$top" && pwd -P)" != "$(cd "$REPO_ROOT" && pwd -P)" ]]; then
+    echo "❌ ${REPO_ROOT} is not a git checkout; deploys ship a committed ref." >&2
+    exit 1
+  fi
+  dirty="$(git -C "$REPO_ROOT" status --porcelain=v1 --untracked-files=normal --ignore-submodules=none)"
+  if [[ -n "$dirty" ]]; then
+    echo "❌ Working tree is not clean. Commit or stash these first (nothing was sent to the host):" >&2
+    printf '%s\n' "$dirty" | head -n 20 >&2
+    exit 1
+  fi
+  DEPLOY_SHA="$(git -C "$REPO_ROOT" rev-parse --verify --quiet "${REF}^{commit}" || true)"
+  if [[ ! "$DEPLOY_SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+    echo "❌ --ref '${REF}' does not resolve to a commit." >&2
+    exit 1
+  fi
+  if [[ -s "$(git -C "$REPO_ROOT" rev-parse --git-path info/attributes)" ]]; then
+    echo "❌ .git/info/attributes is set; it would change what git archive exports. Remove it first." >&2
+    exit 1
+  fi
+  STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ownchart-deploy.XXXXXX")"
+  # rsync -a copies this dir's mode onto the remote deploy dir; mktemp's
+  # 0700 would lock other host users out of it.
+  chmod 755 "$STAGE_DIR"
+  # Local .git/info/attributes or core.attributesFile could add
+  # export-ignore/export-subst rules the commit does not have.
+  if ! git -C "$REPO_ROOT" -c tar.umask=0022 -c core.attributesFile=/dev/null archive --format=tar "$DEPLOY_SHA" | tar -x -f - -C "$STAGE_DIR"; then
+    echo "❌ could not export ${DEPLOY_SHA} with git archive" >&2
+    exit 1
+  fi
+  echo "→ deploying ${REF} at ${DEPLOY_SHA}"
+fi
+
+# Paths on the host that rsync --delete must never remove. Rsync excludes
+# protect the receiver side too (no --delete-excluded). Anchored, so a
+# tracked directory called data/ deeper in the tree still ships; no
+# trailing slash on data dirs, so a symlinked data dir is kept as well.
+# --checksum because git archive gives every file the commit time.
+RSYNC_PROTECT=(
+  --exclude '/data'
+  --exclude '/data-demo'
+  --exclude '/infra/.env'
+  --exclude '/infra/.env.demo'
+  --exclude '/infra/config.yaml'
+  --exclude '/DEPLOYED.json'
+  --exclude '/DEPLOYED.json.tmp'
+  --exclude '/DEPLOY_HISTORY.jsonl'
+  --exclude '/.git/'
+  --exclude '**/node_modules/'
+  --exclude '**/.next/'
+  --exclude '**/.venv/'
+  --exclude '**/__pycache__/'
+)
+
+# Write DEPLOYED.json on the host and append it to DEPLOY_HISTORY.jsonl.
+# Every field is either a hex SHA, a ref that passed ref_re, a date, a
+# name stripped to [A-Za-z0-9._-] or true/false, so printf builds valid
+# JSON. images_built=false (--no-build) means the containers may still run
+# images built from an earlier SHA.
+write_deploy_record() {
+  local script_name="$1" images_built="$2" now user host
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  user="$(id -un 2>/dev/null | LC_ALL=C tr -cd 'A-Za-z0-9._-')"
+  host="$(hostname -s 2>/dev/null | LC_ALL=C tr -cd 'A-Za-z0-9._-')"
+  printf '{"sha":"%s","ref":"%s","deployed_at":"%s","operator":"%s@%s","script":"%s","images_built":%s}\n' \
+    "$DEPLOY_SHA" "$REF" "$now" "$user" "$host" "$script_name" "$images_built" \
+    | ssh "${REMOTE_USER}@${REMOTE_HOST}" \
+      "umask 022 && cd ${REMOTE_DIR_Q} && cat > DEPLOYED.json.tmp && mv -f DEPLOYED.json.tmp DEPLOYED.json && cat DEPLOYED.json >> DEPLOY_HISTORY.jsonl"
+}
 
 # Random [A-Za-z0-9_-] string of length $1. `head` closing the pipe kills
 # `tr` with SIGPIPE, which pipefail would turn into a failed deploy, so
@@ -143,13 +283,13 @@ if [[ -z "$ANTHROPIC_KEY_VAL" ]]; then
   echo "→ no anthropic_dev_key.txt found — leaving remote ANTHROPIC_API_KEY untouched"
 fi
 
-case "${1:-}" in
-  --logs)
+case "$MODE" in
+  logs)
     ssh "${REMOTE_USER}@${REMOTE_HOST}" \
       "cd ${REMOTE_DIR_Q} && docker compose -f infra/docker-compose.yml --env-file infra/.env logs -f --tail=200"
     exit 0
     ;;
-  --down)
+  down)
     ssh "${REMOTE_USER}@${REMOTE_HOST}" \
       "cd ${REMOTE_DIR_Q} && docker compose -f infra/docker-compose.yml --env-file infra/.env down"
     exit 0
@@ -157,28 +297,26 @@ case "${1:-}" in
 esac
 
 # --- rsync ------------------------------------------------------------------
-echo "→ rsync repo to ${REMOTE_HOST}:${REMOTE_DIR}"
+if [[ $DRY_RUN -eq 1 ]]; then
+  echo "→ dry run: changes rsync would make on ${REMOTE_HOST}:${REMOTE_DIR} (lines starting *deleting are removals)"
+  rsync -az --checksum --delete -n --itemize-changes "${RSYNC_PROTECT[@]}" \
+    "${STAGE_DIR}/" "${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DIR}/"
+  echo "→ dry run only; nothing was changed on the host"
+  exit 0
+fi
+
+echo "→ rsync ${DEPLOY_SHA} to ${REMOTE_HOST}:${REMOTE_DIR}"
 # Pre-create data subdirs as administrator (matches container UID 1000) so
 # the bind mount inherits admin ownership instead of root from the docker daemon.
 ssh "${REMOTE_USER}@${REMOTE_HOST}" "mkdir -p ${REMOTE_DIR_Q}/data/evidence ${REMOTE_DIR_Q}/data/renders ${REMOTE_DIR_Q}/data/exports ${REMOTE_DIR_Q}/data/backups ${REMOTE_DIR_Q}/data/model_runs ${REMOTE_DIR_Q}/data/directories"
 
-rsync -az --delete \
-  --exclude '.git/' \
-  --exclude 'data/' \
-  --exclude '**/node_modules/' \
-  --exclude '**/.next/' \
-  --exclude '**/.venv/' \
-  --exclude '**/__pycache__/' \
-  --exclude '**/.pytest_cache/' \
-  --exclude '**/.mypy_cache/' \
-  --exclude '**/.ruff_cache/' \
-  --exclude 'anthropic_dev_key.txt' \
-  --exclude 'Working Docs/' \
-  --exclude 'private/' \
-  --exclude 'athena.txt' \
-  --exclude 'infra/.env' \
-  --exclude '*.log' \
-  ./ "${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DIR}/"
+rsync -az --checksum --delete "${RSYNC_PROTECT[@]}" \
+  "${STAGE_DIR}/" "${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DIR}/"
+
+if ! ssh "${REMOTE_USER}@${REMOTE_HOST}" "test -f ${REMOTE_DIR_Q}/infra/config.yaml"; then
+  echo "⚠️  ${REMOTE_HOST}:${REMOTE_DIR}/infra/config.yaml is missing; the app will run on built-in defaults." >&2
+  echo "   It is host-owned and not shipped from git: copy infra/config.example.yaml there and edit it." >&2
+fi
 
 # --- write infra/.env on the remote ----------------------------------------
 # Generate fresh secrets the first time; on subsequent deploys, leave the
@@ -273,7 +411,7 @@ REMOTE_COMPOSE="cd ${REMOTE_DIR_Q} && docker compose -f infra/docker-compose.yml
 # --- build -------------------------------------------------------------------
 # Build before the backup so a broken image fails the deploy early and the
 # backup is as close as possible to the migration.
-if [[ "${1:-}" != "--no-build" ]]; then
+if [[ $NO_BUILD -eq 0 ]]; then
   echo "→ remote: build images"
   if ! ssh "${REMOTE_USER}@${REMOTE_HOST}" "${REMOTE_COMPOSE} build"; then
     echo "❌ Image build failed. Deploy aborted; nothing was backed up, migrated or restarted." >&2
@@ -313,6 +451,12 @@ if ! ssh "${REMOTE_USER}@${REMOTE_HOST}" "${REMOTE_COMPOSE} up -d"; then
   exit 1
 fi
 
+record_failed=0
+if ! write_deploy_record deploy.sh "$([[ $NO_BUILD -eq 0 ]] && echo true || echo false)"; then
+  echo "❌ could not write DEPLOYED.json on the host; ${DEPLOY_SHA} is rolled out but unrecorded." >&2
+  record_failed=1
+fi
+
 # --- post-deploy smoke -------------------------------------------------------
 # Fails the deploy unless the new stack serves: /readyz ready, the schema at
 # the image's single alembic head, and the web login page. Runs on the host
@@ -324,4 +468,7 @@ if ! ssh "${REMOTE_USER}@${REMOTE_HOST}" \
   echo "   data/backups/ on the host is the restore point if the migration is at fault." >&2
   exit 1
 fi
-echo "✅ deploy complete"
+if [[ $record_failed -ne 0 ]]; then
+  exit 1
+fi
+echo "✅ deploy complete: ${DEPLOY_SHA} (${REF})"
