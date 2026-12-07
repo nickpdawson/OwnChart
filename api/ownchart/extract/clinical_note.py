@@ -18,6 +18,7 @@ the UI can render an inline "open the note here" link.
 from __future__ import annotations
 
 import re
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -163,6 +164,35 @@ def _date_from_emit(date_str: str | None) -> datetime | None:
     return None
 
 
+_RE_ELLIPSIS = re.compile(r"\.{3,}|\u2026|\.(?:\s\.){2,}")
+# Typographic quotes and dashes a model may "correct" while quoting.
+_FOLD = str.maketrans({
+    "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"',
+    "\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-",
+    "\u2014": "-", "\u2212": "-",
+})
+
+
+def _squash(text: str) -> str:
+    folded = unicodedata.normalize("NFKC", text).translate(_FOLD)
+    return _RE_WS.sub(" ", folded).strip().lower()
+
+
+def _excerpt_in_note(excerpt: str, note: str) -> bool:
+    """True when every quoted piece of `excerpt` appears in the note.
+
+    The prompt asks for the exact source phrase; a model may elide the
+    middle with an ellipsis or rewrap lines, so compare piece by piece
+    with whitespace and case folded. An empty excerpt proves nothing.
+    """
+    pieces = [_squash(p) for p in _RE_ELLIPSIS.split(excerpt)]
+    pieces = [p for p in pieces if p]
+    if not pieces:
+        return False
+    folded = _squash(note)
+    return all(p in folded for p in pieces)
+
+
 def _read_plaintext(source: SourceDocument) -> str:
     """Read the note's full plaintext.
 
@@ -306,6 +336,18 @@ async def extract_clinical_note(
         label = str(kwargs.get("label", ""))[:512] or "(unlabeled)"
         confidence_label = str(kwargs.get("confidence_label") or "").lower()
         review_state = review_state_for_vision(label, confidence_label)
+        # The model's confidence is not provenance. A note can carry text
+        # written to steer the model (prompt injection), and a model can
+        # misquote. A fact whose quote is not in the note goes to review
+        # instead of straight onto the record. This proves only that the
+        # quote is real: a note that itself states a false diagnosis, and
+        # a model that quotes it, still passes.
+        quote_missing = (
+            review_state == "confirmed"
+            and not _excerpt_in_note(str(excerpt), plaintext)
+        )
+        if quote_missing:
+            review_state = "needs_review"
 
         # Date semantics — distinguish where the date came from so
         # downstream surfaces (Home, Timeline, Event Intelligence)
@@ -338,7 +380,15 @@ async def extract_clinical_note(
         why_text: str | None = None
         task_type: str | None = None
         source_only_eligible = False
-        if review_state == "needs_review":
+        if quote_missing:
+            why_code = "clinical_note_quote_not_in_note"
+            why_text = (
+                "The quoted text for this fact was not found in the note, "
+                "so it was not added as confirmed. Check it against the "
+                "original note."
+            )
+            task_type = "confirm_event"
+        elif review_state == "needs_review":
             if fact_type == "provider_relationship":
                 why_code = "clinical_note_provider"
                 why_text = (

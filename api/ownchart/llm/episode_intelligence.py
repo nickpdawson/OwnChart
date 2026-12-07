@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,6 +38,7 @@ from ..models.sensemaking_job import SensemakingJob
 from ..models.user import User
 from ..settings.registry import effective as setting_effective
 from .anthropic_client import call_with_tool
+from .egress import LlmEgressDenied
 from .prompts import get_registry
 
 log = get_logger("ownchart.llm.episode_intelligence")
@@ -290,28 +291,42 @@ async def run_episode_intelligence(
         except (TypeError, ValueError):
             continue
 
-    result = await call_with_tool(
-        db, user, prompt,
-        user_vars={
-            "anchor_fact_id": anchor.get("fact_id") or "?",
-            "anchor_label": anchor.get("label") or "?",
-            "anchor_date": anchor.get("date_start") or "?",
-            "match_confidence": anchor.get("match_confidence") or "?",
-            "match_explanation": anchor.get("match_explanation") or "?",
-            "planner_json": payload_json,
-            "question": question or "(no explicit question — produce the full structured answer)",
-        },
-        purpose="episode_intelligence",
-        input_source_ids=input_source_ids,
-        person_record_id=person_record_id,
-        tool_name="emit_episode_intelligence",
-        provider=preferred if isinstance(preferred, str) else None,
-        # 9 required structured sections, each often multi-paragraph.
-        # The 4096 default was truncating Opus mid-tool-call, leaving
-        # only 2–3 keys populated and dumping XML markup into the last
-        # completed parameter. Caught 2026-05-13 PM.
-        max_tokens=16384,
-    )
+    try:
+        result = await call_with_tool(
+            db, user, prompt,
+            user_vars={
+                "anchor_fact_id": anchor.get("fact_id") or "?",
+                "anchor_label": anchor.get("label") or "?",
+                "anchor_date": anchor.get("date_start") or "?",
+                "match_confidence": anchor.get("match_confidence") or "?",
+                "match_explanation": anchor.get("match_explanation") or "?",
+                "planner_json": payload_json,
+                "question": (
+                    question
+                    or "(no explicit question — produce the full structured answer)"
+                ),
+            },
+            purpose="episode_intelligence",
+            input_source_ids=input_source_ids,
+            person_record_id=person_record_id,
+            tool_name="emit_episode_intelligence",
+            provider=preferred if isinstance(preferred, str) else None,
+            # 9 required structured sections, each often multi-paragraph.
+            # The 4096 default was truncating Opus mid-tool-call, leaving
+            # only 2–3 keys populated and dumping XML markup into the last
+            # completed parameter. Caught 2026-05-13 PM.
+            max_tokens=16384,
+        )
+    except LlmEgressDenied as e:
+        # The gate re-checks consent, AI-off, account state and record
+        # access at call time. The planner can run for a while after
+        # the user was loaded; if any of those changed meanwhile, close
+        # the job as refused instead of leaving it pending.
+        job.status = "refused"
+        job.error = f"ai_refused:{e.code}"
+        job.completed_at = datetime.now(UTC)
+        await db.commit()
+        raise
 
     job.model_run_id = result.model_run_id
     job.completed_at = datetime.now(timezone.utc)
@@ -629,6 +644,30 @@ async def run_episode_intelligence_in_background(
                 person_record_id=person_record_id,
                 demo_session_id=demo_session_id,
             )
+        except LlmEgressDenied as e:
+            # Refused before anything was sent. Tell the user why in the
+            # thread so the poll loop ends; the message is the gate's
+            # fixed text, never record content.
+            log.warning(
+                "ei_background_refused",
+                conversation_id=str(conversation_id),
+                code=e.code,
+            )
+            conv = await db.get(Conversation, conversation_id)
+            if conv is not None and conv.user_id == user_id:
+                scope = dict(conv.scope or {})
+                scope["status"] = "refused"
+                conv.scope = scope
+                db.add(ConversationMessage(
+                    conversation_id=conv.id,
+                    user_id=user_id,
+                    person_record_id=conv.person_record_id,
+                    role="assistant",
+                    content=f"Nothing was sent to an AI provider. {e.message}",
+                    created_at=datetime.now(UTC),
+                ))
+                conv.last_message_at = datetime.now(UTC)
+                await db.commit()
         except Exception as e:  # noqa: BLE001
             log.warning(
                 "ei_background_failed",

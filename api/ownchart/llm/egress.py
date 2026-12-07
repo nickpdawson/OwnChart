@@ -14,6 +14,12 @@ The checks, in order (first failure wins):
   3. `ai.privacy_mode` is `off`
   4. the acting user holds no active membership on the record in scope
 
+Each check reads the database at call time, not the `User` object the
+caller passed in. Sessions use expire_on_commit=False, so a job that
+loaded the user before the person withdrew consent or turned AI off
+would otherwise keep sending (audit 2026-11-10 acceptance: consent
+withdrawn mid-job).
+
 Routes translate `LlmEgressDenied` to HTTP in `main.py`; background jobs
 log it and stop. Provider selection is a separate fail-closed step in
 `providers/registry.py` so an explicit provider choice can never resolve
@@ -24,7 +30,9 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from typing import NoReturn
 
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -76,6 +84,10 @@ async def authorize_egress(
 ) -> EgressDecision:
     if user is None:
         raise LlmEgressDenied("no_user", "No acting user for this AI request.")
+    current = await _current_user(db, user)
+    if current is None:
+        _refuse("no_user", purpose, "No acting user for this AI request.")
+    user = current
     if getattr(user, "disabled", False):
         _refuse("account_disabled", purpose, "This account is disabled.")
     if not getattr(user, "phi_consent_granted", False):
@@ -84,7 +96,7 @@ async def authorize_egress(
             "This action would send health information to an AI provider. "
             "Enable AI in Settings to continue.",
         )
-    privacy_mode = await effective(db, user, "ai.privacy_mode")
+    privacy_mode = await effective(db, user, "ai.privacy_mode", fresh=True)
     if privacy_mode == "off":
         _refuse(
             "ai_off", purpose,
@@ -101,6 +113,24 @@ async def authorize_egress(
     return EgressDecision(privacy_mode=str(privacy_mode))
 
 
-def _refuse(code: str, purpose: str, message: str) -> None:
+async def _current_user(db: AsyncSession, user: User) -> User | None:
+    """The acting user's row as the database holds it now.
+
+    populate_existing overwrites the copy this session already holds,
+    so the caller's object reflects the refusal too. None when the row
+    is gone. An object that never came from the database (a transient
+    or synthetic actor) has no row to reload and is checked as given.
+    """
+    state = sa_inspect(user, raiseerr=False)
+    if state is None or not state.has_identity:
+        return user
+    return (await db.execute(
+        select(User)
+        .where(User.id == user.id)
+        .execution_options(populate_existing=True)
+    )).scalar_one_or_none()
+
+
+def _refuse(code: str, purpose: str, message: str) -> NoReturn:
     log.warning("llm_egress_denied", code=code, purpose=purpose)
     raise LlmEgressDenied(code, message)
