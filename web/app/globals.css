@@ -9,3 +9,47 @@ html, body {
   color: rgb(var(--oc-ink));
   font-family: var(--oc-font-sans);
 }
+
+@layer base {
+  /* One visible focus ring for keyboard users in every browser (Safari's
+   * default is a thin, low-contrast halo). Accent is 6.5:1 on paper,
+   * 6.6:1 on the dark surface, above the 3:1 WCAG 1.4.11 floor. Mouse
+   * clicks do not trigger :focus-visible, so pointer users see no ring. */
+  :focus-visible {
+    outline: 2px solid rgb(var(--oc-accent));
+    outline-offset: 2px;
+  }
+  /* <main tabindex="-1"> receives focus from the skip link; a ring around
+   * the whole page would only confuse. */
+  main:focus,
+  main:focus-visible {
+    outline: none;
+  }
+  /* The Timeline's sticky life strip is about 7rem tall. Scroll padding
+   * keeps year-anchor jumps and Tab/Shift+Tab focus clear of it (WCAG
+   * 2.4.11 Focus Not Obscured). */
+  html:has([data-sticky-strip]) {
+    scroll-padding-top: 8rem;
+  }
+}
+
+@layer components {
+  .skip-link {
+    position: absolute;
+    left: 0.75rem;
+    top: -10rem;
+    z-index: 100;
+    border-radius: var(--oc-radius);
+    background-color: rgb(var(--oc-surface));
+    color: rgb(var(--oc-ink));
+    padding: 0.75rem 1rem;
+    font-size: 0.9375rem;
+    font-weight: 500;
+    box-shadow: var(--oc-shadow-1);
+    text-decoration: underline;
+  }
+  .skip-link:focus,
+  .skip-link:focus-visible {
+    top: 0.75rem;
+  }
+}

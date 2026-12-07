@@ -101,7 +101,7 @@ export default function SetupPage() {
   }
 
   return (
-    <main className="mx-auto flex min-h-screen max-w-sm flex-col justify-center px-6">
+    <main id="main-content" tabIndex={-1} className="mx-auto flex min-h-screen max-w-sm flex-col justify-center px-6">
       <h1 className="font-serif text-3xl">Set up OwnChart</h1>
       <p className="mt-2 text-sm text-muted">
         Create the owner account for this instance. This runs once, on a

@@ -40,7 +40,7 @@ export function VerifyEmailClient({ token }: { token: string }) {
   }, [token]);
 
   return (
-    <main className="mx-auto flex min-h-screen max-w-sm flex-col justify-center px-6">
+    <main id="main-content" tabIndex={-1} className="mx-auto flex min-h-screen max-w-sm flex-col justify-center px-6">
       {state === "verifying" && (
         <>
           <h1 className="font-serif text-3xl">Verifying your email…</h1>

@@ -43,7 +43,15 @@ export default function RootLayout({
 }) {
   return (
     <html lang="en" className={`${sans.variable} ${serif.variable}`}>
-      <body className="min-h-screen font-sans antialiased">{children}</body>
+      <body className="min-h-screen font-sans antialiased">
+        {/* First Tab stop on every page. Each layout's <main> carries
+            id="main-content"; on mobile this skips the top bar and menu
+            button, on desktop the whole sidebar. */}
+        <a href="#main-content" className="skip-link">
+          Skip to main content
+        </a>
+        {children}
+      </body>
     </html>
   );
 }

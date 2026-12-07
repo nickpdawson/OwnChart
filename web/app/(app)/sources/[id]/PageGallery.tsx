@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useFocusTrap } from "@/lib/useFocusTrap";
 
 type AnchorReadout = {
   id: string;
@@ -21,6 +22,11 @@ export function PageGallery({
   const [highlight, setHighlight] = useState<{ kind: "page" | "anchor"; key: string } | null>(null);
   const [anchors, setAnchors] = useState<AnchorReadout[]>([]);
   const [anchorsLoaded, setAnchorsLoaded] = useState(false);
+  const viewerRef = useRef<HTMLDivElement | null>(null);
+  const viewerCloseRef = useRef<HTMLButtonElement | null>(null);
+  // Full-size page viewer: focus to Close, Tab stays inside, Escape
+  // closes, focus returns to the thumbnail that opened it.
+  useFocusTrap(openPage !== null, viewerRef, () => setOpenPage(null), viewerCloseRef);
 
   // Pull all evidence anchors for this source so we can show the
   // supporting text excerpts alongside each page.
@@ -101,6 +107,7 @@ export function PageGallery({
               <button
                 type="button"
                 onClick={() => setOpenPage(p.page)}
+                data-page-open={p.page}
                 className="block w-full text-left"
                 aria-label={`Enlarge page ${p.page}`}
               >
@@ -181,16 +188,19 @@ export function PageGallery({
 
       {openPage !== null && (
         <div
+          ref={viewerRef}
           role="dialog"
           aria-modal="true"
+          aria-label={`Page ${openPage}, full size`}
           onClick={() => setOpenPage(null)}
           className="fixed inset-0 z-30 flex items-center justify-center bg-black/70 p-4"
         >
           <button
+            ref={viewerCloseRef}
             type="button"
             onClick={() => setOpenPage(null)}
-            aria-label="Close"
-            className="absolute right-4 top-4 rounded-md bg-surface px-3 py-1.5 text-sm"
+            aria-label="Close page viewer"
+            className="absolute right-4 top-4 min-h-11 rounded-md bg-surface px-4 py-2 text-sm"
           >
             Close
           </button>

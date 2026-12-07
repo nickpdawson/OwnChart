@@ -28,7 +28,7 @@ export default function ConsentPage() {
   }
 
   return (
-    <main className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center px-6 py-16">
+    <main id="main-content" tabIndex={-1} className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center px-6 py-16">
       <p className="text-sm uppercase tracking-widest text-muted">Before we begin</p>
       <h1 className="mt-3 font-serif text-3xl">Let an AI provider read your records?</h1>
 
