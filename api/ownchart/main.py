@@ -1,5 +1,5 @@
-from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -8,16 +8,16 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .core.config import get_settings
 from .core.db import SessionLocal
-from .core.logger import configure_logging, get_logger
-from .core.demo_session import DemoSessionMiddleware
-from .core.seed import seed_provider_connectors
-from .core.upload_audit import upload_audit_from_request
+from .core.demo_calendar_seed import seed_demo_calendar_if_needed
 from .core.demo_data_seed import (
     purge_stale_demo_state_if_needed,
     seed_demo_data_if_needed,
 )
-from .core.demo_calendar_seed import seed_demo_calendar_if_needed
 from .core.demo_seed import seed_demo_user_if_needed
+from .core.demo_session import DemoSessionMiddleware
+from .core.logger import configure_logging, get_logger
+from .core.seed import seed_provider_connectors
+from .core.upload_audit import upload_audit_from_request
 from .llm.egress import LlmEgressDenied
 from .llm.providers.base import ProviderUnavailable
 from .routes import (
@@ -47,11 +47,13 @@ from .routes import (
     llm_providers,
     model_runs,
     sensemaking,
-    settings as settings_routes,
     sources,
     stats,
     timeline,
     topics,
+)
+from .routes import (
+    settings as settings_routes,
 )
 
 configure_logging()
@@ -59,48 +61,94 @@ log = get_logger("ownchart.main")
 settings = get_settings()
 
 
+async def _run_startup_step(name: str, step) -> object | None:
+    """Run one startup step in its own session.
+
+    A failure is logged and rolled back (the session closes without a
+    commit) and does not stop the steps after it. One shared session
+    would let a half-finished demo seed be committed by the purge, and
+    one shared try/except would let any seed error skip the 24h demo
+    purge and setup-token provisioning.
+    """
+    try:
+        async with SessionLocal() as db:
+            return await step(db)
+    except Exception as e:  # noqa: BLE001
+        log.warning("startup_seed_failed", step=name, error=f"{type(e).__name__}: {e}")
+        return None
+
+
+async def _seed_connectors(db) -> None:
+    count = await seed_provider_connectors(db)
+    log.info("startup_seed_done", connectors_upserted=count)
+
+
+async def _recover_clinical_notes(db) -> None:
+    # Recover clinical-note extractions stranded by a mid-extraction
+    # redeploy (the in-process BackgroundTask is lost on restart; vision
+    # jobs get worker-startup recovery, clinical notes need this).
+    from .routes.connectors import reenqueue_stranded_clinical_notes
+    reenqueued = await reenqueue_stranded_clinical_notes(db)
+    log.info("clinical_note_recovery_done", reenqueued=reenqueued)
+
+
+async def _seed_demo_user(db) -> None:
+    seeded_user = await seed_demo_user_if_needed(db)
+    log.info("demo_user_seeded", seeded=seeded_user)
+
+
+async def _seed_demo_data(db) -> None:
+    seeded_data = await seed_demo_data_if_needed(db)
+    log.info("demo_data_seeded", sources=seeded_data)
+
+
+async def _seed_demo_calendar(db) -> None:
+    seeded_cal = await seed_demo_calendar_if_needed(db)
+    log.info("demo_calendar_seeded", events=seeded_cal)
+
+
+async def _purge_demo_state(db) -> None:
+    # Bound leakage window: drop visitor chats / saved events older than
+    # 24h on every restart. Per-visitor scoping in core/demo_session.py
+    # is the primary defense; this is belt-and-suspenders + DB hygiene.
+    purged = await purge_stale_demo_state_if_needed(db)
+    log.info("demo_state_purged", **purged)
+
+
+async def _provision_setup_token(db) -> None:
+    # P0-1: mint/clear the first-owner bootstrap setup token. Runs AFTER
+    # any demo seed so a seeded demo user correctly closes the bootstrap
+    # window. On a genuinely fresh self-host DB (zero users) this logs a
+    # one-time token the operator uses at /setup.
+    from sqlalchemy import func
+    from sqlalchemy import select as _select
+
+    from .core.setup_token import provision_setup_token_if_needed
+    from .models.user import User as _User
+    user_count = (
+        await db.execute(_select(func.count()).select_from(_User))
+    ).scalar_one()
+    provision_setup_token_if_needed(has_users=user_count > 0)
+
+
+async def run_startup_steps() -> None:
+    await _run_startup_step("provider_connectors", _seed_connectors)
+    if not settings.demo_mode:
+        # Skipped in demo mode (seed-only, no real clinical notes, no
+        # LLM spend).
+        await _run_startup_step("clinical_note_recovery", _recover_clinical_notes)
+    if settings.demo_mode:
+        await _run_startup_step("demo_user", _seed_demo_user)
+        await _run_startup_step("demo_data", _seed_demo_data)
+        await _run_startup_step("demo_calendar", _seed_demo_calendar)
+        await _run_startup_step("demo_purge", _purge_demo_state)
+    await _run_startup_step("setup_token", _provision_setup_token)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     log.info("ownchart_api_starting", env=settings.env, demo_mode=settings.demo_mode)
-    try:
-        async with SessionLocal() as db:
-            count = await seed_provider_connectors(db)
-            log.info("startup_seed_done", connectors_upserted=count)
-            if not settings.demo_mode:
-                # Recover clinical-note extractions stranded by a mid-
-                # extraction redeploy (the in-process BackgroundTask is
-                # lost on restart; vision jobs get worker-startup
-                # recovery, clinical notes need this). Skipped in demo
-                # mode (seed-only, no real clinical notes, no LLM spend).
-                from .routes.connectors import reenqueue_stranded_clinical_notes
-                reenqueued = await reenqueue_stranded_clinical_notes(db)
-                log.info("clinical_note_recovery_done", reenqueued=reenqueued)
-            if settings.demo_mode:
-                seeded_user = await seed_demo_user_if_needed(db)
-                log.info("demo_user_seeded", seeded=seeded_user)
-                seeded_data = await seed_demo_data_if_needed(db)
-                log.info("demo_data_seeded", sources=seeded_data)
-                seeded_cal = await seed_demo_calendar_if_needed(db)
-                log.info("demo_calendar_seeded", events=seeded_cal)
-                # Bound leakage window: drop visitor chats / saved
-                # events older than 24h on every restart. Per-visitor
-                # scoping in core/demo_session.py is the primary
-                # defense; this is belt-and-suspenders + DB hygiene.
-                purged = await purge_stale_demo_state_if_needed(db)
-                log.info("demo_state_purged", **purged)
-            # P0-1: mint/clear the first-owner bootstrap setup token. Runs
-            # AFTER any demo seed so a seeded demo user correctly closes the
-            # bootstrap window. On a genuinely fresh self-host DB (zero
-            # users) this logs a one-time token the operator uses at /setup.
-            from sqlalchemy import func, select as _select
-            from .core.setup_token import provision_setup_token_if_needed
-            from .models.user import User as _User
-            user_count = (
-                await db.execute(_select(func.count()).select_from(_User))
-            ).scalar_one()
-            provision_setup_token_if_needed(has_users=user_count > 0)
-    except Exception as e:  # noqa: BLE001
-        log.warning("startup_seed_failed", error=str(e))
+    await run_startup_steps()
     yield
     log.info("ownchart_api_stopping")
 
