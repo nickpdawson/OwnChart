@@ -55,6 +55,7 @@ from .routes import (
 from .routes import (
     settings as settings_routes,
 )
+from .version import VERSION
 
 configure_logging()
 log = get_logger("ownchart.main")
@@ -201,7 +202,7 @@ async def _demo_readonly_middleware(request: Request, call_next):
 
 app = FastAPI(
     title="OwnChart API",
-    version="0.1.0",
+    version=VERSION,
     description="Patient-owned longitudinal health intelligence.",
     lifespan=lifespan,
 )

@@ -33,6 +33,9 @@ dependencies = [
   "cryptography>=48.0.1",
 ]
 
+[project.scripts]
+ownchart = "ownchart.cli:main"
+
 [dependency-groups]
 dev = [
   "ruff>=0.8",
