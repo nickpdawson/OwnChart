@@ -1,9 +1,9 @@
 # OwnChart — published-image override.
 #
-# Additive override that pins the api / worker / web services to the images
-# published to GHCR by .github/workflows/release.yml, instead of building them
-# from source locally. The base infra/docker-compose.yml is unchanged and
-# still builds by default; this file is opt-in.
+# Additive override that pins the api / worker / migrate / web services to
+# the images published to GHCR by .github/workflows/release.yml, instead of
+# building them from source locally. The base infra/docker-compose.yml still
+# builds by default; this file is opt-in.
 #
 # ── Option A: pin by TAG (simple) ────────────────────────────────────────────
 #
@@ -35,7 +35,8 @@
 #     oci://ghcr.io/nickpdawson/ownchart-api@sha256:<api-digest> \
 #     --repo nickpdawson/ownchart
 #
-#   # 3. Pin the refs (api + worker share the api image) and deploy WITHOUT --build:
+#   # 3. Pin the refs (api, worker and migrate share the api image) and deploy
+#   #    WITHOUT --build:
 #   export OWNCHART_API_REF="@sha256:<api-digest>"
 #   export OWNCHART_WEB_REF="@sha256:<web-digest>"
 #   docker compose -f infra/docker-compose.yml -f infra/docker-compose.images.yml \
@@ -47,9 +48,10 @@
 # falls back to `:${OWNCHART_IMAGE_TAG:-latest}` — i.e. the exact tag behaviour
 # above, unchanged. Setting a `@sha256:…` ref overrides the tag for that image.
 #
-# `worker` shares the api image (same Dockerfile, different command), so both
-# point at ownchart-api. Postgres and Redis run published upstream images in
-# the base file (see the TODO at the bottom to digest-pin those too).
+# `worker` and `migrate` share the api image (same Dockerfile, different
+# command), so all three point at ownchart-api. Postgres and Redis run
+# published upstream images in the base file (see the TODO at the bottom to
+# digest-pin those too).
 
 name: ownchart
 
@@ -58,6 +60,10 @@ services:
     image: ghcr.io/nickpdawson/ownchart-api${OWNCHART_API_REF:-:${OWNCHART_IMAGE_TAG:-latest}}
 
   worker:
+    image: ghcr.io/nickpdawson/ownchart-api${OWNCHART_API_REF:-:${OWNCHART_IMAGE_TAG:-latest}}
+
+  # One-shot `alembic upgrade head` from the same api image.
+  migrate:
     image: ghcr.io/nickpdawson/ownchart-api${OWNCHART_API_REF:-:${OWNCHART_IMAGE_TAG:-latest}}
 
   web:

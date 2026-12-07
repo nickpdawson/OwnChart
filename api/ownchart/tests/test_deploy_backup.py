@@ -68,7 +68,7 @@ printf '%s\n' "$*" >> "$SHIM_LOG_DIR/docker_argv.log"
 shift
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -f|--env-file) shift 2 ;;
+    -f|--env-file|--project-name) shift 2 ;;
     *) break ;;
   esac
 done
@@ -84,11 +84,25 @@ case "$sub" in
     exit 0
     ;;
   up)
+    if [[ " $* " == *" --wait "* && -n "${FAKE_PG_WAIT_FAIL:-}" ]]; then
+      echo "postgres did not become healthy" >&2
+      exit 1
+    fi
     if [[ " $* " == *" postgres"* ]]; then
       echo "PG_ONLY_UP $*" >> "$SHIM_LOG_DIR/events.log"
     else
       echo "COMPOSE_UP $*" >> "$SHIM_LOG_DIR/events.log"
     fi
+    exit 0
+    ;;
+  build)
+    echo "COMPOSE_BUILD $*" >> "$SHIM_LOG_DIR/events.log"
+    [[ -n "${FAKE_BUILD_FAIL:-}" ]] && { echo "build failed" >&2; exit 1; }
+    exit 0
+    ;;
+  run)
+    echo "MIGRATE $*" >> "$SHIM_LOG_DIR/events.log"
+    [[ -n "${FAKE_MIGRATE_FAIL:-}" ]] && { echo "alembic: migration failed" >&2; exit 1; }
     exit 0
     ;;
   logs|down)
@@ -226,7 +240,7 @@ def test_existing_db_good_dump_then_compose_up(deploy: Deploy) -> None:
     assert events.index("PG_DUMP") < events.index("PG_RESTORE_CHECK")
     up_at = next(i for i, e in enumerate(events) if e.startswith("COMPOSE_UP"))
     assert up_at > events.index("PG_RESTORE_CHECK")
-    assert "--build" in events[up_at]
+    assert events[0].startswith("COMPOSE_BUILD")
     dumps = deploy.dumps()
     assert len(dumps) == 1
     assert dumps[0].read_bytes().startswith(b"PGDMP")
@@ -241,7 +255,8 @@ def test_no_build_also_backs_up_before_up(deploy: Deploy) -> None:
     assert r.returncode == 0, r.stderr
     events = deploy.events()
     up = [e for e in events if e.startswith("COMPOSE_UP")]
-    assert up and "--build" not in up[0]
+    assert up
+    assert not any(e.startswith("COMPOSE_BUILD") for e in events)
     assert events.index("PG_DUMP") < events.index(up[0])
     assert len(deploy.dumps()) == 1
 
@@ -302,7 +317,7 @@ def test_stopped_container_is_started_alone(deploy: Deploy) -> None:
     r = deploy.run()
     assert r.returncode == 0, r.stderr
     events = deploy.events()
-    assert events[0].startswith("PG_ONLY_UP")
+    assert [e for e in events if not e.startswith("COMPOSE_BUILD")][0].startswith("PG_ONLY_UP")
     assert events.index("PG_DUMP") < next(
         i for i, e in enumerate(events) if e.startswith("COMPOSE_UP")
     )
@@ -395,7 +410,10 @@ def test_docker_query_failure_aborts(deploy: Deploy) -> None:
     r = deploy.run(FAKE_PS_FAIL="1")
     assert r.returncode != 0
     assert "could not query docker compose" in r.stderr
-    assert deploy.events() == []
+    ev = deploy.events()
+    assert "PG_DUMP" not in ev
+    assert not any(e.startswith("MIGRATE") for e in ev)
+    assert not deploy.compose_up_ran()
 
 
 def test_low_disk_space_aborts_before_dump(deploy: Deploy) -> None:

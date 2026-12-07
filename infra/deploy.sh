@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# OwnChart deploy: rsync repo to Maverick + remote `docker compose up -d --build`.
+# OwnChart deploy: rsync the repo to the host, build, back up, migrate, roll out.
 #
 # Usage:
 #   bash infra/deploy.sh                  # full deploy
@@ -7,10 +7,14 @@
 #   bash infra/deploy.sh --logs           # tail remote logs
 #   bash infra/deploy.sh --down           # stop remote stack (does NOT delete data)
 #
-# Every path that runs `compose up` (full and --no-build) first takes a
-# verified pg_dump of the existing database (infra/pre-deploy-backup.sh),
-# because the api container runs `alembic upgrade head` on start. If that
-# backup fails, the deploy stops before any container is touched.
+# Order on every path that runs `compose up` (full and --no-build):
+#   1. build images (skipped with --no-build)
+#   2. verified pg_dump of the existing database (infra/pre-deploy-backup.sh)
+#   3. `alembic upgrade head` in a one-shot migrate container
+#   4. `compose up -d` rolls out api/worker/web
+# A failure in 1-3 stops the deploy while the old api/worker/web keep
+# running. The api container itself never migrates (see the migrate
+# service in infra/docker-compose.yml).
 #
 # This script never prints secrets and never commits .env to git. Secret
 # values reach the remote over ssh stdin, never in ssh argv.
@@ -230,9 +234,22 @@ OWNCHART_SMTP_PASSWORD=${OWNCHART_SMTP_PASSWORD:-}
 EOF
 fi
 
+REMOTE_COMPOSE="cd ${REMOTE_DIR_Q} && docker compose -f infra/docker-compose.yml --env-file infra/.env"
+
+# --- build -------------------------------------------------------------------
+# Build before the backup so a broken image fails the deploy early and the
+# backup is as close as possible to the migration.
+if [[ "${1:-}" != "--no-build" ]]; then
+  echo "→ remote: build images"
+  if ! ssh "${REMOTE_USER}@${REMOTE_HOST}" "${REMOTE_COMPOSE} build"; then
+    echo "❌ Image build failed. Deploy aborted; nothing was backed up, migrated or restarted." >&2
+    exit 1
+  fi
+fi
+
 # --- pre-deploy backup ------------------------------------------------------
-# Both `up -d` variants below restart the api, which runs alembic upgrade.
-# Back up first; on any failure stop here, before a container is touched.
+# On any failure stop here, before the migration and before any app
+# container is touched.
 echo "→ pre-deploy Postgres backup (keeping ${BACKUP_KEEP})"
 if ! ssh "${REMOTE_USER}@${REMOTE_HOST}" \
     "bash ${REMOTE_DIR_Q}/infra/pre-deploy-backup.sh ${REMOTE_DIR_Q} ${BACKUP_KEEP}"; then
@@ -241,15 +258,26 @@ if ! ssh "${REMOTE_USER}@${REMOTE_HOST}" \
   exit 1
 fi
 
-# --- compose up -------------------------------------------------------------
-if [[ "${1:-}" == "--no-build" ]]; then
-  COMPOSE_CMD="docker compose -f infra/docker-compose.yml --env-file infra/.env up -d"
-else
-  COMPOSE_CMD="docker compose -f infra/docker-compose.yml --env-file infra/.env up -d --build"
+# --- migrate -----------------------------------------------------------------
+# Postgres first (alone, and not recreated, so the migration runs against
+# the server that was just backed up), then the one-shot migrate container.
+# The old api/worker/web keep serving until the rollout below.
+echo "→ remote: alembic upgrade head (migrate service)"
+if ! ssh "${REMOTE_USER}@${REMOTE_HOST}" \
+    "${REMOTE_COMPOSE} up -d --no-recreate --wait postgres && ${REMOTE_COMPOSE} run --rm -T --no-deps migrate </dev/null"; then
+  echo "❌ Migration failed. Deploy aborted; api/worker/web were not rolled out." >&2
+  echo "   The pre-deploy dump is in data/backups/ on the host if the schema needs restoring." >&2
+  exit 1
 fi
 
-echo "→ remote: ${COMPOSE_CMD}"
-ssh "${REMOTE_USER}@${REMOTE_HOST}" "cd ${REMOTE_DIR_Q} && ${COMPOSE_CMD}"
+# --- roll out ---------------------------------------------------------------
+# Images are already built; `up` re-runs migrate as a no-op before api/worker.
+echo "→ remote: docker compose up -d"
+if ! ssh "${REMOTE_USER}@${REMOTE_HOST}" "${REMOTE_COMPOSE} up -d"; then
+  echo "❌ Rollout failed after a successful migration. Check 'bash infra/deploy.sh --logs';" >&2
+  echo "   the pre-deploy dump is in data/backups/ on the host." >&2
+  exit 1
+fi
 
 echo "→ smoke check"
 sleep 3

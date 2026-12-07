@@ -37,10 +37,12 @@ services:
       # Loopback only; distinct port from production stack (8802).
       - "127.0.0.1:9982:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ownchart} -d ${POSTGRES_DB:-ownchart_demo}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-ownchart} -d ${POSTGRES_DB:-ownchart_demo}"]
       interval: 5s
       timeout: 5s
       retries: 10
+      # First init of a new data dir can take longer than 10 x 5s.
+      start_period: 60s
 
   redis:
     image: redis:7-alpine
@@ -58,13 +60,16 @@ services:
     build:
       context: ../api
       dockerfile: Dockerfile
+    image: ownchart-demo-api
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-    environment:
+      migrate:
+        condition: service_completed_successfully
+    environment: &api_environment
       OWNCHART_ENV: prod
       OWNCHART_DEBUG_PAYLOADS: "false"
       OWNCHART_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ownchart}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ownchart_demo}
@@ -102,7 +107,7 @@ services:
       OWNCHART_DEMO_ALLOW_INGEST: ${OWNCHART_DEMO_ALLOW_INGEST:-false}
       OWNCHART_CONNECTORS_SEED_PATH: /app/infra/connectors.seed.yaml
       OWNCHART_CONFIG_PATH: /app/infra/config.yaml
-    volumes:
+    volumes: &api_volumes
       - ../data-demo:/data
       # Demo-specific seed: enables the Epic FHIR sandbox connector so
       # visitors can walk through the SMART-on-FHIR connect flow. Prod's
@@ -112,22 +117,49 @@ services:
       - ./demo_data:/app/infra/demo_data:ro
     ports:
       - "127.0.0.1:9981:8000"
-    command:
-      - sh
-      - -c
-      - |
-        alembic upgrade head && exec uvicorn ownchart.main:app --host 0.0.0.0 --port 8000
+    command: ["uvicorn", "ownchart.main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+  # One-shot schema migration. deploy-demo.sh runs it explicitly before
+  # `up` (`compose run --rm -T --no-deps migrate`; the demo data is synthetic,
+  # so there is no backup step), and api and worker wait for it to finish
+  # successfully, so a plain `up -d` still migrates before the app starts.
+  # The api command no longer migrates: a container restart (crash, host
+  # reboot, rollback to an older image) never changes the schema. An older
+  # image cannot upgrade a newer database; alembic fails on the unknown
+  # revision and api/worker stay down instead of running against a schema
+  # they don't know.
+  # api, worker and migrate share one image name (ownchart-demo-api), so the
+  # migration always runs exactly the code api and worker will run, also
+  # when images are not rebuilt.
+  migrate:
+    build:
+      context: ../api
+      dockerfile: Dockerfile
+    image: ownchart-demo-api
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: *api_environment
+    volumes: *api_volumes
+    command: ["alembic", "upgrade", "head"]
+    # The image's HEALTHCHECK probes uvicorn on :8000; a one-shot has none.
+    healthcheck:
+      disable: true
 
   worker:
     build:
       context: ../api
       dockerfile: Dockerfile
+    image: ownchart-demo-api
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       api:
         condition: service_started
     environment:
