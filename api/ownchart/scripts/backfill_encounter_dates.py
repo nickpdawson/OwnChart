@@ -10,9 +10,12 @@ Run inside the api container:
 
     docker compose exec api python -m ownchart.scripts.backfill_encounter_dates
 
-Idempotent: only updates facts whose `date_start IS NULL`. Reads each
-`fhir_bundle` SourceDocument's stored JSON to resolve the encounter
-graph; never re-fetches from the EHR.
+Idempotent: only updates facts whose `date_start IS NULL`. Each dated
+fact gets the same `date_provenance` live sync would stamp ('explicit',
+'issued_approximate' or 'encounter_proximate'), so display surfaces that
+filter to 'explicit' do not mistake an encounter date for the event
+date. Reads each `fhir_bundle` SourceDocument's stored JSON to resolve
+the encounter graph; never re-fetches from the EHR.
 """
 
 from __future__ import annotations
@@ -22,8 +25,10 @@ import json
 import sys
 import uuid
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.db import SessionLocal
 from ..core.logger import get_logger
@@ -38,15 +43,12 @@ from ..routes.connectors import (
 log = get_logger("ownchart.scripts.backfill_encounter_dates")
 
 
-async def _backfill_for_source(db, src: SourceDocument) -> tuple[int, int]:
-    """Apply encounter-date fallback to facts anchored to one fhir_bundle source.
-
-    Returns (facts_examined, facts_updated).
-    """
+def _load_snapshot(src: SourceDocument) -> dict[str, Any] | None:
+    """Read the stored FHIR snapshot JSON for one source, or None if unusable."""
     bundle_path = Path(src.storage_uri)
     if not bundle_path.exists():
         log.warning("fhir_bundle_missing_on_disk", source_id=str(src.id), path=str(bundle_path))
-        return (0, 0)
+        return None
     try:
         snap = json.loads(bundle_path.read_text(encoding="utf-8"))
     except Exception as e:  # noqa: BLE001
@@ -55,14 +57,29 @@ async def _backfill_for_source(db, src: SourceDocument) -> tuple[int, int]:
             source_id=str(src.id),
             error=f"{type(e).__name__}: {e}",
         )
+        return None
+    if not isinstance(snap, dict):
+        log.warning("fhir_bundle_not_object", source_id=str(src.id))
+        return None
+    return snap
+
+
+async def _backfill_for_source(db: AsyncSession, src: SourceDocument) -> tuple[int, int]:
+    """Apply the date-resolution chain to undated facts anchored to one fhir_bundle source.
+
+    Returns (facts_examined, facts_updated).
+    """
+    snap = _load_snapshot(src)
+    if snap is None:
         return (0, 0)
 
+    # No early return on an empty index: a resource's own date (e.g.
+    # performedPeriod, added after some facts were ingested) can still
+    # resolve when the bundle carries no dated Encounters.
     encounter_dates = _build_encounter_date_index(snap)
-    if not encounter_dates:
-        return (0, 0)
 
     # Build {section_path → resource} so we can look up by anchor.
-    resource_by_section: dict[str, dict] = {}
+    resource_by_section: dict[str, dict[str, Any]] = {}
     for rt, resources in snap.items():
         if not isinstance(resources, list):
             continue
@@ -105,11 +122,12 @@ async def _backfill_for_source(db, src: SourceDocument) -> tuple[int, int]:
         # exists` — earlier ingests ran before the performedPeriod fix
         # landed, so facts with null date_start may now resolve to a
         # date that *is* on the resource itself.
-        ds, dp = _date_for_with_fallback(res, encounter_dates)
+        ds, dp, prov = _date_for_with_fallback(res, encounter_dates)
         if ds is None:
             continue
         f.date_start = ds
         f.date_precision = dp or "day"
+        f.date_provenance = prov
         updated += 1
 
     if updated:
@@ -140,7 +158,8 @@ async def main() -> int:
     print(
         f"Encounter-date backfill complete. "
         f"Sources scanned: {len(srcs)}; updated: {sources_touched}. "
-        f"Facts examined (null date_start, FHIR-anchored): {total_examined}; updated: {total_updated}."
+        f"Facts examined (null date_start, FHIR-anchored): {total_examined}; "
+        f"updated: {total_updated}."
     )
     return 0
 
