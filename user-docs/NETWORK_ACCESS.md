@@ -20,7 +20,9 @@
 
 Only the reverse proxy is on the public surface. OwnChart itself binds
 the web container to `0.0.0.0:8800` (so the proxy can reach it) and
-keeps `postgres`, `redis`, and `api` bound to loopback only.
+binds `api` to loopback only (`127.0.0.1:8801`). `postgres` and `redis`
+publish no host port; they sit on an internal Docker network with no
+route out (see [INSTALL.md](./INSTALL.md#services)).
 
 ## The non-negotiable: HTTPS
 
@@ -111,8 +113,8 @@ If you're forwarding ports on a home router:
   Do not forward 8800 directly.
 - Front 8800 with your reverse proxy on the same host (or a different
   host on your LAN).
-- Block all other inbound traffic. The Postgres and Redis ports are
-  loopback-only inside Compose by default; keep it that way.
+- Block all other inbound traffic. Postgres and Redis publish no host
+  port, and the api publishes on loopback only; keep it that way.
 - Audit your router's UPnP setting — disable it. Auto-opened ports
   defeat the firewall.
 
