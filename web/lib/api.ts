@@ -900,6 +900,15 @@ export type Significance = (typeof SIGNIFICANCE_CHOICES)[number];
 // ---------------------------------------------------------------------------
 // Conversations (docs/10).
 
+// Claim-level support (ownchart#22). Defined in a pure module so client
+// components and node checks can use them without next/headers.
+export type {
+  AuditSummary,
+  Claim,
+  ClaimSupport,
+  CitationAudit,
+} from "./claimSupport";
+
 export type ConvCitation = {
   id: string;
   citation_type: string;

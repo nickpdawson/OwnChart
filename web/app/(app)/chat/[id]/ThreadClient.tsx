@@ -10,6 +10,8 @@ import type {
   ProviderShape,
 } from "@/lib/api";
 import { SaveMenu } from "./SaveMenu";
+import { flaggedClaims, readAudit, readClaims, summarizeAudit } from "@/lib/claimSupport";
+import { AuditNotice, FlaggedClaimList } from "../../ClaimSupportNotice";
 
 function fmtTime(iso: string): string {
   try {
@@ -666,9 +668,14 @@ function Bubble({
       : null;
   const predatesChanges =
     !isUser && writtenAgainst !== null && currentRevision !== null && writtenAgainst !== currentRevision;
-  const audit = msg.structured_output?.citation_audit as
-    | { accepted?: number; dropped?: number }
-    | undefined;
+  // Claim-level flags (ownchart#22). Older answers have no `claims` and
+  // only `dropped` in the audit; both readers handle that.
+  const claims = isUser ? [] : readClaims(msg.structured_output?.claims);
+  const auditSummary = summarizeAudit(
+    isUser ? null : readAudit(msg.structured_output?.citation_audit),
+    claims,
+  );
+  const flagged = flaggedClaims(claims);
   return (
     <li
       className={
@@ -693,13 +700,8 @@ function Bubble({
         </p>
       )}
       <MessageBody content={msg.content} />
-      {audit && (audit.dropped ?? 0) > 0 && (
-        <p className="mt-2 text-xs text-muted">
-          {audit.dropped} citation{audit.dropped === 1 ? "" : "s"} the model offered could
-          not be matched to your records and {audit.dropped === 1 ? "was" : "were"} removed.
-          Treat sentences without evidence links as the model&apos;s reading, not your record.
-        </p>
-      )}
+      <FlaggedClaimList items={flagged} />
+      {auditSummary.needsNotice && <AuditNotice summary={auditSummary} className="mt-2" />}
       {msg.citations.length > 0 && (
         <div className="mt-3">
           <p className="text-xs uppercase tracking-widest text-muted">
