@@ -117,6 +117,11 @@ services:
       # Configure the iOS app's Automations → REST API tab with the
       # same token. When unset, /api/auto-export/push returns 503.
       OWNCHART_AUTO_EXPORT_TOKEN: ${OWNCHART_AUTO_EXPORT_TOKEN:-}
+      # Optional first-owner setup token (user-docs/INSTALL.md step 5).
+      # Unset or empty: api generates one per boot into data/setup_token.
+      # Set: api uses this value until the owner exists. Remove it from
+      # infra/.env after setup. Read by core/setup_token.py.
+      OWNCHART_SETUP_TOKEN: ${OWNCHART_SETUP_TOKEN:-}
       # Demo mode forces read-only at the API; pairs with the front-end
       # demo banner. See infra/docker-compose.demo.yml.
       OWNCHART_DEMO_MODE: ${OWNCHART_DEMO_MODE:-false}

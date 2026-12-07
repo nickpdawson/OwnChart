@@ -215,10 +215,10 @@ docker compose -f infra/docker-compose.yml --env-file infra/.env logs api \
 ```
 
 If `api` has restarted since the stack came up, there is more than
-one such line. Only the last one is valid. If a
-`setup_token_file_write_failed` line follows it, that token does not
-work (unless you pinned it): fix the `data/` ownership as shown in the
-table further down, then restart `api`.
+one such line. Only the last one is valid. If `api` could not write
+`data/setup_token` and you did not pin a token, it prints no token at
+all: the log shows `setup_token_unavailable` instead. Fix the `data/`
+ownership as shown in the table further down, then restart `api`.
 
 **From the file.**
 
@@ -235,9 +235,9 @@ docker compose -f infra/docker-compose.yml --env-file infra/.env exec api cat /d
 ```
 
 **Choose it yourself.** For scripted installs you can set the token
-ahead of time with `OWNCHART_SETUP_TOKEN`. The stock compose file
-does not pass this variable to the `api` container, so putting it in
-`infra/.env` alone does nothing. Add it with a second compose file:
+ahead of time with `OWNCHART_SETUP_TOKEN` in `infra/.env`. The stock
+compose file passes it to the `api` container. Left out or empty, `api`
+generates a token as described above.
 
 1. Generate a value and add it to `infra/.env`:
 
@@ -245,30 +245,18 @@ does not pass this variable to the `api` container, so putting it in
    echo "OWNCHART_SETUP_TOKEN=$(tr -dc 'A-Za-z0-9_-' </dev/urandom | head -c 43)" >> infra/.env
    ```
 
-2. Create `infra/docker-compose.setup.yml`:
-
-   ```yaml
-   services:
-     api:
-       environment:
-         OWNCHART_SETUP_TOKEN: ${OWNCHART_SETUP_TOKEN:?set in infra/.env}
-   ```
-
-3. Start the stack with both files:
+2. Start (or recreate) the stack with step 4's command:
 
    ```sh
-   docker compose -f infra/docker-compose.yml -f infra/docker-compose.setup.yml \
-     --env-file infra/.env up -d --build
+   docker compose -f infra/docker-compose.yml --env-file infra/.env up -d --build
    ```
 
 While the database has no users, `api` uses your value instead of a
 random one (and still copies it to `data/setup_token`). Restarts keep
 the same token. After you create the owner, the value stops working
 but stays in the container's environment: delete the
-`OWNCHART_SETUP_TOKEN` line from `infra/.env`, delete
-`infra/docker-compose.setup.yml`, and run step 4's `up -d` command
-again with only `infra/docker-compose.yml` so `api` is recreated
-without it.
+`OWNCHART_SETUP_TOKEN` line from `infra/.env` and run the `up -d`
+command again so `api` is recreated without it.
 
 #### Use the token
 
@@ -291,8 +279,9 @@ Before the owner exists, you can always get a working token:
 |---|---|
 | The page says "That setup token isn't valid" | Copy the token again from the last `setup_token_provisioned` log line or from `data/setup_token` and retry. A token from before the latest `api` restart no longer works. |
 | `data/setup_token` is gone or you can't find the log line | Restart `api` and read the new token: `docker compose -f infra/docker-compose.yml --env-file infra/.env restart api`. With a pinned token, the same value comes back. |
-| Log shows `setup_token_file_write_failed` | `data/` is not writable by UID 1000, often because Docker created it as root on first start. Without a pinned token, the token in the log does not work. Run `sudo chown 1000:1000 data/` (not `-R`: `data/postgres/` belongs to the Postgres container user), restart `api`, and use the new token. |
-| The page says "Something went wrong" | Usually the password is shorter than 8 characters, or you hit the rate limit: 10 account-creation attempts per 5 minutes, counted per IP address and per email. Use a longer password, or wait 5 minutes and try again. |
+| Log shows `setup_token_unavailable` (after `setup_token_file_write_failed`) and no token | `data/` is not writable by UID 1000, often because Docker created it as root on first start, so no token is active. Run `sudo chown 1000:1000 data/` (not `-R`: `data/postgres/` belongs to the Postgres container user), restart `api`, and use the new token. |
+| The page says "Password must be 8–256 characters and not blank." | Pick a password in that range. |
+| The page says "Too many attempts" | You hit the rate limit: 10 account-creation attempts per 5 minutes, counted per IP address and per email. Wait for the time the page shows, then try again. |
 
 After the owner exists there is no setup token and `/setup` cannot
 create another owner. With the default
