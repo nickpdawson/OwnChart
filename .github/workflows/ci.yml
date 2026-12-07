@@ -28,9 +28,15 @@
 
 name: CI
 
+# Push: every branch, so a worker's feature branch (e.g. ops/5-ci-every-branch)
+# goes green before it reaches review. `**` also matches names with slashes.
+# Because only a branches filter is set, tag pushes do NOT trigger CI; the tag
+# points at a commit that already ran CI on its branch, and release.yml's
+# verify-ci looks that run up by head SHA.
+# Pull requests: only those targeting dev/main.
 on:
   push:
-    branches: [dev, main]
+    branches: ["**"]
   pull_request:
     branches: [dev, main]
 
@@ -38,10 +44,13 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same ref cancels the older in-flight run.
+# A newer push to the same ref cancels the older in-flight run, except on dev
+# and main, where a started run is never cancelled (release.yml refuses a tag
+# whose commit has no successful CI run). GitHub still drops a queued run when
+# a newer one replaces it, so tag main's tip, not an older dev commit.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/dev' && github.ref != 'refs/heads/main' }}
 
 jobs:
   api-tests:
