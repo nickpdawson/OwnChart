@@ -520,7 +520,10 @@ async def test_detail_hides_other_visitors_linked_conversations(demo: None) -> N
     _member(db, seeded, b_conv.id, "conversation")
     out = await eps.get_episode_route(seeded.id, _req(VISITOR_A), CTX, db)
     ids = {c.id for c in out.related_conversations}
-    assert ids == {str(seeded_conv.id), str(a_conv.id)}
+    # ownchart#102: nothing seeds conversations, so an unstamped one is
+    # nobody's and stays hidden like another visitor's.
+    assert ids == {str(a_conv.id)}
+    assert str(seeded_conv.id) not in ids
 
 
 # ---------------------------------------------------------------------------
@@ -546,12 +549,15 @@ async def test_promote_own_candidate_stamps_visitor(demo: None) -> None:
     assert await _status(eps.get_episode_route(ep.id, _req(VISITOR_B), CTX, db)) == 404
 
 
-async def test_promote_seeded_candidate_leaves_it_pending(demo: None) -> None:
+async def test_promote_unstamped_candidate_refused(demo: None) -> None:
+    # ownchart#102: a candidate from an unstamped conversation is
+    # nobody's, so no visitor may promote it.
     db: Any = FakeDB()
     cand = _candidate(db, _conversation(db, "seeded EI"))
-    out = await eps.promote_candidate_route(cand.id, _req(VISITOR_A), None, CTX, db)
-    assert db.rows[Episode][uuid.UUID(out.id)].payload["demo_session_id"] == VISITOR_A
+    assert await _status(eps.promote_candidate_route(
+        cand.id, _req(VISITOR_A), None, CTX, db)) == 404
     assert cand.disposition == "pending"
+    assert db.of(Episode) == []
 
 
 async def test_promote_or_attach_another_visitors_candidate_refused(demo: None) -> None:

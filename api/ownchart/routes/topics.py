@@ -16,10 +16,13 @@ from ..core.auth_context import AuthContext, get_auth_context, require_role
 from ..core.consent import require_phi_consent
 from ..core.db import get_session
 from ..core.logger import get_logger
+from ..core.config import get_settings
 from ..core.demo_session import (
-    apply_demo_session_scope,
     demo_scope_visible,
     demo_seeded_or_owned_clause,
+    demo_session_owns,
+    get_demo_session_id,
+    require_demo_session_id,
 )
 from ..llm import call_with_tool, get_registry
 from ..models.brief_message import BriefMessage
@@ -326,13 +329,21 @@ async def create_topic(
     every dossier surface's retrieval.
     """
     user = ctx.user
+    # ownchart#102: without the visitor cookie the row would carry no
+    # stamp and read as seeded to every demo visitor.
+    demo_sid = require_demo_session_id(request)
     slug = _slugify(body.name)
-    existing = await db.execute(
+    existing = (await db.execute(
         select(Topic)
         .where(Topic.person_record_id == ctx.active_record_id)
         .where(Topic.slug == slug)
-    )
-    if existing.scalar_one_or_none() is not None:
+    )).scalar_one_or_none()
+    if existing is not None:
+        if demo_sid and not demo_session_owns(existing.scope, request):
+            # Don't echo the slug: it may be another visitor's dossier.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail="Choose another name.",
+            )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Topic '{slug}' already exists",
@@ -346,7 +357,7 @@ async def create_topic(
         created_by=user.id,
         person_record_id=ctx.active_record_id,
         # MED-7: per-visitor demo isolation marker (NULL outside demo).
-        scope=apply_demo_session_scope(None, request) or None,
+        scope={"demo_session_id": demo_sid} if demo_sid else None,
     )
     db.add(t)
     await db.commit()
@@ -385,6 +396,28 @@ async def _resolve_topic_or_404(
         # Don't disclose that another visitor's dossier exists.
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Topic not found")
     return t
+
+
+DEMO_SEEDED_TOPIC_READ_ONLY = "Demo mode: sample dossiers are read-only."
+
+
+def _require_demo_topic_write(topic: Topic, request: Request) -> None:
+    """Gate a write to a Topic's own shared rows (brief, brief thread).
+
+    No-op outside demo mode. In demo mode the visitor needs the session
+    cookie (403) and must own the dossier: a seeded dossier's brief and
+    thread are shown to every visitor, so a write there would publish
+    one visitor's text to the next (ownchart#102). Call after
+    ``_resolve_topic_or_404(..., request=request)``, which already 404s
+    other visitors' dossiers.
+    """
+    if not get_settings().demo_mode:
+        return
+    require_demo_session_id(request)
+    if not demo_session_owns(topic.scope, request):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=DEMO_SEEDED_TOPIC_READ_ONLY,
+        )
 
 
 def _cluster_id_for(fact_type: str, normalized_label: str) -> str:
@@ -732,6 +765,7 @@ async def generate_exec_brief(
     topic = await _resolve_topic_or_404(
         db, slug, person_record_id=ctx.active_record_id, request=request,
     )
+    _require_demo_topic_write(topic, request)
     facts = await facts_for_topic(
         db, topic, person_record_id=ctx.active_record_id,
     )
@@ -951,17 +985,30 @@ async def list_topic_conversations(
     topic = await _resolve_topic_or_404(
         db, slug, person_record_id=ctx.active_record_id, request=request,
     )
-    rows = list((await db.execute(
+    stmt = (
         select(Conversation)
         .where(Conversation.user_id == user.id)
         .where(Conversation.person_record_id == ctx.active_record_id)
         .where(Conversation.archived.is_(False))
         .where(_text("scope->>'topic_slug' = :slug").bindparams(slug=topic.slug))
-        .order_by(
+    )
+    # Demo: a seeded dossier is shared, its chats are not. Only this
+    # visitor's own conversations list here (ownchart#102).
+    if get_settings().demo_mode:
+        sid = get_demo_session_id(request)
+        if not sid:
+            return []
+        stmt = stmt.where(
+            _text("conversations.scope->>'demo_session_id' = :dsid")
+            .bindparams(dsid=sid)
+        )
+    rows = list((await db.execute(
+        stmt.order_by(
             Conversation.last_message_at.desc().nullslast(),
             Conversation.created_at.desc(),
         )
     )).scalars().all())
+    rows = [r for r in rows if demo_session_owns(r.scope, request)]
 
     def _attached_at_key(r: Conversation):
         # Returns (has_explicit_attach: 0|1, attached_at_iso_string)
@@ -1008,31 +1055,45 @@ async def get_or_create_topic_conversation(
     from ..llm.conversations import create_conversation
     from ..models.conversation import Conversation
     user = ctx.user
+    # Demo: the new conversation must carry the visitor stamp, or it
+    # would match no visitor's filter (ownchart#102). 403 without it.
+    demo_sid = require_demo_session_id(request)
     topic = await _resolve_topic_or_404(
         db, slug, person_record_id=ctx.active_record_id, request=request,
     )
 
     # Manual scope.topic_slug lookup — JSONB containment query.
     from sqlalchemy import text as _text
-    row = (await db.execute(
+    stmt = (
         select(Conversation)
         .where(Conversation.user_id == user.id)
         .where(Conversation.person_record_id == ctx.active_record_id)
         .where(Conversation.kind == "dossier_followup")
         .where(Conversation.archived.is_(False))
         .where(_text("scope->>'topic_slug' = :slug").bindparams(slug=topic.slug))
-        .order_by(Conversation.last_message_at.desc().nullslast(),
-                  Conversation.created_at.desc())
+    )
+    if demo_sid:
+        # Reuse only this visitor's thread, never another visitor's.
+        stmt = stmt.where(
+            _text("conversations.scope->>'demo_session_id' = :dsid")
+            .bindparams(dsid=demo_sid)
+        )
+    row = (await db.execute(
+        stmt.order_by(Conversation.last_message_at.desc().nullslast(),
+                      Conversation.created_at.desc())
         .limit(1)
     )).scalar_one_or_none()
-    if row is not None:
+    if row is not None and demo_session_owns(row.scope, request):
         return TopicConversationOut(conversation_id=str(row.id), created=False)
 
+    new_scope: dict[str, str] = {"type": "topic", "topic_slug": topic.slug}
+    if demo_sid:
+        new_scope["demo_session_id"] = demo_sid
     conv = await create_conversation(
         db, user,
         kind="dossier_followup",
         title=f"Dossier: {topic.name}",
-        scope={"type": "topic", "topic_slug": topic.slug},
+        scope=new_scope,
         person_record_id=ctx.active_record_id,
     )
     return TopicConversationOut(conversation_id=str(conv.id), created=True)
@@ -1078,17 +1139,20 @@ async def attach_conversation_to_topic_route(
     from ..models.conversation import Conversation
 
     user = ctx.user
+    demo_sid = require_demo_session_id(request)
     topic = await _resolve_topic_or_404(
         db, slug, person_record_id=ctx.active_record_id, request=request,
     )
     conv = await db.get(Conversation, body.conversation_id)
     # M02 perimeter: attach is only legal for a same-record
     # conversation. Cross-record attach would re-scope a sibling
-    # record's chat into this dossier — backdoor.
+    # record's chat into this dossier — backdoor. Demo: only the
+    # visitor's own conversation (ownchart#102).
     if (
         conv is None
         or conv.user_id != user.id
         or conv.person_record_id != ctx.active_record_id
+        or not demo_session_owns(conv.scope, request)
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Conversation not found")
 
@@ -1099,11 +1163,16 @@ async def attach_conversation_to_topic_route(
         and current_scope.get("topic_slug") == topic.slug
     )
     if not already:
-        conv.scope = {
+        new_scope = {
             "type": "topic",
             "topic_slug": topic.slug,
             "attached_at": datetime.now(_tz.utc).isoformat(),
         }
+        # Keep the visitor stamp through the re-scope; dropping it would
+        # leave the thread unowned and hidden from its own creator.
+        if demo_sid:
+            new_scope["demo_session_id"] = demo_sid
+        conv.scope = new_scope
         conv.kind = "dossier_followup"
         db.add(AuditEvent(
             user_id=user.id,
@@ -1149,6 +1218,7 @@ async def ask_followup(
     topic = await _resolve_topic_or_404(
         db, slug, person_record_id=ctx.active_record_id, request=request,
     )
+    _require_demo_topic_write(topic, request)
 
     # Self-harm input guard. The user message gets persisted (so the
     # thread shows what was asked) but the assistant skips the LLM

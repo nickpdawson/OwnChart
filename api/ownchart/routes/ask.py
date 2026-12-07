@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from ..core.auth_context import AuthContext, get_auth_context
 from ..core.consent import require_phi_consent
 from ..core.db import get_session
-from ..core.demo_session import apply_demo_session_scope
+from ..core.demo_session import apply_demo_session_scope, require_demo_session_id
 from ..core.logger import get_logger
 from ..core.rate_limit import enforce_demo_ai_budget
 from ..llm import call_with_tool, get_registry
@@ -149,6 +149,10 @@ async def ask(
     # G-1: bound cost-bearing AI on the shared public demo. Runs AFTER
     # the (free) self-harm short-circuit so a blocked crisis question
     # never spends a visitor's daily budget. No-op outside demo mode.
+    # ownchart#102: a demo request without the visitor cookie would
+    # write an unstamped conversation, so refuse it (403) before the
+    # budget charge.
+    require_demo_session_id(request)
     await enforce_demo_ai_budget(request)
 
     user = ctx.user

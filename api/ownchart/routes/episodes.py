@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..core.auth_context import AuthContext, get_auth_context, require_role
 from ..core.config import get_settings
 from ..core.db import get_session
-from ..core.demo_session import demo_session_matches, get_demo_session_id
+from ..core.demo_session import demo_session_owns, get_demo_session_id
 from ..core.logger import get_logger
 from ..core.rate_limit import enforce_demo_ai_budget
 from ..llm.episode_intelligence import run_episode_intelligence
@@ -215,7 +215,7 @@ async def _check_candidate_in_demo(
         conv is None
         or conv.user_id != ctx.user.id
         or conv.person_record_id != ctx.active_record_id
-        or not demo_session_matches(conv.scope, request)
+        or not demo_session_owns(conv.scope, request)
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Candidate not found")
     sid = get_demo_session_id(request)
@@ -743,10 +743,10 @@ async def _episode_detail(
         )).scalars().all())
 
     related_by_member = [
-        c for c in related_by_member if demo_session_matches(c.scope, request)
+        c for c in related_by_member if demo_session_owns(c.scope, request)
     ]
     related_by_anchor = [
-        c for c in related_by_anchor if demo_session_matches(c.scope, request)
+        c for c in related_by_anchor if demo_session_owns(c.scope, request)
     ]
 
     # Merge, dedupe on id, prefer member attribution for source label.
@@ -1118,6 +1118,9 @@ async def save_conversation_as_event_route(
     from ..models.conversation import Conversation
 
     user = ctx.user
+    # Cookie check first: without it no conversation is this visitor's,
+    # and "reload the page" is the useful answer, not a 404.
+    demo_stamp = _demo_stamp_or_refuse(request)
     conv = await db.get(Conversation, conv_id)
     if (
         conv is None
@@ -1125,7 +1128,7 @@ async def save_conversation_as_event_route(
         or conv.person_record_id != ctx.active_record_id
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Conversation not found")
-    if not demo_session_matches(conv.scope, request):
+    if not demo_session_owns(conv.scope, request):
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Conversation not found")
 
     title = body.title.strip()
@@ -1160,7 +1163,7 @@ async def save_conversation_as_event_route(
     now = datetime.now(timezone.utc)
     # Demo-mode: stamp the visitor's session id so they (and only
     # they) can see/edit this saved event later.
-    payload: dict[str, Any] = dict(_demo_stamp_or_refuse(request))
+    payload: dict[str, Any] = dict(demo_stamp)
     ep = Episode(
         user_id=user.id,
         person_record_id=ctx.active_record_id,
@@ -1241,7 +1244,7 @@ async def attach_conversation_to_episode_route(
         conv is None
         or conv.user_id != user.id
         or conv.person_record_id != ctx.active_record_id
-        or not demo_session_matches(conv.scope, request)
+        or not demo_session_owns(conv.scope, request)
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Conversation not found")
 

@@ -1292,15 +1292,16 @@ async def test_owner_b_cannot_reach_record_a_by_id(
 # Ids carried inside a JSON body field (the conversation scope). Most
 # create a conversation in the caller's own record that stores the ids the
 # caller typed, so the check is on content: nothing of record A may come back,
-# reach a model, or be copied into record B. An episode scope is resolved at
-# create (ownchart#101): another record's Event is a 404 before any model call.
+# reach a model, or be copied into record B. Episode and topic scopes are
+# resolved at create (ownchart#101, #102): another record's Event or dossier
+# is a 404 before any model call.
 SCOPE_PROBES: list[Probe] = [
     Probe("POST", "/api/conversations", {"kind": "ask", "first_message": "probe",
                                          "scope": {"type": t, **fields}},
           allowed=allowed, control=False, covers=("body:scope",))
     for t, fields, allowed in (
         ("source", {"source_ids": ["{source_id}"]}, (201,)),
-        ("topic", {"topic_slug": "{slug}"}, (201,)),
+        ("topic", {"topic_slug": "{slug}"}, (404,)),
         ("episode", {"episode_id": "{episode_id}"}, (404,)),
         ("fact", {"anchor_fact_id": "{fact_id}"}, (201,)),
     )

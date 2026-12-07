@@ -22,6 +22,7 @@ from typing import Any
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import or_, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import re
@@ -32,6 +33,7 @@ from ..core.db import get_session
 from ..core.demo_session import (
     demo_seeded_or_owned_clause,
     demo_session_owns,
+    demo_topic_clause_for_sid,
     get_demo_session_id,
     require_demo_session_id,
 )
@@ -58,14 +60,34 @@ async def _require_visible_scope_target(
     ctx: AuthContext,
     demo_sid: str | None,
 ) -> None:
-    """404 unless an episode-scoped chat points at an Event this caller
-    may read: same user, active record, and in demo mode a seeded Event
-    or this visitor's own (ownchart#101). Other scope types are checked
-    where evidence is gathered (llm/conversations.py)."""
+    """404 unless an episode- or topic-scoped chat points at a target
+    this caller may read.
+
+    Episode: same user, active record, and in demo mode a seeded Event
+    or this visitor's own (ownchart#101). Topic: a dossier on the active
+    record, and in demo mode a seeded one or this visitor's own save
+    (ownchart#102), so a visitor can't hang a chat title on another
+    visitor's dossier. Other scope types are checked where evidence is
+    gathered (llm/conversations.py)."""
     from ..canonical.episode_intelligence import visible_episode_clauses
     from ..models.episode import Episode
 
-    if (scope or {}).get("type") != "episode":
+    scope_type = (scope or {}).get("type")
+    if scope_type == "topic":
+        slug = (scope or {}).get("topic_slug")
+        if not isinstance(slug, str) or not slug:
+            raise HTTPException(status.HTTP_404_NOT_FOUND)
+        topic_stmt = (
+            select(Topic.id)
+            .where(Topic.person_record_id == ctx.active_record_id)
+            .where(Topic.slug == slug)
+        )
+        if get_settings().demo_mode:
+            topic_stmt = topic_stmt.where(demo_topic_clause_for_sid(demo_sid))
+        if (await db.execute(topic_stmt)).scalar_one_or_none() is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND)
+        return
+    if scope_type != "episode":
         return
     try:
         episode_id = uuid.UUID(str((scope or {}).get("episode_id")))
@@ -950,8 +972,32 @@ async def save_as_topic_route(
         # outside demo mode — non-demo Topics are unchanged.
         scope=dict(keep) or None,
     )
-    db.add(topic)
-    await db.flush()
+    # Two concurrent saves with the same name race to the
+    # (person_record_id, slug) and (person_record_id, name) unique
+    # indexes. The savepoint keeps the loser's transaction usable: re-read
+    # the winner and attach to it as a conflict, as if this request had
+    # come second (ownchart#102).
+    try:
+        async with db.begin_nested():
+            db.add(topic)
+            await db.flush()
+    except IntegrityError:
+        winner = await _topic_with_slug(slug)
+        if winner is None or not demo_session_owns(winner.scope, request):
+            # The name is taken by a dossier this caller can't attach to
+            # (in demo: seeded or another visitor's), or the slug lost to
+            # a different name. Nothing was written.
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, detail="Choose another name.",
+            ) from None
+        conv.scope = {"type": "topic", "topic_slug": winner.slug, **keep}
+        conv.kind = "dossier_followup"
+        await db.commit()
+        return SaveAsTopicResponse(
+            topic_id=str(winner.id),
+            slug=winner.slug,
+            conflict=True,
+        )
 
     conv.scope = {"type": "topic", "topic_slug": topic.slug, **keep}
     conv.kind = "dossier_followup"  # match existing topic-conversation pattern

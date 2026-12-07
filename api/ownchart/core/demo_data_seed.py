@@ -25,8 +25,9 @@ import json
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import CursorResult, Result, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..ingest import storage
@@ -35,6 +36,7 @@ from ..models.episode import Episode
 from ..models.evidence_anchor import EvidenceAnchor
 from ..models.extracted_fact import ExtractedFact
 from ..models.source_document import SourceDocument
+from ..models.topic import Topic
 from ..models.user import User
 from .config import get_settings
 from .demo_calendar_seed import _ensure_demo_record
@@ -50,13 +52,19 @@ def _bundle_path() -> Path:
     return Path(os.environ.get("OWNCHART_DEMO_BUNDLE_PATH", _DEFAULT_BUNDLE_PATH))
 
 
+def _rowcount(result: Result[Any]) -> int:
+    # A DELETE returns a CursorResult; execute() is typed as Result.
+    return cast("CursorResult[Any]", result).rowcount or 0
+
+
 async def purge_stale_demo_state_if_needed(
     db: AsyncSession,
     *,
     max_age_hours: int = 24,
 ) -> dict[str, int]:
-    """Purge per-visitor conversations + user-saved episodes older than
-    ``max_age_hours`` from the shared demo account.
+    """Purge per-visitor conversations, user-saved episodes and
+    visitor-saved dossiers older than ``max_age_hours`` from the shared
+    demo account.
 
     The demo account is shared across visitors; per-visitor scoping
     (see core/demo_session.py) hides one visitor's chat from the next,
@@ -68,13 +76,13 @@ async def purge_stale_demo_state_if_needed(
     """
     s = get_settings()
     if not s.demo_mode:
-        return {"conversations": 0, "episodes": 0}
+        return {"conversations": 0, "episodes": 0, "topics": 0}
 
     demo_user = (await db.execute(
         select(User).where(User.email == s.demo_user_email)
     )).scalar_one_or_none()
     if demo_user is None:
-        return {"conversations": 0, "episodes": 0}
+        return {"conversations": 0, "episodes": 0, "topics": 0}
 
     cutoff = datetime.now(UTC) - timedelta(hours=max_age_hours)
 
@@ -97,11 +105,22 @@ async def purge_stale_demo_state_if_needed(
         .where(Episode.created_at < cutoff)
     )
 
+    # Topics: only save-as-topic dossiers carry a visitor stamp in
+    # scope (ownchart#102). Seeded dossiers have scope NULL and stay.
+    # Brief rows and brief messages cascade with the topic.
+    topic_del = await db.execute(
+        delete(Topic)
+        .where(Topic.created_by == demo_user.id)
+        .where(Topic.scope["demo_session_id"].astext.is_not(None))
+        .where(Topic.created_at < cutoff)
+    )
+
     await db.commit()
 
     return {
-        "conversations": conv_del.rowcount or 0,
-        "episodes": ep_del.rowcount or 0,
+        "conversations": _rowcount(conv_del),
+        "episodes": _rowcount(ep_del),
+        "topics": _rowcount(topic_del),
     }
 
 
