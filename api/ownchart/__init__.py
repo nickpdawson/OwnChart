@@ -1,1 +1,5 @@
-__version__ = "0.1.0"
+from ownchart.version import VERSION
+
+__version__ = VERSION
+
+__all__ = ["VERSION", "__version__"]
