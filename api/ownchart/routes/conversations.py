@@ -229,7 +229,8 @@ async def _question_mentions_event_alias(
     *,
     user_id: uuid.UUID,
     text: str,
-    person_record_id: uuid.UUID | None = None,
+    person_record_id: uuid.UUID,
+    demo_session_id: str | None = None,
 ) -> bool:
     """True if `text` literally contains an Event display_title or
     alias the user has registered. Used to route alias-only questions
@@ -239,18 +240,26 @@ async def _question_mentions_event_alias(
     M02 perimeter (Batch 5): scopes by `person_record_id` when
     supplied so a caregiver's alias from another record can't trigger
     EI routing against the active record.
+
+    ownchart#98: same Event set the planner's alias lookup reads (live
+    Events on this record, and in demo only seeded ones plus this
+    visitor's own), so another visitor's alias neither routes the
+    question nor reveals that it exists.
     """
+    from ..canonical.episode_intelligence import visible_episode_clauses
     from ..models.episode import Episode
     if not text:
         return False
     q = text.lower()
     ep_stmt = (
         select(Episode)
-        .where(Episode.user_id == user_id)
+        .where(*visible_episode_clauses(
+            user_id=user_id, person_record_id=person_record_id,
+            demo_session_id=demo_session_id,
+        ))
+        .where(Episode.merged_into_id.is_(None))
         .where((Episode.aliases != []) | (Episode.display_title.isnot(None)))  # type: ignore[arg-type]
     )
-    if person_record_id is not None:
-        ep_stmt = ep_stmt.where(Episode.person_record_id == person_record_id)
     rows = list((await db.execute(ep_stmt)).scalars().all())
     for ep in rows:
         candidates: list[str] = []
@@ -290,6 +299,7 @@ async def create_conversation_route(
     # is the default for /ask). Existing dossier / source / episode-
     # scoped flows are untouched.
     scope_type = (body.scope or {}).get("type", "whole_record")
+    demo_sid = get_demo_session_id(request) if get_settings().demo_mode else None
     should_route_to_ei = False
     if (
         body.first_message
@@ -301,6 +311,7 @@ async def create_conversation_route(
         elif await _question_mentions_event_alias(
             db, user_id=user.id, text=body.first_message,
             person_record_id=ctx.active_record_id,
+            demo_session_id=demo_sid,
         ):
             should_route_to_ei = True
     if should_route_to_ei:
@@ -321,9 +332,8 @@ async def create_conversation_route(
         # Demo-mode visitors get a per-visitor scope stamp so their EI
         # thread doesn't leak into the shared demo account's list.
         ei_extra: dict = {}
-        sid = get_demo_session_id(request)
-        if get_settings().demo_mode and sid:
-            ei_extra["demo_session_id"] = sid
+        if demo_sid:
+            ei_extra["demo_session_id"] = demo_sid
         ei_conv = await seed_episode_intelligence_conversation(
             db, user, first_message=body.first_message,
             extra_scope=ei_extra or None,
@@ -335,6 +345,7 @@ async def create_conversation_route(
             user_id=user.id,
             natural_language=body.first_message,
             person_record_id=ctx.active_record_id,
+            demo_session_id=demo_sid,
         )
         # Fetch the seeded conv + its single user message and return.
         msgs = list((await db.execute(

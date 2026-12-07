@@ -44,10 +44,13 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
+from ..core.config import get_settings
 from ..core.logger import get_logger
+from ..models.episode import Episode
 from ..models.evidence_anchor import EvidenceAnchor
 from ..models.extracted_fact import ExtractedFact
 from ..models.source_document import SourceDocument
@@ -204,6 +207,47 @@ _TRAVEL_LIFE_KEYWORDS = (
 
 
 # ---------------------------------------------------------------------------
+# Record and demo-visitor scope (ownchart#98)
+#
+# Every query below reads one person record. Facts, anchors and sources
+# carry `person_record_id`; Events also carry `user_id`, and on the
+# shared demo account every visitor is the same user, so an Event a
+# visitor saved (created_by='user', payload.demo_session_id=<sid>) is
+# visible only to that visitor. Seeded Events (created_by != 'user')
+# are visible to everyone. Same rule as routes/episodes.py
+# `_episode_visible_in_demo`.
+
+
+def _require_record(person_record_id: uuid.UUID | None) -> uuid.UUID:
+    # Fail closed: without a record every fact query would read all
+    # records on the instance.
+    if person_record_id is None:
+        raise ValueError("episode intelligence needs a person_record_id")
+    return person_record_id
+
+
+def visible_episode_clauses(
+    *,
+    user_id: uuid.UUID,
+    person_record_id: uuid.UUID,
+    demo_session_id: str | None,
+) -> list[ColumnElement[bool]]:
+    clauses: list[ColumnElement[bool]] = [
+        Episode.user_id == user_id,
+        Episode.person_record_id == person_record_id,
+    ]
+    if get_settings().demo_mode:
+        if demo_session_id:
+            clauses.append(or_(
+                Episode.created_by != "user",
+                Episode.payload["demo_session_id"].astext == demo_session_id,
+            ))
+        else:
+            clauses.append(Episode.created_by != "user")
+    return clauses
+
+
+# ---------------------------------------------------------------------------
 # Anchor resolution
 
 
@@ -342,6 +386,8 @@ async def _resolve_episode_alias(
     db: AsyncSession,
     *,
     user_id: uuid.UUID,
+    person_record_id: uuid.UUID,
+    demo_session_id: str | None,
     natural_language: str,
 ) -> dict[str, Any] | None:
     """Return an anchor dict if the user's question literally names
@@ -350,12 +396,17 @@ async def _resolve_episode_alias(
     Match policy: case-insensitive substring match where the alias
     or display_title appears as a whole-phrase in the question.
     Longest match wins so "2026 left eye surgery" beats "left eye".
-    """
-    from ..models.episode import Episode
 
+    Only live (unmerged) Events on this record that this demo visitor
+    may see are candidates.
+    """
     rows = list((await db.execute(
         select(Episode)
-        .where(Episode.user_id == user_id)
+        .where(*visible_episode_clauses(
+            user_id=user_id, person_record_id=person_record_id,
+            demo_session_id=demo_session_id,
+        ))
+        .where(Episode.merged_into_id.is_(None))
         .where(
             (Episode.aliases != []) | (Episode.display_title.isnot(None))  # type: ignore[arg-type]
         )
@@ -396,7 +447,7 @@ async def _resolve_episode_alias(
                 f"'{ep.display_title or ep.title}'."
             ),
         }
-    f = await db.get(ExtractedFact, ep.primary_fact_id)
+    f = await _load_fact(db, ep.primary_fact_id, person_record_id=person_record_id)
     if f is None:
         return None
     return {
@@ -463,7 +514,7 @@ def _content_keywords(natural_language: str) -> list[str]:
 async def _resolve_keyword_anchor(
     db: AsyncSession,
     *,
-    user_id: uuid.UUID,
+    person_record_id: uuid.UUID,
     natural_language: str,
 ) -> dict[str, Any] | None:
     """Anchor the question to a user's major-significance fact whose
@@ -486,13 +537,9 @@ async def _resolve_keyword_anchor(
     keywords = sorted(set(keywords), key=lambda k: -len(k))
     for kw in keywords:
         pat = f"%{kw}%"
-        # Note: this matches across all users' facts in the global
-        # table. search_facts() does the same; user-scoping in the
-        # facts table is via the anchor→source chain. For OwnChart's
-        # single-tenant deployment this is fine; multi-tenant will
-        # need an evidence_anchor_ids && (user's anchor ids) filter.
         rows = list((await db.execute(
             select(ExtractedFact)
+            .where(ExtractedFact.person_record_id == person_record_id)
             .where(ExtractedFact.significance.in_(
                 ("major_event", "major_procedure", "major_diagnosis")
             ))
@@ -534,30 +581,50 @@ async def _resolve_keyword_anchor(
     return None
 
 
+async def _load_fact(
+    db: AsyncSession,
+    fact_id: uuid.UUID,
+    *,
+    person_record_id: uuid.UUID,
+) -> ExtractedFact | None:
+    """Load one fact only if it belongs to this record."""
+    return (await db.execute(
+        select(ExtractedFact)
+        .where(ExtractedFact.id == fact_id)
+        .where(ExtractedFact.person_record_id == person_record_id)
+    )).scalar_one_or_none()
+
+
 async def resolve_anchor(
     db: AsyncSession,
     *,
+    person_record_id: uuid.UUID,
+    user_id: uuid.UUID | None = None,
+    demo_session_id: str | None = None,
     fact_id: uuid.UUID | None = None,
     episode_id: uuid.UUID | None = None,
     natural_language: str | None = None,
-    user_id: uuid.UUID | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any] | None:
-    """Find the best anchor fact for the request.
+    """Find the best anchor fact for the request, on one record.
 
     Resolution order:
       1. Explicit fact_id (always wins; confidence='high').
-      2. Explicit episode_id → episode.primary_fact_id.
+      2. Explicit episode_id → episode.primary_fact_id (needs user_id).
       3. NL phrase mentioning an existing Event's display_title or
          alias (when user_id is supplied) → that Event, high confidence.
       4. NL phrase like "about a week ago" → window-restricted search
          for the highest-significance procedure/event in that window.
       5. NL phrase fallback → just the most recent major_procedure.
+
+    A fact or Event from another record, or a demo Event another
+    visitor saved, resolves to nothing.
     """
+    person_record_id = _require_record(person_record_id)
     now = now or datetime.now(timezone.utc)
 
     if fact_id is not None:
-        f = await db.get(ExtractedFact, fact_id)
+        f = await _load_fact(db, fact_id, person_record_id=person_record_id)
         if f is None:
             return None
         return {
@@ -570,17 +637,29 @@ async def resolve_anchor(
         }
 
     if episode_id is not None:
-        from ..models.episode import Episode
-        ep = await db.get(Episode, episode_id)
+        if user_id is None:
+            return None
+        ep = (await db.execute(
+            select(Episode)
+            .where(Episode.id == episode_id)
+            .where(*visible_episode_clauses(
+                user_id=user_id, person_record_id=person_record_id,
+                demo_session_id=demo_session_id,
+            ))
+        )).scalar_one_or_none()
         if ep is None or ep.primary_fact_id is None:
             return None
         return await resolve_anchor(
-            db, fact_id=ep.primary_fact_id, user_id=user_id, now=now,
+            db, person_record_id=person_record_id, user_id=user_id,
+            demo_session_id=demo_session_id, fact_id=ep.primary_fact_id,
+            now=now,
         )
 
     if natural_language and user_id is not None:
         alias_hit = await _resolve_episode_alias(
-            db, user_id=user_id, natural_language=natural_language,
+            db, user_id=user_id, person_record_id=person_record_id,
+            demo_session_id=demo_session_id,
+            natural_language=natural_language,
         )
         if alias_hit is not None:
             return alias_hit
@@ -602,7 +681,8 @@ async def resolve_anchor(
         has_date_phrase = _parse_relative_window(natural_language, now=now) is not None
         if not has_date_phrase:
             kw_hit = await _resolve_keyword_anchor(
-                db, user_id=user_id, natural_language=natural_language,
+                db, person_record_id=person_record_id,
+                natural_language=natural_language,
             )
             if kw_hit is not None:
                 return kw_hit
@@ -613,6 +693,7 @@ async def resolve_anchor(
             start, end = window
             rows = list((await db.execute(
                 select(ExtractedFact)
+                .where(ExtractedFact.person_record_id == person_record_id)
                 .where(ExtractedFact.date_start.isnot(None))
                 .where(ExtractedFact.date_start >= start)
                 .where(ExtractedFact.date_start <= end)
@@ -679,6 +760,7 @@ async def resolve_anchor(
         # Pure fallback: most recent major procedure.
         f = (await db.execute(
             select(ExtractedFact)
+            .where(ExtractedFact.person_record_id == person_record_id)
             .where(ExtractedFact.date_start.isnot(None))
             .where(ExtractedFact.significance == "major_procedure")
             .where(ExtractedFact.review_state.notin_(
@@ -740,6 +822,7 @@ async def _facts_in_window(
     start: datetime,
     end: datetime,
     *,
+    person_record_id: uuid.UUID,
     wearable_only: bool = False,
     clinical_only: bool = False,
     limit: int = 2000,
@@ -756,6 +839,7 @@ async def _facts_in_window(
     """
     stmt = (
         select(ExtractedFact)
+        .where(ExtractedFact.person_record_id == _require_record(person_record_id))
         .where(ExtractedFact.date_start.isnot(None))
         .where(ExtractedFact.date_start >= start)
         .where(ExtractedFact.date_start <= end)
@@ -952,6 +1036,8 @@ def _aggregate_metrics(facts: list[ExtractedFact]) -> dict[str, Any]:
 async def _resolve_sources(
     db: AsyncSession,
     facts: list[ExtractedFact],
+    *,
+    person_record_id: uuid.UUID,
 ) -> dict[uuid.UUID, SourceDocument]:
     if not facts:
         return {}
@@ -964,13 +1050,16 @@ async def _resolve_sources(
     anc_rows = (await db.execute(
         select(EvidenceAnchor.id, EvidenceAnchor.source_document_id)
         .where(EvidenceAnchor.id.in_(first_anchor_ids))
+        .where(EvidenceAnchor.person_record_id == person_record_id)
     )).all()
     anchor_to_source = {aid: sid for (aid, sid) in anc_rows if sid is not None}
     sid_list = list(set(anchor_to_source.values()))
     src_by_id: dict[uuid.UUID, SourceDocument] = {}
     if sid_list:
         s_rows = (await db.execute(
-            select(SourceDocument).where(SourceDocument.id.in_(sid_list))
+            select(SourceDocument)
+            .where(SourceDocument.id.in_(sid_list))
+            .where(SourceDocument.person_record_id == person_record_id)
         )).scalars().all()
         src_by_id = {s.id: s for s in s_rows}
     out: dict[uuid.UUID, SourceDocument] = {}
@@ -1007,6 +1096,7 @@ async def _unparsed_clinical_notes(
     db: AsyncSession,
     *,
     user_id: uuid.UUID,
+    person_record_id: uuid.UUID,
     start: datetime,
     end: datetime,
     limit: int = 12,
@@ -1039,6 +1129,7 @@ async def _unparsed_clinical_notes(
                    acquired_at, raw_metadata
             FROM source_documents
             WHERE owner_user_id = :uid
+              AND person_record_id = :prid
               AND source_type = 'clinical_note'
               AND COALESCE(
                     NULLIF(raw_metadata->>'creation', '')::timestamptz,
@@ -1050,7 +1141,9 @@ async def _unparsed_clinical_notes(
             ) ASC
             LIMIT :lim
             """
-        ).bindparams(uid=user_id, start=start, end=end, lim=limit)
+        ).bindparams(
+            uid=user_id, prid=person_record_id, start=start, end=end, lim=limit,
+        )
     )).mappings().all())
 
     out: list[dict[str, Any]] = []
@@ -1087,22 +1180,28 @@ async def _unparsed_clinical_notes(
 async def plan_episode_intelligence(
     db: AsyncSession,
     *,
+    person_record_id: uuid.UUID,
+    user_id: uuid.UUID | None = None,
+    demo_session_id: str | None = None,
     fact_id: uuid.UUID | None = None,
     episode_id: uuid.UUID | None = None,
     natural_language: str | None = None,
-    user_id: uuid.UUID | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any] | None:
     """Build the structured payload for one episode (or None if no
     anchor could be resolved). Pure read; no writes.
 
-    `user_id` is required for alias-based Event resolution — without it
-    the resolver falls back to relative-date / most-recent matching.
+    Every fact, source and Event read is limited to `person_record_id`
+    (required; ValueError when None). `user_id` is required for Event
+    resolution (episode_id and alias); `demo_session_id` limits demo
+    Events to seeded ones plus this visitor's own.
     """
+    person_record_id = _require_record(person_record_id)
     now = now or datetime.now(timezone.utc)
     anchor = await resolve_anchor(
-        db, fact_id=fact_id, episode_id=episode_id,
-        natural_language=natural_language, user_id=user_id, now=now,
+        db, person_record_id=person_record_id, user_id=user_id,
+        demo_session_id=demo_session_id, fact_id=fact_id,
+        episode_id=episode_id, natural_language=natural_language, now=now,
     )
     if anchor is None:
         return None
@@ -1113,9 +1212,12 @@ async def plan_episode_intelligence(
     day_start = anchor_date.replace(hour=0, minute=0, second=0, microsecond=0)
     day_end = anchor_date.replace(hour=23, minute=59, second=59, microsecond=999999)
     day_facts = await _facts_in_window(
-        db, day_start, day_end, clinical_only=True, limit=200,
+        db, day_start, day_end, person_record_id=person_record_id,
+        clinical_only=True, limit=200,
     )
-    day_sources = await _resolve_sources(db, day_facts)
+    day_sources = await _resolve_sources(
+        db, day_facts, person_record_id=person_record_id,
+    )
 
     procedure_facts = [f for f in day_facts if f.fact_type == "procedure"]
     condition_facts = [f for f in day_facts if f.fact_type == "condition"]
@@ -1171,10 +1273,13 @@ async def plan_episode_intelligence(
     surround_start = anchor_date - timedelta(days=21)
     surround_end = anchor_date + timedelta(days=21)
     surround_facts = await _facts_in_window(
-        db, surround_start, surround_end, clinical_only=True, limit=500,
+        db, surround_start, surround_end, person_record_id=person_record_id,
+        clinical_only=True, limit=500,
     )
     travel_life_facts = [f for f in surround_facts if _is_travel_or_life(f)]
-    travel_sources = await _resolve_sources(db, travel_life_facts)
+    travel_sources = await _resolve_sources(
+        db, travel_life_facts, person_record_id=person_record_id,
+    )
 
     # Unparsed clinical notes (operative reports, anesthesia notes,
     # discharge instructions) — fetched from EHR connectors but the
@@ -1186,7 +1291,7 @@ async def plan_episode_intelligence(
     unparsed_notes: list[dict[str, Any]] = []
     if user_id is not None:
         unparsed_notes = await _unparsed_clinical_notes(
-            db, user_id=user_id,
+            db, user_id=user_id, person_record_id=person_record_id,
             start=surround_start, end=surround_end,
         )
 
@@ -1196,7 +1301,8 @@ async def plan_episode_intelligence(
         start = anchor_date + timedelta(days=days_a)
         end = anchor_date + timedelta(days=days_b, hours=23, minutes=59, seconds=59)
         wearable_facts = await _facts_in_window(
-            db, start, end, wearable_only=True, limit=20000,
+            db, start, end, person_record_id=person_record_id,
+            wearable_only=True, limit=20000,
         )
         metrics = _aggregate_metrics(wearable_facts)
         window_data.append({
