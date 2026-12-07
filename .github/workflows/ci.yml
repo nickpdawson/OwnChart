@@ -1,6 +1,6 @@
 # OwnChart CI — reproducible-build gate.
 #
-# Two independent jobs:
+# Independent jobs (all must pass; release.yml verify-ci needs a green run):
 #   api-tests  — restore the exact locked deps (uv sync --frozen) and run the
 #                pure-function pytest suite. The suite needs no Postgres/Redis:
 #                every test is either a pure function or a FastAPI TestClient
@@ -9,9 +9,22 @@
 #                declared. If a future test needs a live DB, add
 #                pgvector/pgvector:pg16 + redis:7-alpine as `services:` here and
 #                point OWNCHART_DATABASE_URL / OWNCHART_REDIS_URL at them.
-#   web-build  — install strictly from the lockfile (npm ci) and run the
-#                Next.js production build, the same steps the web Dockerfile's
-#                deps+builder stages run.
+#   web-build  — install strictly from the lockfile (npm ci), then blocking
+#                `npm run lint` (next lint) and `npm run typecheck` (tsc
+#                --noEmit), then the Next.js production build, the same steps
+#                the web Dockerfile's deps+builder stages run.
+#   api-lint   — ruff + mypy ratchet. Both carry inherited debt repo-wide
+#                (2026-12-06: ruff 1409 findings, mypy 3064 errors in 202
+#                files; cleanup tracked in GitLab), so a repo-wide blocking run
+#                would be red forever. Instead the job runs both tools on the
+#                head tree and on a base commit and fails if any
+#                (file, rule) count goes up. New debt cannot merge; old debt
+#                can only shrink. When a tool reaches zero, replace its ratchet
+#                with a plain repo-wide blocking run.
+#   alembic-check — against an empty pgvector/pgvector:pg16 service (the
+#                image and major version infra/docker-compose.yml runs): the
+#                migration graph has exactly one head, `alembic upgrade head`
+#                runs clean from nothing, and `alembic current` ends on it.
 #
 # --frozen / npm ci both fail loudly if a lockfile is missing or out of sync
 # with its manifest, which is the whole point of committing the lockfiles.
@@ -78,7 +91,7 @@ jobs:
         run: uv run --frozen pytest -q
 
   web-build:
-    name: Web — npm ci + next build
+    name: Web — npm ci + lint + typecheck + next build
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -97,6 +110,14 @@ jobs:
 
       - name: Install locked dependencies
         run: npm ci
+
+      - name: Lint (next lint)
+        run: npm run lint
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+
+      - name: Typecheck (tsc --noEmit)
+        run: npm run typecheck
 
       - name: Build (Next.js standalone)
         run: npm run build
@@ -137,3 +158,293 @@ jobs:
       # Blocking on high+ advisories in the shipped (non-dev) npm tree.
       - name: Audit web dependencies (npm audit)
         run: npm --prefix web audit --omit=dev --audit-level=high
+
+  api-lint:
+    name: API — ruff + mypy (no new findings vs base)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: api
+    steps:
+      # Full history: the base commit (merge-base with origin/dev, the push's
+      # `before`, or the PR merge commit's first parent) must be checkable out.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Install uv (pinned)
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: "0.8.15"
+          enable-cache: true
+          cache-dependency-glob: api/uv.lock
+
+      - name: Install locked dependencies
+        run: uv sync --frozen
+
+      # Base per event:
+      #   pull_request      → HEAD^1 (GitHub's merge commit; parent 1 is the
+      #                       target branch tip, so the diff is the PR itself)
+      #   push to dev/main  → the push's `before` SHA; HEAD^1 when `before` is
+      #                       all zeros (branch creation) or no longer exists
+      #   push elsewhere    → merge-base with origin/dev, so every push of a
+      #                       feature branch is judged on the whole branch, and
+      #                       a first push (zero `before`) needs no special case
+      # The base tree is checked out next to the workspace as a detached
+      # worktree; the lint tools always come from the head venv.
+      - name: Resolve base commit
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          zero=0000000000000000000000000000000000000000
+          case "${EVENT}" in
+            pull_request)
+              base=$(git rev-parse HEAD^1) ;;
+            push)
+              if [ "${REF}" = refs/heads/dev ] || [ "${REF}" = refs/heads/main ]; then
+                if [ -n "${BEFORE}" ] && [ "${BEFORE}" != "${zero}" ] \
+                   && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+                  base=${BEFORE}
+                else
+                  base=$(git rev-parse HEAD^1)
+                fi
+              else
+                base=$(git merge-base HEAD origin/dev) || {
+                  echo "::error::No merge-base between HEAD and origin/dev."
+                  exit 1
+                }
+              fi ;;
+            *)
+              echo "::error::Unsupported event ${EVENT}"
+              exit 1 ;;
+          esac
+          echo "Base ${base} → head $(git rev-parse HEAD)"
+          echo "BASE_SHA=${base}" >> "${GITHUB_ENV}"
+          git worktree add --detach "${RUNNER_TEMP}/base" "${base}"
+          mkdir -p "${RUNNER_TEMP}/lint"
+
+      # --exit-zero: findings are compared below; ruff still exits 2 on a
+      # crash or bad config, which fails the step.
+      - name: Ruff (head + base)
+        run: |
+          set -euo pipefail
+          ruff="${GITHUB_WORKSPACE}/api/.venv/bin/ruff"
+          "${ruff}" --version
+          "${ruff}" check . --output-format=json --exit-zero > "${RUNNER_TEMP}/lint/ruff-head.json"
+          cd "${RUNNER_TEMP}/base/api"
+          "${ruff}" check . --output-format=json --exit-zero > "${RUNNER_TEMP}/lint/ruff-base.json"
+
+      # mypy exits 1 when it reports errors (expected while the debt lasts)
+      # and 2 on a crash or usage error, which must fail the job. mypy puts
+      # the directories of command-line sources ahead of site-packages, so the
+      # base run checks the base tree's ownchart, not the head's editable install.
+      - name: Mypy (head + base)
+        run: |
+          set -uo pipefail
+          mypy="${GITHUB_WORKSPACE}/api/.venv/bin/mypy"
+          "${mypy}" --version
+          # The default shell is `bash -e`; `|| rc=$?` keeps exit 1 from
+          # ending the step before the exit code is read.
+          run_mypy() {
+            rc=0
+            "${mypy}" ownchart --no-error-summary --show-error-codes > "$1" || rc=$?
+            if [ "${rc}" -gt 1 ]; then
+              echo "::error::mypy exited ${rc} in $(pwd)"
+              cat "$1"
+              exit "${rc}"
+            fi
+          }
+          run_mypy "${RUNNER_TEMP}/lint/mypy-head.txt"
+          cd "${RUNNER_TEMP}/base/api" || exit 1
+          run_mypy "${RUNNER_TEMP}/lint/mypy-base.txt"
+
+      # Counts are keyed by (file relative to api/, rule code). A file renamed
+      # between base and head keeps its base counts under the new name; a
+      # deleted file simply drops out. Fixing one finding and adding another
+      # of the same rule in the same file nets to zero and passes.
+      # Known gaps, left to review: a new `# noqa` / `# type: ignore` or a
+      # looser [tool.ruff]/[tool.mypy] in the head lowers its counts; a
+      # module split into two files reads as delete + add; a force push to
+      # dev/main (unreachable `before`) is judged on HEAD^1 only.
+      # The runner looks up a custom shell on PATH only (a relative path is
+      # not resolved against working-directory), so put the locked venv first
+      # and the next step's `python` is the venv interpreter.
+      - name: Put the api venv on PATH
+        run: echo "${GITHUB_WORKSPACE}/api/.venv/bin" >> "${GITHUB_PATH}"
+
+      - name: Fail on new ruff or mypy findings
+        shell: python {0}
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from collections import Counter
+          from pathlib import Path
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          lint = Path(os.environ["RUNNER_TEMP"]) / "lint"
+          roots = {
+              "head": (workspace / "api").resolve(),
+              "base": (Path(os.environ["RUNNER_TEMP"]) / "base" / "api").resolve(),
+          }
+          base_sha = os.environ["BASE_SHA"]
+          mypy_line = re.compile(
+              r"^(?P<file>[^:\s][^:]*):\d+(?::\d+)?: error: .*?(?:\s+\[(?P<code>[a-z0-9-]+)\])?$"
+          )
+
+
+          def ruff_counts(tree: str) -> Counter:
+              counts: Counter = Counter()
+              text = (lint / f"ruff-{tree}.json").read_text().strip() or "[]"
+              for item in json.loads(text):
+                  path = Path(item["filename"]).resolve()
+                  try:
+                      rel = path.relative_to(roots[tree]).as_posix()
+                  except ValueError:
+                      rel = path.as_posix()
+                  counts[(rel, item.get("code") or "syntax-error")] += 1
+              return counts
+
+
+          def mypy_counts(tree: str) -> Counter:
+              counts: Counter = Counter()
+              for line in (lint / f"mypy-{tree}.txt").read_text().splitlines():
+                  m = mypy_line.match(line)
+                  if m:
+                      counts[(m["file"], m["code"] or "misc")] += 1
+              return counts
+
+
+          def renames() -> dict[str, str]:
+              out = subprocess.run(
+                  # -z: raw paths (no quoting of non-ASCII names); -l0: no
+                  # rename limit, so a large dev→main diff still pairs renames.
+                  ["git", "diff", "-z", "-M", "-l0", "--name-status", "--diff-filter=R",
+                   base_sha, "HEAD", "--", "api/"],
+                  cwd=workspace, capture_output=True, text=True, check=True,
+              ).stdout
+              fields = out.split("\0")
+              moved = {}
+              # Records are status NUL old NUL new NUL.
+              for i in range(0, len(fields) - 2, 3):
+                  old, new = fields[i + 1], fields[i + 2]
+                  moved[old.removeprefix("api/")] = new.removeprefix("api/")
+              return moved
+
+
+          def remap(counts: Counter, moved: dict[str, str]) -> Counter:
+              out: Counter = Counter()
+              for (path, code), n in counts.items():
+                  out[(moved.get(path, path), code)] += n
+              return out
+
+
+          def grown(tool: str, base: Counter, head: Counter) -> int:
+              print(f"{tool}: base {sum(base.values())} → head {sum(head.values())}")
+              new = 0
+              for (path, code), n in sorted(head.items()):
+                  before = base.get((path, code), 0)
+                  if n > before:
+                      new += n - before
+                      print(f"::error file=api/{path}::{tool} {code}: {before} → {n} in api/{path}")
+              return new
+
+
+          moved = renames()
+          new = grown("ruff", remap(ruff_counts("base"), moved), ruff_counts("head"))
+          new += grown("mypy", remap(mypy_counts("base"), moved), mypy_counts("head"))
+          if new:
+              print(f"{new} new finding(s) versus {base_sha}. Fix them; do not add ignores.")
+              sys.exit(1)
+          print(f"No new ruff or mypy findings versus {base_sha}.")
+
+  alembic-check:
+    name: Migrations — single head + upgrade head on pgvector pg16
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # Same image and major version as infra/docker-compose.yml. A fresh
+    # database every run, so `upgrade head` is proven from nothing. The runner
+    # waits for the health check before the first step.
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: ownchart
+          POSTGRES_PASSWORD: ownchart-ci
+          POSTGRES_DB: ownchart_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U ownchart -d ownchart_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+          --health-start-period 30s
+    env:
+      # alembic/env.py overrides alembic.ini's URL with Settings.database_url,
+      # which reads OWNCHART_DATABASE_URL.
+      OWNCHART_DATABASE_URL: postgresql+asyncpg://ownchart:ownchart-ci@127.0.0.1:5432/ownchart_ci
+    defaults:
+      run:
+        working-directory: api
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install uv (pinned)
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: "0.8.15"
+          enable-cache: true
+          cache-dependency-glob: api/uv.lock
+
+      - name: Install locked dependencies
+        run: uv sync --frozen
+
+      - name: Require exactly one alembic head
+        run: |
+          set -euo pipefail
+          heads=$(uv run --frozen alembic heads)
+          echo "${heads}"
+          count=$(printf '%s\n' "${heads}" | grep -c '(head)' || true)
+          if [ "${count}" -ne 1 ]; then
+            echo "::error::alembic has ${count} heads; merge them into one before this can land."
+            exit 1
+          fi
+          head=$(printf '%s\n' "${heads}" | awk '/\(head\)/ {print $1}')
+          echo "ALEMBIC_HEAD=${head}" >> "${GITHUB_ENV}"
+
+      - name: Database starts empty
+        run: |
+          set -euo pipefail
+          current=$(uv run --frozen alembic current)
+          echo "current: '${current}'"
+          if [ -n "${current}" ]; then
+            echo "::error::Expected an empty database, found revision ${current}."
+            exit 1
+          fi
+
+      - name: alembic upgrade head
+        run: uv run --frozen alembic upgrade head
+
+      # `alembic current` adds tree markers that `heads` omits (a merge
+      # migration prints "<rev> (head) (mergepoint)"), so compare the
+      # revision field only, and require exactly one line.
+      - name: alembic current is the single head
+        run: |
+          set -euo pipefail
+          current=$(uv run --frozen alembic current)
+          echo "current: ${current}"
+          lines=$(printf '%s\n' "${current}" | grep -c . || true)
+          rev=$(printf '%s\n' "${current}" | awk 'NR == 1 {print $1}')
+          if [ "${lines}" -ne 1 ] || [ "${rev}" != "${ALEMBIC_HEAD}" ]; then
+            echo "::error::After upgrade, current is '${current}', expected ${ALEMBIC_HEAD}."
+            exit 1
+          fi
