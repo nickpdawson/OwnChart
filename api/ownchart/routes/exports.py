@@ -49,8 +49,8 @@ from ..exports import (
     EXPORT_DELETED,
     EXPORT_DOWNLOADED,
     EXPORT_REQUESTED,
+    job_state,
 )
-from ..exports import job_state
 from ..exports.audit import EXPORT_SUBJECT_TYPE
 from ..exports.runner import (
     delete_job_files_on_disk,
