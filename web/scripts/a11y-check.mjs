@@ -107,9 +107,12 @@ async function start(dir, track) {
     { stdio: "ignore" },
   );
   track(proc);
+  let spawnError = null;
+  proc.once("error", (e) => (spawnError = e));
   let port;
   for (let i = 0; i < 100 && !port; i++) {
     await sleep(100);
+    if (spawnError) throw spawnError;
     try {
       port = readFileSync(join(dir, "DevToolsActivePort"), "utf8").split("\n")[0];
     } catch {
@@ -152,7 +155,11 @@ async function start(dir, track) {
     }
     const exited = new Promise((r) => proc.once("exit", r));
     proc.kill("SIGTERM");
-    await Promise.race([exited, sleep(3000)]);
+    const done = await Promise.race([exited.then(() => true), sleep(3000).then(() => false)]);
+    if (!done) {
+      proc.kill("SIGKILL");
+      await Promise.race([exited, sleep(2000)]);
+    }
     // Chrome's helper processes can still be flushing the profile.
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
   };
@@ -421,8 +428,9 @@ async function dialogCheck(cdp, name, route, openerSel, vp) {
   const opened = await evaluate(cdp, () => {
     const d = Array.from(document.querySelectorAll('[role="dialog"]')).pop();
     if (!d) return null;
-    const label = d.getAttribute("aria-label") || document.getElementById(d.getAttribute("aria-labelledby") || "")?.textContent;
-    return { modal: d.getAttribute("aria-modal"), label: (label || "").trim().slice(0, 40) };
+    const ids = (d.getAttribute("aria-labelledby") || "").split(/\s+/);
+    const label = d.getAttribute("aria-label") || ids.map((i) => document.getElementById(i)?.textContent || "").join(" ");
+    return { modal: d.getAttribute("aria-modal"), label: label.trim().slice(0, 60) };
   });
   const f0 = await evaluate(cdp, focusState);
   rec.steps.push(`open: dialog=${JSON.stringify(opened)} focus=${JSON.stringify(f0)}`);
