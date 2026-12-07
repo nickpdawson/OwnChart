@@ -62,6 +62,165 @@ def _episode_visible_in_demo(ep: Episode, request: Request) -> bool:
     return payload.get("demo_session_id") == sid
 
 
+# Every demo visitor shares one account, so the user-id check alone lets
+# visitor A rename, merge or re-alias an Event for every other visitor.
+DEMO_READ_ONLY_DETAIL = (
+    "Shared demo events are read-only. Save your own event to change it."
+)
+DEMO_NO_SESSION_DETAIL = (
+    "Your demo session cookie is missing. Reload the page and try again."
+)
+
+
+def _episode_writable_in_demo(ep: Episode, request: Request) -> bool:
+    """True when this request may change ``ep``.
+
+    Outside demo mode always True (the user/record checks are the
+    gate). In demo mode only the visitor whose cookie is stamped on the
+    row may change it; seeded Events carry no stamp, so nobody can.
+    """
+    if not get_settings().demo_mode:
+        return True
+    sid = get_demo_session_id(request)
+    payload = ep.payload if isinstance(ep.payload, dict) else {}
+    row_sid = payload.get("demo_session_id")
+    return bool(sid) and isinstance(row_sid, str) and row_sid == sid
+
+
+async def _load_writable_episode(
+    db: AsyncSession,
+    episode_id: uuid.UUID,
+    ctx: AuthContext,
+    request: Request,
+    *,
+    not_found: str | None = None,
+) -> Episode:
+    """Fetch an Event the caller may change, or raise.
+
+    404 when the row is missing, on another record, or hidden from this
+    demo visitor (existence is never disclosed). 403 when the visitor
+    can see it but it is not theirs (seeded demo Events).
+    """
+    ep = await db.get(Episode, episode_id)
+    if (
+        ep is None
+        or ep.user_id != ctx.user.id
+        or ep.person_record_id != ctx.active_record_id
+        or not _episode_visible_in_demo(ep, request)
+    ):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=not_found)
+    if not _episode_writable_in_demo(ep, request):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail=DEMO_READ_ONLY_DETAIL)
+    return ep
+
+
+def _demo_stamp_or_refuse(request: Request) -> dict[str, str]:
+    """Payload stamp for an Event a demo visitor creates.
+
+    Without a cookie the new row would match no visitor and be
+    unreachable, so refuse instead. Empty outside demo mode.
+    """
+    if not get_settings().demo_mode:
+        return {}
+    sid = get_demo_session_id(request)
+    if not sid:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail=DEMO_NO_SESSION_DETAIL)
+    return {"demo_session_id": sid}
+
+
+def _listable_clauses(request: Request) -> list[Any]:
+    """WHERE clauses shared by the Events list and /recent.
+
+    Same rules as Home (routes/home_ai.py ``_not_merged_clause`` plus
+    its visibility filter): merged Events are hidden, except that in
+    demo mode a seeded Event stays listed whatever its merge state, so
+    a merge made before this gate existed cannot hide it from every
+    visitor. A visitor's own saved Events show only to that visitor.
+    """
+    if not get_settings().demo_mode:
+        return [Episode.merged_into_id.is_(None)]
+    clauses: list[Any] = [
+        Episode.merged_into_id.is_(None) | (Episode.created_by != "user"),
+    ]
+    sid = get_demo_session_id(request)
+    if sid:
+        clauses.append(text(
+            "(episodes.created_by != 'user' "
+            "OR episodes.payload->>'demo_session_id' = :dsid)"
+        ).bindparams(dsid=sid))
+    else:
+        clauses.append(text("episodes.created_by != 'user'"))
+    return clauses
+
+
+async def _mark_seeded_conversation_failed(
+    db: AsyncSession, conv_id: uuid.UUID,
+) -> None:
+    """Stop the 'reading the record' placeholder on a demo seed whose
+    run ended without filling it (refused, planner error, exception)."""
+    from ..models.conversation import Conversation
+
+    try:
+        conv = await db.get(Conversation, conv_id)
+        if conv is not None:
+            scope = dict(conv.scope or {})
+            scope["status"] = "failed"
+            conv.scope = scope
+            await db.commit()
+    except Exception as e:  # noqa: BLE001
+        log.warning("episode_intelligence_seed_mark_failed", error=f"{type(e).__name__}: {e}")
+
+
+async def _candidate_conversation(
+    db: AsyncSession, cand: SensemakingCandidate,
+) -> Any:
+    """The Conversation whose EI run produced ``cand``, or None.
+
+    Candidates carry no demo stamp of their own; the conversation that
+    holds the run's assistant message does. Link: candidate.job_id →
+    job.model_run_id → message.model_run_id → message.conversation_id.
+    """
+    from ..models.conversation import Conversation, ConversationMessage
+    from ..models.sensemaking_job import SensemakingJob
+
+    job = await db.get(SensemakingJob, cand.job_id)
+    if job is None or job.model_run_id is None:
+        return None
+    conv_id = (await db.execute(
+        select(ConversationMessage.conversation_id)
+        .where(ConversationMessage.model_run_id == job.model_run_id)
+        .limit(1)
+    )).scalar_one_or_none()
+    if conv_id is None:
+        return None
+    return await db.get(Conversation, conv_id)
+
+
+async def _check_candidate_in_demo(
+    db: AsyncSession,
+    cand: SensemakingCandidate,
+    ctx: AuthContext,
+    request: Request,
+) -> bool:
+    """Demo gate for a candidate. Returns whether this visitor owns it.
+
+    Raises 404 when the candidate's conversation is missing or hidden
+    from this visitor. Outside demo mode returns True without a lookup.
+    """
+    if not get_settings().demo_mode:
+        return True
+    conv = await _candidate_conversation(db, cand)
+    if (
+        conv is None
+        or conv.user_id != ctx.user.id
+        or conv.person_record_id != ctx.active_record_id
+        or not demo_session_matches(conv.scope, request)
+    ):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Candidate not found")
+    sid = get_demo_session_id(request)
+    return bool(sid) and (conv.scope or {}).get("demo_session_id") == sid
+
+
 # ---------------------------------------------------------------------------
 # Run Episode Intelligence
 
@@ -95,10 +254,40 @@ async def run_intelligence_route(
             status.HTTP_400_BAD_REQUEST,
             detail="One of fact_id, episode_id, or natural_language is required.",
         )
+    demo = get_settings().demo_mode
+    if demo and body.episode_id is not None:
+        # The planner reads the anchor Event's title and members; another
+        # visitor's saved Event must not feed this visitor's answer.
+        anchor_ep = await db.get(Episode, body.episode_id)
+        if (
+            anchor_ep is None
+            or anchor_ep.user_id != user.id
+            or anchor_ep.person_record_id != ctx.active_record_id
+            or not _episode_visible_in_demo(anchor_ep, request)
+        ):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Event not found")
+    stamp = _demo_stamp_or_refuse(request)
     # G-1: Episode Intelligence is a billed multi-pass LLM call — bound
     # it on the shared public demo (per visitor session + per IP / day).
-    # No-op outside demo mode.
+    # No-op outside demo mode. Runs after the demo refusals above so a
+    # refused request does not spend the visitor's budget.
     await enforce_demo_ai_budget(request)
+    seeded_conv_id: uuid.UUID | None = None
+    if demo:
+        # The direct path creates its Conversation unstamped and commits
+        # it mid-run (call_with_tool commits), so every visitor's list
+        # would show this visitor's question. Seed a stamped one first
+        # and let the run fill it, as POST /api/conversations does.
+        from ..llm.episode_intelligence import seed_episode_intelligence_conversation
+        seeded = await seed_episode_intelligence_conversation(
+            db, user,
+            first_message=(
+                body.question or body.natural_language or "Episode Intelligence"
+            ),
+            extra_scope=stamp,
+            person_record_id=ctx.active_record_id,
+        )
+        seeded_conv_id = seeded.id
     try:
         out = await run_episode_intelligence(
             db, user,
@@ -106,9 +295,15 @@ async def run_intelligence_route(
             episode_id=body.episode_id,
             natural_language=body.natural_language,
             question=body.question,
+            prefilled_conversation_id=seeded_conv_id,
             person_record_id=ctx.active_record_id,
         )
+        if seeded_conv_id is not None and out.get("conversation_id") is None:
+            await _mark_seeded_conversation_failed(db, seeded_conv_id)
     except Exception as e:  # noqa: BLE001
+        if seeded_conv_id is not None:
+            await db.rollback()
+            await _mark_seeded_conversation_failed(db, seeded_conv_id)
         # Log loudly with traceback so the underlying cause is
         # recoverable from container logs even when the response
         # body stays terse for prod safety.
@@ -212,7 +407,8 @@ async def list_episodes_route(
     `q` matches title / display_title / aliases (Postgres array @>
     pattern) case-insensitively. `kind` is exact match. `date_from` /
     `date_to` filter on `date_start` and accept ISO `YYYY-MM-DD`.
-    Merged events stay hidden.
+    Merged events stay hidden (see ``_listable_clauses`` for the demo
+    exception that matches Home).
     """
     user = ctx.user
     # M02 perimeter: scope by both user_id (actor) AND
@@ -222,26 +418,10 @@ async def list_episodes_route(
         select(Episode)
         .where(Episode.user_id == user.id)
         .where(Episode.person_record_id == ctx.active_record_id)
-        .where(Episode.merged_into_id.is_(None))
+        .where(*_listable_clauses(request))
         .order_by(Episode.date_start.desc().nullslast(), Episode.created_at.desc())
         .limit(limit)
     )
-    if get_settings().demo_mode:
-        # Hide visitor-saved events (created_by='user') from other
-        # demo visitors. The shared demo account is otherwise leaky.
-        # Seeded events (created_by='imported' / 'llm' / 'heuristic')
-        # stay visible to everyone. A visitor's own saved events are
-        # gated by payload->>demo_session_id below.
-        sid = get_demo_session_id(request)
-        if sid:
-            stmt = stmt.where(
-                text(
-                    "(episodes.created_by != 'user' "
-                    "OR episodes.payload->>'demo_session_id' = :dsid)"
-                ).bindparams(dsid=sid)
-            )
-        else:
-            stmt = stmt.where(text("episodes.created_by != 'user'"))
     if q:
         from sqlalchemy import func, or_
         pat = f"%{q.strip()}%"
@@ -295,21 +475,10 @@ async def list_recent_episodes_route(
         select(Episode)
         .where(Episode.user_id == user.id)
         .where(Episode.person_record_id == ctx.active_record_id)
-        .where(Episode.merged_into_id.is_(None))   # hide merged duplicates
+        .where(*_listable_clauses(request))
         .order_by(Episode.date_start.desc().nullslast(), Episode.created_at.desc())
         .limit(max(1, min(limit, 50)))
     )
-    if get_settings().demo_mode:
-        sid = get_demo_session_id(request)
-        if sid:
-            stmt = stmt.where(
-                text(
-                    "(episodes.created_by != 'user' "
-                    "OR episodes.payload->>'demo_session_id' = :dsid)"
-                ).bindparams(dsid=sid)
-            )
-        else:
-            stmt = stmt.where(text("episodes.created_by != 'user'"))
     rows = list((await db.execute(stmt)).scalars().all())
     return [_summary(e) for e in rows]
 
@@ -355,15 +524,11 @@ async def patch_episode_route(
     from ..models.extracted_fact import ExtractedFact
 
     user = ctx.user
-    ep = await db.get(Episode, episode_id)
-    if (
-        ep is None
-        or ep.user_id != user.id
-        or ep.person_record_id != ctx.active_record_id
-    ):
-        raise HTTPException(status.HTTP_404_NOT_FOUND)
-    if not _episode_visible_in_demo(ep, request):
-        raise HTTPException(status.HTTP_404_NOT_FOUND)
+    ep = await _load_writable_episode(db, episode_id, ctx, request)
+    if body.significance is not None and get_settings().demo_mode:
+        # Significance lands on the primary fact, which is seeded and
+        # shared by every visitor (fact writes are refused in demo).
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail=DEMO_READ_ONLY_DETAIL)
 
     now = datetime.now(_tz.utc)
     detail: dict[str, Any] = {}
@@ -424,7 +589,7 @@ async def patch_episode_route(
         user_agent=request.headers.get("user-agent"),
     ))
     await db.commit()
-    return await get_episode_route(ep.id, ctx, db)
+    return await _episode_detail(ep, ctx, db, request)
 
 
 @router.post("/{episode_id}/aliases", response_model=EpisodeDetail)
@@ -437,15 +602,7 @@ async def add_episode_alias_route(
 ) -> EpisodeDetail:
     """Add an alias to an Event. Idempotent on case-insensitive match."""
     user = ctx.user
-    ep = await db.get(Episode, episode_id)
-    if (
-        ep is None
-        or ep.user_id != user.id
-        or ep.person_record_id != ctx.active_record_id
-    ):
-        raise HTTPException(status.HTTP_404_NOT_FOUND)
-    if not _episode_visible_in_demo(ep, request):
-        raise HTTPException(status.HTTP_404_NOT_FOUND)
+    ep = await _load_writable_episode(db, episode_id, ctx, request)
     new_alias = (body.alias or "").strip()
     if not new_alias:
         raise HTTPException(
@@ -453,7 +610,7 @@ async def add_episode_alias_route(
         )
     existing = list(ep.aliases or [])
     if any(a.lower() == new_alias.lower() for a in existing):
-        return await get_episode_route(ep.id, ctx, db)
+        return await _episode_detail(ep, ctx, db, request)
     if len(existing) >= 16:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
@@ -473,7 +630,7 @@ async def add_episode_alias_route(
         user_agent=request.headers.get("user-agent"),
     ))
     await db.commit()
-    return await get_episode_route(ep.id, ctx, db)
+    return await _episode_detail(ep, ctx, db, request)
 
 
 @router.delete("/{episode_id}/aliases/{alias}", response_model=EpisodeDetail)
@@ -486,15 +643,7 @@ async def remove_episode_alias_route(
 ) -> EpisodeDetail:
     """Remove an alias (case-insensitive). Idempotent."""
     user = ctx.user
-    ep = await db.get(Episode, episode_id)
-    if (
-        ep is None
-        or ep.user_id != user.id
-        or ep.person_record_id != ctx.active_record_id
-    ):
-        raise HTTPException(status.HTTP_404_NOT_FOUND)
-    if not _episode_visible_in_demo(ep, request):
-        raise HTTPException(status.HTTP_404_NOT_FOUND)
+    ep = await _load_writable_episode(db, episode_id, ctx, request)
     target = (alias or "").strip().lower()
     if not target:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY)
@@ -514,31 +663,43 @@ async def remove_episode_alias_route(
             user_agent=request.headers.get("user-agent"),
         ))
         await db.commit()
-    return await get_episode_route(ep.id, ctx, db)
+    return await _episode_detail(ep, ctx, db, request)
 
 
 @router.get("/{episode_id}", response_model=EpisodeDetail)
 async def get_episode_route(
     episode_id: uuid.UUID,
+    request: Request,
     ctx: AuthContext = Depends(get_auth_context),
     db: AsyncSession = Depends(get_session),
-    request: Request = None,  # type: ignore[assignment]
 ) -> EpisodeDetail:
-    from ..models.conversation import Conversation
-
-    user = ctx.user
     ep = await db.get(Episode, episode_id)
     # M02 perimeter: 404 on cross-record so existence isn't disclosed.
     if (
         ep is None
-        or ep.user_id != user.id
+        or ep.user_id != ctx.user.id
         or ep.person_record_id != ctx.active_record_id
+        or not _episode_visible_in_demo(ep, request)
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND)
-    # request is None when called internally after a verified mutation
-    # (alias add/remove etc.); HTTP entry always supplies the request.
-    if request is not None and not _episode_visible_in_demo(ep, request):
-        raise HTTPException(status.HTTP_404_NOT_FOUND)
+    return await _episode_detail(ep, ctx, db, request)
+
+
+async def _episode_detail(
+    ep: Episode,
+    ctx: AuthContext,
+    db: AsyncSession,
+    request: Request,
+) -> EpisodeDetail:
+    """Build the detail body for an Event the caller already checked.
+
+    In demo mode, linked conversations from other visitors are left
+    out: a seeded Event's primary fact is shared, so its anchor-fact
+    match would otherwise list every visitor's EI chat titles.
+    """
+    from ..models.conversation import Conversation
+
+    user = ctx.user
     members = list((await db.execute(
         select(EpisodeMember)
         .where(EpisodeMember.episode_id == ep.id)
@@ -572,6 +733,13 @@ async def get_episode_route(
             .order_by(Conversation.last_message_at.desc().nullslast())
         )).scalars().all())
 
+    related_by_member = [
+        c for c in related_by_member if demo_session_matches(c.scope, request)
+    ]
+    related_by_anchor = [
+        c for c in related_by_anchor if demo_session_matches(c.scope, request)
+    ]
+
     # Merge, dedupe on id, prefer member attribution for source label.
     seen_ids: set[uuid.UUID] = set()
     related_out: list[RelatedConversationOut] = []
@@ -592,9 +760,14 @@ async def get_episode_route(
             last_message_at=c.last_message_at, link_source="anchor_fact",
         ))
 
+    # The stamp is the visitor's httpOnly cookie value; keep it out of
+    # a body that page scripts can read.
+    payload = {
+        k: v for k, v in (ep.payload or {}).items() if k != "demo_session_id"
+    }
     return EpisodeDetail(
         **_summary(ep).model_dump(),
-        payload=ep.payload or {},
+        payload=payload,
         members=[
             EpisodeMemberOut(
                 id=str(m.id), member_type=m.member_type,
@@ -623,6 +796,7 @@ class PromoteCandidateRequest(BaseModel):
              status_code=status.HTTP_201_CREATED)
 async def promote_candidate_route(
     candidate_id: uuid.UUID,
+    request: Request,
     body: PromoteCandidateRequest | None = None,
     ctx: AuthContext = Depends(require_role("caregiver")),
     db: AsyncSession = Depends(get_session),
@@ -643,11 +817,13 @@ async def promote_candidate_route(
         or cand.person_record_id != ctx.active_record_id
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND)
+    owns_candidate = await _check_candidate_in_demo(db, cand, ctx, request)
     if cand.candidate_type != "episode":
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
             detail=f"candidate_type must be 'episode', got '{cand.candidate_type}'",
         )
+    demo_stamp = _demo_stamp_or_refuse(request)
 
     now = datetime.now(timezone.utc)
     planner = (cand.payload or {}).get("planner") or {}
@@ -700,6 +876,7 @@ async def promote_candidate_route(
         payload={
             "intelligence": structured,
             "follow_up_questions": (cand.payload or {}).get("follow_up_questions") or [],
+            **demo_stamp,
         },
         created_at=now,
         updated_at=now,
@@ -768,8 +945,10 @@ async def promote_candidate_route(
         add_member("source", sid, "component", ordinal)
         ordinal += 1
 
-    cand.disposition = "accepted"
-    cand.disposition_at = now
+    if owns_candidate:
+        # A seeded candidate stays pending so other visitors can save it too.
+        cand.disposition = "accepted"
+        cand.disposition_at = now
 
     db.add(AuditEvent(
         user_id=user.id,
@@ -782,7 +961,7 @@ async def promote_candidate_route(
     ))
     await db.commit()
 
-    return await get_episode_route(ep.id, ctx, db)
+    return await _episode_detail(ep, ctx, db, request)
 
 
 @router.post(
@@ -802,15 +981,9 @@ async def attach_candidate_to_episode_route(
     the candidate accepted.
     """
     user = ctx.user
-    ep = await db.get(Episode, episode_id)
-    if (
-        ep is None
-        or ep.user_id != user.id
-        or ep.person_record_id != ctx.active_record_id
-    ):
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Event not found")
-    if not _episode_visible_in_demo(ep, request):
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Event not found")
+    ep = await _load_writable_episode(
+        db, episode_id, ctx, request, not_found="Event not found",
+    )
     cand = await db.get(SensemakingCandidate, candidate_id)
     if (
         cand is None
@@ -818,6 +991,7 @@ async def attach_candidate_to_episode_route(
         or cand.person_record_id != ctx.active_record_id
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Candidate not found")
+    owns_candidate = await _check_candidate_in_demo(db, cand, ctx, request)
     if cand.candidate_type != "episode":
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
@@ -876,8 +1050,9 @@ async def attach_candidate_to_episode_route(
         except (TypeError, ValueError, KeyError):
             continue
 
-    cand.disposition = "accepted"
-    cand.disposition_at = now
+    if owns_candidate:
+        cand.disposition = "accepted"
+        cand.disposition_at = now
     ep.updated_at = now
 
     db.add(AuditEvent(
@@ -892,7 +1067,7 @@ async def attach_candidate_to_episode_route(
         },
     ))
     await db.commit()
-    return await get_episode_route(ep.id, ctx, db)
+    return await _episode_detail(ep, ctx, db, request)
 
 
 # ---------------------------------------------------------------------------
@@ -974,13 +1149,9 @@ async def save_conversation_as_event_route(
             )
 
     now = datetime.now(timezone.utc)
-    payload: dict = {}
     # Demo-mode: stamp the visitor's session id so they (and only
     # they) can see/edit this saved event later.
-    if get_settings().demo_mode:
-        sid = get_demo_session_id(request)
-        if sid:
-            payload["demo_session_id"] = sid
+    payload: dict[str, Any] = dict(_demo_stamp_or_refuse(request))
     ep = Episode(
         user_id=user.id,
         person_record_id=ctx.active_record_id,
@@ -1044,15 +1215,9 @@ async def attach_conversation_to_episode_route(
     from ..models.conversation import Conversation
 
     user = ctx.user
-    ep = await db.get(Episode, episode_id)
-    if (
-        ep is None
-        or ep.user_id != user.id
-        or ep.person_record_id != ctx.active_record_id
-    ):
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Event not found")
-    if not _episode_visible_in_demo(ep, request):
-        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Event not found")
+    ep = await _load_writable_episode(
+        db, episode_id, ctx, request, not_found="Event not found",
+    )
     if ep.merged_into_id is not None:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
@@ -1067,6 +1232,7 @@ async def attach_conversation_to_episode_route(
         conv is None
         or conv.user_id != user.id
         or conv.person_record_id != ctx.active_record_id
+        or not demo_session_matches(conv.scope, request)
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Conversation not found")
 
@@ -1096,7 +1262,7 @@ async def attach_conversation_to_episode_route(
         ))
         ep.updated_at = now
     await db.commit()
-    return await get_episode_route(ep.id, ctx, db)
+    return await _episode_detail(ep, ctx, db, request)
 
 
 # ---------------------------------------------------------------------------
@@ -1109,6 +1275,7 @@ async def attach_conversation_to_episode_route(
 async def merge_episodes_route(
     source_episode_id: uuid.UUID,
     target_episode_id: uuid.UUID,
+    request: Request,
     ctx: AuthContext = Depends(require_role("caregiver")),
     db: AsyncSession = Depends(get_session),
 ) -> EpisodeDetail:
@@ -1116,6 +1283,10 @@ async def merge_episodes_route(
     copying any non-overlapping members across. The source row
     stays in the DB (audit trail, link survivability) but is
     excluded from Home / list / search via merged_into_id.
+
+    In demo mode both Events must belong to this visitor: merging hides
+    the source and rewrites the target's aliases, so a seeded Event on
+    either side would change for every visitor.
     """
     user = ctx.user
     if source_episode_id == target_episode_id:
@@ -1123,22 +1294,30 @@ async def merge_episodes_route(
             status.HTTP_400_BAD_REQUEST,
             detail="cannot merge an Event into itself",
         )
+    # Both events must live on the same active record. A cross-record
+    # merge would silently move members across records. Load both
+    # before the 403 check so a hidden target is still a 404.
     src = await db.get(Episode, source_episode_id)
     tgt = await db.get(Episode, target_episode_id)
-    # Both events must live on the same active record. A cross-record
-    # merge would silently move members across records.
     if (
         src is None
         or src.user_id != user.id
         or src.person_record_id != ctx.active_record_id
+        or not _episode_visible_in_demo(src, request)
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="source not found")
     if (
         tgt is None
         or tgt.user_id != user.id
         or tgt.person_record_id != ctx.active_record_id
+        or not _episode_visible_in_demo(tgt, request)
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="target not found")
+    if not (
+        _episode_writable_in_demo(src, request)
+        and _episode_writable_in_demo(tgt, request)
+    ):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail=DEMO_READ_ONLY_DETAIL)
     if tgt.merged_into_id is not None:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
@@ -1204,7 +1383,7 @@ async def merge_episodes_route(
         },
     ))
     await db.commit()
-    return await get_episode_route(tgt.id, ctx, db)
+    return await _episode_detail(tgt, ctx, db, request)
 
 
 # ---------------------------------------------------------------------------
@@ -1219,6 +1398,7 @@ async def merge_episodes_route(
 async def refresh_episode_intelligence_route(
     episode_id: uuid.UUID,
     background_tasks: BackgroundTasks,
+    request: Request,
     ctx: AuthContext = Depends(require_role("caregiver")),
     db: AsyncSession = Depends(get_session),
 ) -> EpisodeDetail:
@@ -1229,13 +1409,7 @@ async def refresh_episode_intelligence_route(
     Clears intelligence_stale_after when it completes.
     """
     user = ctx.user
-    ep = await db.get(Episode, episode_id)
-    if (
-        ep is None
-        or ep.user_id != user.id
-        or ep.person_record_id != ctx.active_record_id
-    ):
-        raise HTTPException(status.HTTP_404_NOT_FOUND)
+    ep = await _load_writable_episode(db, episode_id, ctx, request)
     if ep.merged_into_id is not None:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
@@ -1272,4 +1446,4 @@ async def refresh_episode_intelligence_route(
     ep.intelligence_stale_after = None
     ep.updated_at = datetime.now(timezone.utc)
     await db.commit()
-    return await get_episode_route(ep.id, ctx, db)
+    return await _episode_detail(ep, ctx, db, request)
