@@ -382,11 +382,11 @@ def test_build_ei_coverage_takes_no_user_or_visitor_argument() -> None:
 # Prompt
 
 
-def test_ei_v4_is_live_with_the_general_ask_absence_rules() -> None:
+def test_ei_v5_is_live_with_the_general_ask_absence_rules() -> None:
     reg = get_registry()
     p = reg.get("episode_intelligence")
-    assert p.version == 4
-    assert p.source_file == "episode_intelligence.v4.yaml"
+    assert p.version == 5
+    assert p.source_file == "episode_intelligence.v5.yaml"
     assert "{coverage_block}" in p.user_template
     assert "{event_window}" in p.user_template
     flat = " ".join(p.system.split())
@@ -528,7 +528,7 @@ async def test_coverage_reaches_the_model_and_is_stored(run: dict[str, Any]) -> 
         question="Did I have shoulder surgery?", person_record_id=REC_A,
     )
     assert out["status"] == "completed"
-    assert run["prompt"].version == 4
+    assert run["prompt"].version == 5
     assert "Retrieval coverage (computed by OwnChart from the database):" in run["rendered"]
     assert "scope_type=event_window" in run["rendered"]
     assert "1 source (1 clinical notes not yet extracted)" in run["rendered"]

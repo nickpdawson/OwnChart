@@ -328,8 +328,8 @@ def test_as_dict_shape_is_stable() -> None:
 
 
 @pytest.mark.parametrize("pid,version,previous", [
-    ("general_ask", 7, "general_ask@6"),
-    ("ask_query", 4, "ask_query@3"),
+    ("general_ask", 8, "general_ask@7"),
+    ("ask_query", 5, "ask_query@4"),
 ])
 def test_live_prompt_carries_the_absence_rules(pid: str, version: int, previous: str) -> None:
     reg = get_registry()
@@ -678,7 +678,7 @@ async def test_chat_sends_coverage_to_the_model_and_stores_it(chat: dict[str, An
     }
     assert chat["probe"] == [(REC_A, lc.CHAT_RETRIEVAL_LIMIT)]
     assert chat["gather"]["limit"] == lc.CHAT_RETRIEVAL_LIMIT
-    assert chat["prompt"].version_tag == "general_ask@7"
+    assert chat["prompt"].version_tag == "general_ask@8"
     block = chat["user_vars"]["coverage_block"]
     assert "completeness: full_imported_record" in block
     assert block in chat["rendered"]
@@ -804,7 +804,7 @@ def test_ask_route_returns_and_sends_coverage(app_fixture: Any) -> None:
     }
     # The wider second pass ran with the same record and twice the limit.
     assert seen["searches"] == [(rec, 40), (rec, 80)]
-    assert seen["prompt"] == "ask_query@4"
+    assert seen["prompt"] == "ask_query@5"
     assert "completeness: full_imported_record" in seen["rendered"]
     body = r.json()
     assert body["retrieval_coverage"]["completeness"] == "full_imported_record"

@@ -529,6 +529,37 @@ async def run_episode_intelligence(
                 "error": job.error, "candidate": None,
                 "conversation_id": str(conv.id)}
 
+    # Every id the reply names is checked against the ids the planner put
+    # in front of the model (audit 2026-11-10 item 7; ownchart#22 for
+    # claims and section ids). The planner payload is the complete
+    # evidence set, so every UUID in it is citable. Done before the
+    # safety branch so no stored copy of the reply carries unchecked ids.
+    from .citations import (
+        citation_audit,
+        filter_citations,
+        filter_section_fact_ids,
+        typed_citations_from_claims,
+        validate_claims,
+    )
+    shown = uuid_strings_in(planner_payload)
+    claims, claim_audit = validate_claims(
+        structured.get("claims"),
+        fact_ids=shown, source_ids=shown,
+        completeness=coverage.completeness,
+    )
+    accepted, audit = filter_citations(
+        structured.get("citations") or [],
+        fact_ids=shown, source_ids=shown, anchor_ids=shown,
+    )
+    flat_count = len(accepted)
+    accepted = typed_citations_from_claims(accepted, claims)
+    checked: dict[str, Any] = {**structured, "claims": claims, "citations": accepted}
+    for key, value in structured.items():
+        cleaned, dropped = filter_section_fact_ids(value, shown)
+        if dropped or cleaned is not value:
+            checked[key] = cleaned
+            claim_audit.claim_ids_stripped += dropped
+
     # Safety refusal short-circuit.
     if structured.get("safety_response"):
         job.status = "completed"
@@ -539,7 +570,7 @@ async def run_episode_intelligence(
             candidate_type="safety_response",
             title=None,
             summary_text=structured["safety_response"],
-            payload={"raw": structured, "planner": planner_payload},
+            payload={"raw": checked, "planner": planner_payload},
             claim_label="unknown",
             disposition="pending",
         ))
@@ -554,7 +585,13 @@ async def run_episode_intelligence(
             prompt_version=prompt.version_tag,
             privacy_mode=str(privacy_mode) if privacy_mode is not None else None,
             model_run_id=result.model_run_id,
-            structured_output={**structured, "retrieval_coverage": coverage_dict},
+            structured_output={
+                **checked,
+                "citation_audit": citation_audit(
+                    audit, claim_audit, added_from_claims=len(accepted) - flat_count,
+                ),
+                "retrieval_coverage": coverage_dict,
+            },
             usage=result.usage,
             created_at=datetime.now(timezone.utc),
         ))
@@ -637,24 +674,14 @@ async def run_episode_intelligence(
         prompt_version=prompt.version_tag,
         privacy_mode=str(privacy_mode) if privacy_mode is not None else None,
         model_run_id=result.model_run_id,
-        structured_output=structured,
+        structured_output=checked,
         usage=result.usage,
         created_at=datetime.now(timezone.utc),
     )
     db.add(a_msg)
     await db.flush()
 
-    # Persist citations — only ones that name evidence the planner
-    # actually put in front of the model (audit 2026-11-10, item 7: this
-    # path used to insert any well-formed UUID). The planner payload is
-    # the complete evidence set, so every UUID in it is citable; ids from
-    # anywhere else are dropped and counted on the message.
-    from .citations import filter_citations
-    shown = uuid_strings_in(planner_payload)
-    accepted, audit = filter_citations(
-        structured.get("citations") or [],
-        fact_ids=shown, source_ids=shown, anchor_ids=shown,
-    )
+    # Persist the checked citations (filtered above).
     for ord_, c in enumerate(accepted):
         db.add(ConversationCitation(
             message_id=a_msg.id,
@@ -666,10 +693,12 @@ async def run_episode_intelligence(
             ordinal=ord_,
             created_at=datetime.now(timezone.utc),
         ))
+    # The candidate and the API response carry the checked copy too.
     a_msg.structured_output = {
-        **(structured or {}),
-        "citations": accepted,
-        "citation_audit": audit.as_dict(),
+        **checked,
+        "citation_audit": citation_audit(
+            audit, claim_audit, added_from_claims=len(accepted) - flat_count,
+        ),
         "retrieval_coverage": coverage_dict,
     }
 
@@ -695,7 +724,7 @@ async def run_episode_intelligence(
         summary_text=_section_text("what_happened", "summary"),
         payload={
             "planner": planner_payload,
-            "structured": structured,
+            "structured": checked,
             "follow_up_questions": structured.get("follow_up_questions") or [],
         },
         claim_label="source_backed",
@@ -731,7 +760,7 @@ async def run_episode_intelligence(
         "conversation_id": str(conv.id),
         "candidate": {
             "id": str(candidate.id),
-            "structured": structured,
+            "structured": checked,
             "planner": planner_payload,
             "retrieval_coverage": coverage_dict,
         },
