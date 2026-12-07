@@ -19,6 +19,7 @@ from pathlib import Path
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..core.error_sanitize import safe_error_summary
 from ..core.logger import get_logger
 from ..ingest.fact_classifier import review_state_for_vision
 from ..llm import call_with_tool, get_registry
@@ -357,7 +358,10 @@ async def extract_source_pages(
             )
         except Exception as e:  # noqa: BLE001
             log.warning("vision_page_failed", source_id=str(source.id), page=page_n, error=str(e))
-            res = VisionPageResult(page_number=page_n, model_run_id=None, error=str(e), fact_count=0)
+            res = VisionPageResult(
+                page_number=page_n, model_run_id=None,
+                error=safe_error_summary(e), fact_count=0,
+            )
         out.append(res)
     return VisionExtractionSummary(source_id=source.id, pages=out)
 

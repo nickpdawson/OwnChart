@@ -25,7 +25,10 @@ with a ``Retry-After`` header when any dimension is over its limit.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import ipaddress
+import secrets
 import time
 from dataclasses import dataclass
 
@@ -53,9 +56,29 @@ def retry_after_seconds(now: float, window_seconds: int) -> int:
     return max(1, int(resets_at - now + 0.999))
 
 
+# Used only when settings carry no session secret (test doubles). Real
+# processes always have one, so every api worker derives the same keys.
+_FALLBACK_KEY_SECRET = secrets.token_bytes(32)
+
+
+def _key_secret() -> bytes:
+    secret = getattr(get_settings(), "session_secret", None)
+    value = secret.get_secret_value() if secret is not None else ""
+    return value.encode("utf-8") if value else _FALLBACK_KEY_SECRET
+
+
 def counter_key(bucket: str, identifier: str, now: float, window_seconds: int) -> str:
-    """The Redis / in-process key for one (bucket, identifier, window)."""
-    return f"ratelimit:{bucket}:{identifier}:{window_start(now, window_seconds)}"
+    """The Redis / in-process key for one (bucket, identifier, window).
+
+    The identifier (an email address or client IP) is HMAC'd: Redis keeps
+    an append-only file on disk (P1-6), and that file must not become a
+    list of who tried to sign in. Same identifier, same key, so counting
+    is unchanged.
+    """
+    # Keyed with the session secret: a plain hash of an IPv4 address or a
+    # common email could be reversed by brute force from the file.
+    digest = hmac.new(_key_secret(), identifier.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    return f"ratelimit:{bucket}:{digest}:{window_start(now, window_seconds)}"
 
 
 @dataclass(frozen=True)

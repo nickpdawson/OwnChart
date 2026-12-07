@@ -27,6 +27,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..canonical.episode_intelligence import _WEARABLE_METHODS, plan_episode_intelligence
+from ..core.error_sanitize import safe_error_summary
 from ..core.logger import get_logger
 from ..models.audit_event import AuditEvent
 from ..models.conversation import (
@@ -369,7 +370,7 @@ async def run_episode_intelligence(
             error=f"{type(e).__name__}: {e}",
         )
         job.status = "failed"
-        job.error = f"planner_error: {type(e).__name__}: {e}"
+        job.error = safe_error_summary(e, code="planner_error")
         job.completed_at = datetime.now(timezone.utc)
         await db.commit()
         return {"job_id": str(job.id), "status": "failed",

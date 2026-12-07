@@ -13,9 +13,9 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import datetime, timezone
-from typing import Annotated, Any
+from datetime import UTC, datetime, timezone
 from pathlib import Path
+from typing import Annotated, Any
 
 from fastapi import (
     APIRouter,
@@ -33,6 +33,11 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..core.arq_pool import (
+    enqueue_extraction_job,
+    enqueue_personal_photo_vision,
+    photo_vision_queued_meta,
+)
 from ..core.auth_context import AuthContext, get_auth_context, require_role
 from ..core.consent import require_phi_consent
 from ..core.db import get_session
@@ -40,14 +45,13 @@ from ..core.logger import get_logger
 from ..core.upload_audit import stamp_raw_metadata, upload_audit_dep
 from ..core.upload_context import attach_nearby_clinical_events
 from ..ingest import auto_export as auto_export_ingest
+from ..ingest import ccda as ccda_ingest
+from ..ingest import images, limits, pdf, storage
 from ..ingest.auto_export_persist import (
     build_anchor_and_fact,
     existing_client_sample_keys,
 )
-from ..ingest import ccda as ccda_ingest
-from ..ingest import images, limits, pdf, storage
 from ..ingest.fact_classifier import review_state_for_fhir
-from ..core.arq_pool import enqueue_extraction_job, enqueue_personal_photo_vision
 from ..models.evidence_anchor import EvidenceAnchor
 from ..models.extracted_fact import ExtractedFact
 from ..models.extraction_job import ExtractionJob
@@ -401,6 +405,9 @@ async def upload_photo(
             # upload path on auto-vision.
             "batch_import": batch_import,
             "vision_pending": batch_import,  # true if vision is deferred
+            # Postgres record that vision is owed (P1-6); the worker
+            # clears it. Deferred batch imports owe nothing yet.
+            **({} if batch_import else {"vision_queued_at": datetime.now(UTC).isoformat()}),
         }, upload_audit),
         captured_at=meta.captured_at,
         exif_metadata=meta.exif or None,
@@ -1360,12 +1367,14 @@ async def trigger_photo_analyze(
     if not force and (src.raw_metadata or {}).get("vision") is not None:
         return {"status": "already_analyzed"}
 
-    job_id = await enqueue_personal_photo_vision(str(src.id))
-    # Mark pending so the UI can spin until the worker completes.
-    raw = dict(src.raw_metadata or {})
+    # Mark pending (the UI spins until the worker completes) and record
+    # that vision is owed before enqueueing, so a lost enqueue is
+    # recovered from Postgres (P1-6).
+    raw = photo_vision_queued_meta(src.raw_metadata)
     raw["vision_pending"] = True
     src.raw_metadata = raw
     await db.commit()
+    job_id = await enqueue_personal_photo_vision(str(src.id))
     return {"status": "enqueued", "job_id": job_id, "forced": str(force).lower()}
 
 

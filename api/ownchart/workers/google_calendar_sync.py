@@ -48,6 +48,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from ..core.crypto import decrypt_str, encrypt
 from ..core.db import SessionLocal
+from ..core.error_sanitize import safe_error_summary
 from ..core.logger import get_logger
 from ..ingest.calendar_eventkit import (
     IOSEventKitEvent,
@@ -142,7 +143,7 @@ async def sync_google_calendar_source(
                     .where(CalendarOAuthCredential.id == cred.id)
                     .values(
                         status=new_status,
-                        last_error=str(e)[:2000],
+                        last_error=safe_error_summary(e, code="refresh_failed"),
                         updated_at=datetime.now(timezone.utc),
                     )
                 )
@@ -151,7 +152,7 @@ async def sync_google_calendar_source(
                 "google_sync_refresh_failed",
                 source_id=source_id, error=str(e), new_status=new_status,
             )
-            return {"error": str(e)}
+            return {"error": safe_error_summary(e, code="refresh_failed")}
         # Defensive: re-check the refresh response scope.
         if not granted_scope_is_read_only(tok.get("scope", "")):
             async with SessionLocal() as db:
@@ -201,7 +202,7 @@ async def sync_google_calendar_source(
                 update(CalendarOAuthCredential)
                 .where(CalendarOAuthCredential.id == cred.id)
                 .values(
-                    last_error=str(e)[:2000],
+                    last_error=safe_error_summary(e, code="list_events_failed"),
                     updated_at=datetime.now(timezone.utc),
                 )
             )
@@ -210,7 +211,7 @@ async def sync_google_calendar_source(
             "google_sync_list_events_failed",
             source_id=source_id, error=str(e),
         )
-        return {"error": str(e)}
+        return {"error": safe_error_summary(e, code="list_events_failed")}
 
     # Upsert via the same redactor the iOS path uses.
     accepted = 0

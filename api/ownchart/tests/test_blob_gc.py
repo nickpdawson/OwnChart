@@ -13,7 +13,9 @@ Three layers:
 from __future__ import annotations
 
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 from ownchart.core import account_deletion as ad
 from ownchart.core.account_deletion import (
@@ -69,7 +71,7 @@ def test_empty_inputs_yield_empty_plan():
 # 2. _unlink_blobs — filesystem
 
 
-def _point_vault_at(monkeypatch, tmp_path):
+def _point_vault_at(monkeypatch: Any, tmp_path: Path) -> Path:
     monkeypatch.setattr(
         ad, "get_settings", lambda: SimpleNamespace(data_dir=tmp_path),
     )
@@ -127,7 +129,7 @@ def test_unlink_tolerates_already_missing_file(monkeypatch, tmp_path):
 
 
 class _Res:
-    def __init__(self, rows=None, rowcount=None):
+    def __init__(self, rows: list[Any] | None = None, rowcount: int | None = None) -> None:
         self._rows = list(rows or [])
         self.rowcount = rowcount
 
@@ -143,9 +145,9 @@ class _SeqSession:
     in order. Mirrors the exact read/write sequence delete_user_account
     performs so the GC path can be exercised without Postgres."""
 
-    def __init__(self, results):
+    def __init__(self, results: list[Any]) -> None:
         self._results = list(results)
-        self.added = []
+        self.added: list[Any] = []
         self.commits = 0
 
     async def execute(self, *a, **k):
@@ -166,6 +168,15 @@ async def test_delete_account_gcs_unshared_blob_keeps_shared(monkeypatch, tmp_pa
 
     sha_gone, uri_gone = "sha256:gone", "/vault/go/ne/gone.jpg"
     sha_keep, uri_keep = "sha256:keep", "/vault/ke/ep/keep.pdf"
+    src_gone, src_keep = uuid.uuid4(), uuid.uuid4()
+    export_id = uuid.uuid4()
+    _point_vault_at(monkeypatch, tmp_path)
+    render_dir = tmp_path / "renders" / str(src_gone)
+    render_dir.mkdir(parents=True)
+    (render_dir / "page-1.png").write_bytes(b"phi-render")
+    export_dir = tmp_path / "exports" / str(export_id)
+    export_dir.mkdir(parents=True)
+    (export_dir / "record.pdf").write_bytes(b"phi-export")
 
     # Scripted, in the order delete_user_account issues them:
     results = [
@@ -177,9 +188,10 @@ async def test_delete_account_gcs_unshared_blob_keeps_shared(monkeypatch, tmp_pa
         _Res(rows=[                                        # 4 created_by
             (rec_solo, uid), (rec_shared, other),
         ]),
-        _Res(rows=[                                        # 5 purge blobs
-            (sha_gone, uri_gone), (sha_keep, uri_keep),
+        _Res(rows=[                                        # 5 purge sources
+            (src_gone, sha_gone, uri_gone), (src_keep, sha_keep, uri_keep),
         ]),
+        _Res(rows=[export_id]),                            # 5b export jobs
         _Res(rowcount=1),                                  # 6 delete PersonRecord
         _Res(),                                            # 7 delete BriefMessage
         _Res(),                                            # 8 delete ExtractionJob
@@ -209,3 +221,11 @@ async def test_delete_account_gcs_unshared_blob_keeps_shared(monkeypatch, tmp_pa
     assert captured["uris"] == [uri_gone]
     assert summary["removed_blobs"] == 1
     assert session.commits == 1
+    # Page renders of purged sources and the cascaded export's files go
+    # too (P1-13); nothing is left pending.
+    assert not render_dir.exists()
+    assert not export_dir.exists()
+    assert summary["removed_render_dirs"] == 1
+    assert summary["removed_export_dirs"] == 1
+    assert summary["files_pending_retry"] == 0
+    assert summary["files_verified_gone"] == 1

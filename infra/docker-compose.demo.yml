@@ -55,7 +55,16 @@ services:
   redis:
     image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     restart: unless-stopped
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    # arq queue, rate-limit and demo-budget counters. Append-only file with
+    # a once-a-second fsync, so a Redis restart keeps queued jobs (P1-6);
+    # no RDB snapshots. Postgres stays the ledger: every job lane is
+    # re-enqueued from its row by the worker's startup and periodic sweeps,
+    # so even a lost volume only delays work. Queue entries hold row ids
+    # only, and rate-limit keys are hashed (core/rate_limit.py), so the
+    # file carries no PHI.
+    command: ["redis-server", "--save", "", "--appendonly", "yes", "--appendfsync", "everysec", "--dir", "/data"]
+    volumes:
+      - redis_data_demo:/data
     mem_limit: 512m
     pids_limit: 128
     security_opt:
@@ -200,17 +209,10 @@ services:
         condition: service_completed_successfully
       api:
         condition: service_started
-    environment:
-      OWNCHART_ENV: prod
-      OWNCHART_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ownchart}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ownchart_demo}
-      OWNCHART_REDIS_URL: redis://redis:6379/0
-      OWNCHART_SESSION_SECRET: ${SESSION_SECRET:?set in infra/.env.demo}
-      OWNCHART_DATA_DIR: /data
-      OWNCHART_ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      OWNCHART_SMTP_PASSWORD: ${OWNCHART_SMTP_PASSWORD:-}
-      OWNCHART_TOKEN_DEK: ${OWNCHART_TOKEN_DEK:?set in infra/.env.demo}
-      OWNCHART_DEMO_MODE: "true"
-      OWNCHART_CONFIG_PATH: /app/infra/config.yaml
+    # The same environment as the api, so the worker resolves the same
+    # settings (P1-2): Google Calendar sync needs the OAuth client, the
+    # demo purge needs demo mode, email links need the public URL.
+    environment: *api_environment
     volumes:
       - ../data-demo:/data
       - ./config.yaml:/app/infra/config.yaml:ro
@@ -246,3 +248,6 @@ networks:
   edge: {}
   data:
     internal: true
+
+volumes:
+  redis_data_demo: {}

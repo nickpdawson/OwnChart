@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .core.config import get_settings
+from .core.config import effective_config_report, get_settings
 from .core.db import SessionLocal
 from .core.demo_calendar_seed import seed_demo_calendar_if_needed
 from .core.demo_data_seed import (
@@ -149,6 +149,9 @@ async def run_startup_steps() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     log.info("ownchart_api_starting", env=settings.env, demo_mode=settings.demo_mode)
+    # P1-2: one secret-free line with every effective value and where it
+    # came from (env / config.yaml / default). The worker logs the same.
+    log.info("effective_config", component="api", **effective_config_report())
     await run_startup_steps()
     yield
     log.info("ownchart_api_stopping")

@@ -28,6 +28,7 @@ from sqlalchemy import select
 
 from ..core.config import get_settings
 from ..core.db import SessionLocal
+from ..core.error_sanitize import safe_error_summary
 from ..core.logger import get_logger
 from ..extract import vision as vision_extract
 from ..llm.egress import LlmEgressDenied
@@ -48,14 +49,33 @@ async def extract_pages_task(ctx: dict[str, Any], job_id: str) -> dict[str, Any]
     patient_context from the row.
     """
     job_uuid = uuid.UUID(job_id)
+    # Claim the row (P1-6). Recovery may requeue a job whose original arq
+    # entry arq later retries too; whichever copy claims first runs, the
+    # other sees another owner and returns. ``arq_job_id`` holds the owner.
+    run_id = str(ctx.get("job_id") or uuid.uuid4().hex)
     async with SessionLocal() as db:
-        job = await db.get(ExtractionJob, job_uuid)
+        job = (await db.execute(
+            select(ExtractionJob).where(ExtractionJob.id == job_uuid).with_for_update()
+        )).scalar_one_or_none()
         if job is None:
             log.warning("vision_job_not_found", job_id=job_id)
             return {"error": "job not found"}
         if job.status in ("completed", "failed", "cancelled"):
             log.info("vision_job_already_terminal", job_id=job_id, status=job.status)
             return {"status": job.status}
+        if job.status == "running" and job.arq_job_id and job.arq_job_id != run_id:
+            await db.rollback()
+            log.info("vision_job_owned_elsewhere", job_id=job_id)
+            return {"status": "superseded"}
+        job.status = "running"
+        job.arq_job_id = run_id
+        job.started_at = datetime.now(UTC)
+        await db.commit()
+
+    async with SessionLocal() as db:
+        job = await db.get(ExtractionJob, job_uuid)
+        if job is None:
+            return {"status": "missing"}
 
         source = await db.get(SourceDocument, job.source_document_id)
         user = await db.get(User, job.user_id)
@@ -179,7 +199,9 @@ async def extract_pages_task(ctx: dict[str, Any], job_id: str) -> dict[str, Any]
                     page=page_n,
                     error=str(e),
                 )
-                page_errors.append({"page": page_n, "error": str(e)})
+                # page_errors is returned to clients: class + coarse hint
+                # only, never the message (it can quote the page).
+                page_errors.append({"page": page_n, "error": safe_error_summary(e)})
                 # Refresh job and increment completed_pages
                 live = await db.get(ExtractionJob, job_uuid)
                 if live is not None:
@@ -241,11 +263,18 @@ async def extract_pages_task(ctx: dict[str, Any], job_id: str) -> dict[str, Any]
 
 
 from .auto_export_job import process_auto_export_push  # noqa: E402
+from .deletion_ledger_job import retry_deletion_ledger_cron  # noqa: E402
 from .export_job import (  # noqa: E402
     EXPORT_JOB_TIMEOUT_SECONDS,
     reenqueue_stranded_exports,
     run_export,
     sweep_stale_exports_cron,
+)
+from .job_recovery import (  # noqa: E402
+    PHOTO_RUN_KEYS,
+    photo_run_active,
+    recover_all,
+    sweep_stranded_jobs_cron,
 )
 from .pdf_render_job import (  # noqa: E402
     reenqueue_stranded_pdf_renders,
@@ -255,57 +284,21 @@ from .pdf_render_job import (  # noqa: E402
 
 
 async def _reenqueue_stranded_jobs(ctx: dict[str, Any]) -> None:
-    """On worker startup, re-queue extraction jobs the previous worker
-    didn't finish.
-
-    A vision job is "stranded" if its DB row says status='running' or
-    status='pending' but no Arq worker is currently processing it.
-    Causes we've actually hit: worker container rebuilt mid-extraction
-    (#42 trigger), Arq's old default 300s job_timeout cancelled the
-    task before completion. Without recovery, the job sits at
-    "running" forever and the partial unique index on
-    `(source_document_id) WHERE status IN ('pending','running')`
-    blocks any retry.
-
-    The extract_pages_task has page-level idempotency (skips pages
-    that already have facts), so re-enqueuing is safe — the worker
-    only does the missing pages.
-    """
-    pool = ctx.get("redis")
-    if pool is None:
-        log.warning("orphan_recovery_skipped_no_redis_pool")
-        return
-    async with SessionLocal() as db:
-        rows = (await db.execute(
-            select(ExtractionJob)
-            .where(ExtractionJob.status.in_(("pending", "running")))
-            .where(ExtractionJob.completed_at.is_(None))
-        )).scalars().all()
-        if not rows:
-            log.info("orphan_recovery_clean")
-            return
-        for job in rows:
-            try:
-                await pool.enqueue_job("extract_pages_task", str(job.id))
-                log.info(
-                    "orphan_recovery_reenqueued",
-                    job_id=str(job.id),
-                    source_id=str(job.source_document_id),
-                    status_was=job.status,
-                    completed_pages=job.completed_pages,
-                )
-            except Exception as e:  # noqa: BLE001
-                log.warning(
-                    "orphan_recovery_failed",
-                    job_id=str(job.id),
-                    error=f"{type(e).__name__}: {e}",
-                )
+    """On worker startup, recover every lane whose state lives in Postgres
+    and whose delivery lives in Redis: vision extraction, Auto Export
+    pushes, personal photo vision, and stranded Episode Intelligence /
+    Make Sense runs. See ``workers/job_recovery.py`` for the per-lane
+    rules (claims, poison caps, what is closed instead of re-run)."""
+    await recover_all(ctx, at_startup=True)
 
 
 async def _on_startup(ctx: dict[str, Any]) -> None:
     """Recover work a previous worker left half done: vision jobs, PDF
-    renders (#21), then exports (#26). One failing must not skip the
-    others."""
+    renders (#21), then exports (#26), then account-deletion leftovers.
+    One failing must not skip the others."""
+    if ctx.get("redis") is not None:
+        from ..core.config import effective_config_report
+        log.info("effective_config", component="worker", **effective_config_report())
     try:
         await _reenqueue_stranded_jobs(ctx)
     except Exception as e:  # noqa: BLE001
@@ -318,6 +311,10 @@ async def _on_startup(ctx: dict[str, Any]) -> None:
         await reenqueue_stranded_exports(ctx)
     except Exception as e:  # noqa: BLE001
         log.warning("export_recovery_crashed", error_type=type(e).__name__)
+    try:
+        await retry_deletion_ledger_cron(ctx)
+    except Exception as e:  # noqa: BLE001
+        log.warning("deletion_ledger_recovery_crashed", error_type=type(e).__name__)
 
 
 async def process_personal_photo(ctx: dict[str, Any], source_id: str) -> dict[str, Any]:
@@ -342,6 +339,33 @@ async def process_personal_photo(ctx: dict[str, Any], source_id: str) -> dict[st
     from sqlalchemy import select
 
     source_uuid = uuid.UUID(source_id)
+    # Claim (P1-6): only run when vision is owed (``vision_queued_at``) and
+    # no other run started inside the job timeout. A recovery requeue, an
+    # analyze click while a job is queued, or arq's retry would otherwise
+    # pay for the same photo twice and insert its facts twice.
+    run_id = str(ctx.get("job_id") or uuid.uuid4().hex)
+    async with SessionLocal() as db:
+        locked = (await db.execute(
+            select(SourceDocument).where(SourceDocument.id == source_uuid).with_for_update()
+        )).scalar_one_or_none()
+        if locked is None:
+            log.warning("personal_photo_source_missing", source_id=source_id)
+            return {"error": "source missing"}
+        claim_meta = dict(locked.raw_metadata or {})
+        if locked.source_type == "photo":
+            if "vision_queued_at" not in claim_meta:
+                await db.rollback()
+                log.info("personal_photo_nothing_owed", source_id=source_id)
+                return {"status": "skipped", "reason": "nothing owed"}
+            if photo_run_active(claim_meta, run_id, now=datetime.now(UTC)):
+                await db.rollback()
+                log.info("personal_photo_owned_elsewhere", source_id=source_id)
+                return {"status": "superseded"}
+            claim_meta["vision_run_id"] = run_id
+            claim_meta["vision_started_at"] = datetime.now(UTC).isoformat()
+            locked.raw_metadata = claim_meta
+            await db.commit()
+
     async with SessionLocal() as db:
         source = await db.get(SourceDocument, source_uuid)
         if source is None:
@@ -369,7 +393,16 @@ async def process_personal_photo(ctx: dict[str, Any], source_id: str) -> dict[st
         if result.error:
             log.warning("personal_photo_vision_failed",
                         source_id=source_id, error=result.error)
-            return {"status": "failed", "error": result.error}
+            # Done with this request either way: clear the queue marker so
+            # recovery does not re-run a photo that failed cleanly.
+            failed_meta = dict(source.raw_metadata or {})
+            for key in PHOTO_RUN_KEYS:
+                failed_meta.pop(key, None)
+            failed_meta["vision_pending"] = False
+            failed_meta["vision_failed"] = "VisionFailed"
+            source.raw_metadata = failed_meta
+            await db.commit()
+            return {"status": "failed", "error": "VisionFailed"}
         if result.safety_response:
             log.warning("personal_photo_safety_decline",
                         source_id=source_id, reason=result.safety_response)
@@ -505,6 +538,8 @@ async def process_personal_photo(ctx: dict[str, Any], source_id: str) -> dict[st
             "safety_response": result.safety_response,
         }
         raw["vision_pending"] = False
+        for key in (*PHOTO_RUN_KEYS, "vision_failed"):
+            raw.pop(key, None)
         source.raw_metadata = raw
 
         await db.commit()
@@ -595,7 +630,10 @@ class WorkerSettings:
     functions = [
         extract_pages_task,
         process_auto_export_push,
-        process_personal_photo,
+        # One arq try: a photo that kills the worker is retried by
+        # job_recovery (capped at MAX_PHOTO_VISION_ATTEMPTS), not by arq's
+        # own 5 tries on top of it.
+        func(process_personal_photo, max_tries=1),
         sync_google_calendar_source,
         render_pdf_source,
         # #26: exports get their own, shorter timeout than the 4 h default.
@@ -617,6 +655,12 @@ class WorkerSettings:
         cron(sweep_stale_pdf_renders_cron, minute={5, 20, 35, 50}, run_at_startup=False),
         # #26: same for exports, offset from the PDF sweep.
         cron(sweep_stale_exports_cron, minute={10, 25, 40, 55}, run_at_startup=False),
+        # P1-6: requeue or close vision, Auto Export, photo and
+        # Episode Intelligence rows whose Redis entry was lost.
+        cron(sweep_stranded_jobs_cron, minute={2, 17, 32, 47}, run_at_startup=False),
+        # P1-13: retry account-deletion unlinks that failed, and remove
+        # render/export directories whose rows are gone.
+        cron(retry_deletion_ledger_cron, minute={7, 37}, run_at_startup=False),
     ]
     on_startup = _on_startup
     max_jobs = 2  # one extraction is plenty heavy; cap concurrency
@@ -626,5 +670,9 @@ class WorkerSettings:
     # (Found the hard way when a 125-page Alpine PDF got cancelled
     # mid-run on the default timeout.)
     job_timeout = 14400  # seconds — 4h
-    keep_result = 3600   # keep job results in Redis for 1h after success
+    # No results in Redis (P1-6/P1-13). arq pickles a task's return value,
+    # or the exception it raised with its full message, into the result
+    # key; with the append-only file that text would reach disk. Nothing
+    # reads arq results: every lane's state is its Postgres row.
+    keep_result = 0
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)

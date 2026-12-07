@@ -29,7 +29,7 @@ import asyncio
 
 from sqlalchemy import select, text
 
-from ..core.arq_pool import enqueue_personal_photo_vision
+from ..core.arq_pool import enqueue_personal_photo_vision, photo_vision_queued_meta
 from ..core.db import SessionLocal
 from ..models.evidence_anchor import EvidenceAnchor
 from ..models.source_document import SourceDocument
@@ -66,13 +66,15 @@ async def main(*, dry_run: bool, limit: int | None) -> None:
 
         enqueued = 0
         for s in todo:
-            await enqueue_personal_photo_vision(str(s.id))
-            # Flag UI pending so users see the spinner come back.
-            rm = dict(s.raw_metadata or {})
+            # Flag UI pending so users see the spinner come back, and
+            # record that vision is owed so recovery can requeue it.
+            rm = photo_vision_queued_meta(s.raw_metadata)
             rm["vision_pending"] = True
             s.raw_metadata = rm
-            enqueued += 1
         await db.commit()
+        for s in todo:
+            await enqueue_personal_photo_vision(str(s.id))
+            enqueued += 1
         print(f"Enqueued {enqueued} re-extract jobs.")
 
 

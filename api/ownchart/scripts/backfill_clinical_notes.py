@@ -33,6 +33,7 @@ from typing import Optional
 from sqlalchemy import select
 
 from ..core.db import SessionLocal
+from ..core.error_sanitize import safe_error_summary
 from ..core.logger import get_logger
 from ..extract.clinical_note import extract_clinical_note
 from ..models.evidence_anchor import EvidenceAnchor
@@ -132,7 +133,8 @@ async def main(
                 if res.error:
                     err_msg = res.error
             except Exception as e:  # noqa: BLE001
-                err_msg = f"{type(e).__name__}: {e}"
+                # Stored in raw_metadata below (returned to clients).
+                err_msg = safe_error_summary(e)
 
             if err_msg:
                 errored += 1

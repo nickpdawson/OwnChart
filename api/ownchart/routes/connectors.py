@@ -28,6 +28,7 @@ from ..core.config import get_settings
 from ..core.crypto import decrypt_str, encrypt
 from ..core.db import get_session
 from ..core.device_auth import get_user_from_device_token_or_session
+from ..core.error_sanitize import safe_error_summary
 from ..core.logger import get_logger
 from ..core.oauth_state import (
     OAuthStateError,
@@ -1256,7 +1257,7 @@ async def sync_connection(
             await db.commit()
         except Exception as e:  # noqa: BLE001
             conn.status = "expired"
-            conn.last_error = f"refresh failed: {e}"
+            conn.last_error = safe_error_summary(e, code="refresh_failed")
             await db.commit()
             log.warning(
                 "connector_sync_refresh_failed",
@@ -1287,7 +1288,7 @@ async def sync_connection(
         # by) but the server rejected it: revoked at the portal, or
         # the provider's session lifetime is shorter than advertised.
         conn.status = "expired"
-        conn.last_error = f"{connector.name} rejected the access token: {e}"
+        conn.last_error = safe_error_summary(e, code="access_token_rejected")
         await db.commit()
         log.warning(
             "connector_sync_unauthorized",
@@ -1303,7 +1304,7 @@ async def sync_connection(
         # Token fine, nothing came back: outage, network, 5xx. Keep the
         # tokens, record the failure, do not write an empty snapshot.
         conn.status = "error"
-        conn.last_error = f"sync failed: {e}"
+        conn.last_error = safe_error_summary(e, code="sync_failed")
         await db.commit()
         log.warning(
             "connector_sync_fetch_failed",
@@ -1313,7 +1314,10 @@ async def sync_connection(
         )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Could not pull anything from {connector.name}: {e}",
+            detail=(
+                f"Could not pull anything from {connector.name} "
+                f"({safe_error_summary(e)}). Try again later."
+            ),
         ) from e
 
     # Persist the raw bundle as one SourceDocument (source_type='fhir_bundle').
@@ -1610,11 +1614,13 @@ async def _extract_clinical_note_in_background(
             res = await extract_clinical_note(db, usr, src)
             error_msg = res.error  # extractor's own non-exception errors
         except Exception as e:  # noqa: BLE001
-            error_msg = f"{type(e).__name__}: {e}"
+            # Stored in raw_metadata and the audit detail below, both
+            # returned to clients: class + hint only (P1-13).
+            error_msg = safe_error_summary(e)
             log.warning(
                 "clinical_note_extract_background_failed",
                 source_id=str(source_id),
-                error=error_msg,
+                error=str(e),
             )
 
         if error_msg:

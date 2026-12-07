@@ -12,6 +12,7 @@ from typing import Any
 import structlog
 
 from .config import get_settings
+from .error_sanitize import scrub_text
 
 # Field names that almost certainly carry PHI. Match conservatively — we'd
 # rather over-redact than leak.
@@ -50,7 +51,21 @@ _REDACT_KEYS = {
     "content",
     "image_b64",
     "embedding",
+    # Upload filenames and captions are patient-chosen text ("biopsy
+    # results Jane.pdf"). P1-13.
+    "filename",
+    "original_filename",
+    "file_name",
+    "caption",
+    "user_supplied_caption",
+    "source_label",
 }
+
+# Free-text diagnostic fields. Their values are exception messages and
+# similar, which can carry emails, tokens, URLs with OAuth codes or SQL
+# parameters; field-name redaction cannot see that, so the value is
+# scrubbed instead (core/error_sanitize.py). P1-13.
+_SCRUB_KEYS = {"error", "exc", "detail", "reason", "message", "msg"}
 
 _REDACT_TOKEN = "[REDACTED-PHI]"
 
@@ -64,10 +79,18 @@ def _redact_phi(_logger: Any, _name: str, event_dict: dict[str, Any]) -> dict[st
 
 def _walk(value: Any) -> Any:
     if isinstance(value, dict):
-        return {k: (_REDACT_TOKEN if k in _REDACT_KEYS else _walk(v)) for k, v in value.items()}
+        return {k: _walk_item(k, v) for k, v in value.items()}
     if isinstance(value, list):
         return [_walk(v) for v in value]
     return value
+
+
+def _walk_item(key: Any, value: Any) -> Any:
+    if key in _REDACT_KEYS:
+        return _REDACT_TOKEN
+    if key in _SCRUB_KEYS and isinstance(value, str):
+        return scrub_text(value)
+    return _walk(value)
 
 
 def configure_logging() -> None:

@@ -57,6 +57,7 @@ from ..core.arq_pool import enqueue_google_calendar_sync
 from ..core.auth_context import AuthContext, require_role
 from ..core.crypto import encrypt
 from ..core.db import get_session
+from ..core.error_sanitize import safe_error_summary
 from ..core.logger import get_logger
 from ..core.oauth_state import (
     OAuthStateError,
@@ -225,7 +226,7 @@ async def callback(
         log.warning("calendar_google_token_exchange_failed", error=str(e))
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"google_token_exchange_failed: {e}",
+            detail=safe_error_summary(e, code="google_token_exchange_failed"),
         ) from None
 
     # Read-only enforcement: refuse to persist a credential whose
@@ -255,7 +256,7 @@ async def callback(
     except GoogleAuthError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"google_userinfo_failed: {e}",
+            detail=safe_error_summary(e, code="google_userinfo_failed"),
         ) from None
     email = userinfo.get("email") or ""
     if not email:
@@ -309,7 +310,7 @@ async def callback(
     except GoogleAuthError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"google_calendar_list_failed: {e}",
+            detail=safe_error_summary(e, code="google_calendar_list_failed"),
         ) from None
     choices = [
         GoogleCalendarChoice(

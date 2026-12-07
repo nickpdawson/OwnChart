@@ -29,6 +29,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ..core.error_sanitize import safe_error_summary
 from ..core.logger import get_logger
 from .fhir import REQUEST_TIMEOUT_S
 from .text_sanitize import strip_nul
@@ -322,7 +323,10 @@ async def _fetch_one(
                 plaintext=_extract_plaintext(raw, mime),
             )
         except Exception as e:  # noqa: BLE001
-            return FetchedAttachment(ref=ref, bytes_=b"", mime=ref.content_type or "", plaintext=None, error=str(e))
+            return FetchedAttachment(
+                ref=ref, bytes_=b"", mime=ref.content_type or "", plaintext=None,
+                error=safe_error_summary(e, code="inline_decode_failed"),
+            )
 
     if not ref.url:
         return FetchedAttachment(ref=ref, bytes_=b"", mime="", plaintext=None, error="no url and no inline data")
@@ -337,7 +341,7 @@ async def _fetch_one(
     except AttachmentUrlError as e:
         return FetchedAttachment(
             ref=ref, bytes_=b"", mime=ref.content_type or "", plaintext=None,
-            error=f"url rejected: {e}",
+            error=safe_error_summary(e, code="url_rejected"),
         )
     url = resolved.url
     # Only send the EHR bearer token to the FHIR base host itself.
@@ -390,7 +394,11 @@ async def _fetch_one(
             plaintext=_extract_plaintext(r.content, mime),
         )
     except Exception as e:  # noqa: BLE001
-        return FetchedAttachment(ref=ref, bytes_=b"", mime=ref.content_type or "", plaintext=None, error=str(e))
+        # Returned in the sync response: httpx messages carry the URL.
+        return FetchedAttachment(
+            ref=ref, bytes_=b"", mime=ref.content_type or "", plaintext=None,
+            error=safe_error_summary(e, code="fetch_failed"),
+        )
 
 
 async def fetch_attachments(

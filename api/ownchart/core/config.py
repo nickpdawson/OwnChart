@@ -1,8 +1,41 @@
+"""Boot and infrastructure settings, and how they combine with config.yaml.
+
+Precedence for every value (P1-2, release review 2026-07-20), highest first:
+
+  1. ``OWNCHART_*`` environment variable (or ``.env``), when it is set to
+     something other than the built-in default. Compose passes most
+     variables through with the built-in default as fallback
+     (``${OWNCHART_PUBLIC_BASE_URL:-http://localhost:8080}``), so a value
+     equal to the default counts as unset; otherwise config.yaml could
+     never take effect under compose.
+  2. ``config.yaml`` (``OWNCHART_CONFIG_PATH``, see ``core/app_config.py``)
+     for the keys listed in ``FILE_OVERLAY``.
+  3. The built-in default on the field below.
+
+Secrets (session secret, DEK, API keys, SMTP password, OAuth client
+secrets) come from the environment only. ``get_settings()`` is the single
+resolved view; ``core/app_config.get_app_config()`` reports the same
+effective values for the overlapping keys, so the api, the worker, and
+every route read one answer.
+
+``get_settings()`` fails closed when ``env`` is ``prod`` and the result
+is unsafe: a malformed config.yaml, the placeholder session secret, no
+token DEK, debug payload logging on, a placeholder public URL, or a
+public URL in config.yaml that disagrees with the environment. The api
+and the worker both call it at startup, so neither starts half-configured.
+"""
+
+from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+if TYPE_CHECKING:
+    from .app_config import AppConfig
 
 
 class Settings(BaseSettings):
@@ -14,6 +47,12 @@ class Settings(BaseSettings):
     )
 
     env: str = Field(default="dev", description="dev | prod")
+
+    @field_validator("env")
+    @classmethod
+    def _normalize_env(cls, value: str) -> str:
+        v = (value or "").strip().lower()
+        return "prod" if v == "production" else v
     debug_payloads: bool = Field(
         default=False,
         description="If True, raw request/response bodies may be logged. PHI risk.",
@@ -157,6 +196,233 @@ class Settings(BaseSettings):
     demo_ai_window_seconds: int = Field(default=60 * 60 * 24)
 
 
+DEFAULT_SESSION_SECRET = "change-me-in-env"  # noqa: S105 - the placeholder we refuse
+MIN_SESSION_SECRET_LEN = 16
+# Hosts that only ever appear in examples. A production instance whose
+# public URL points at one of these sends EHR redirects and email links
+# nowhere.
+_PLACEHOLDER_HOST_SUFFIXES = ("example.com", "example.org", "example.net", "example.internal")
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}  # noqa: S104 - compared, not bound
+
+
+class ConfigError(RuntimeError):
+    """The effective configuration is unsafe to run with in production."""
+
+
+def _days_to_seconds(value: Any) -> int:
+    return int(value) * 24 * 60 * 60
+
+
+def _identity(value: Any) -> Any:
+    return value
+
+
+# config.yaml key → Settings field, with the conversion from the file's
+# unit to the field's. Every overlapping key is listed here and nowhere
+# else; ``tests/test_p1_config_redis_phi_hygiene.py`` checks that each one
+# changes ``get_settings()``.
+FILE_OVERLAY: tuple[tuple[str, str, Callable[[Any], Any]], ...] = (
+    ("instance.public_base_url", "public_base_url", str),
+    ("auth.session_cookie_name", "session_cookie_name", str),
+    ("auth.session_max_age_days", "session_max_age_seconds", _days_to_seconds),
+    ("llm.default_model", "anthropic_default_model", str),
+    ("llm.vision_model", "anthropic_vision_model", str),
+    ("privacy.debug_payloads_default", "debug_payloads", bool),
+)
+
+
+def is_production(settings: Settings) -> bool:
+    return settings.env == "prod"
+
+
+def _env_explicit(settings: Settings, field: str) -> bool:
+    if field not in settings.model_fields_set:
+        return False
+    default = Settings.model_fields[field].default
+    return bool(getattr(settings, field) != default)
+
+
+def _file_value(cfg: "AppConfig", path: str) -> tuple[bool, Any]:
+    section_name, key = path.split(".", 1)
+    section = getattr(cfg, section_name)
+    return key in section.model_fields_set, getattr(section, key)
+
+
+def url_host(url: str) -> str:
+    try:
+        return (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def is_placeholder_url(url: str) -> bool:
+    host = url_host(url)
+    return any(host == s or host.endswith("." + s) for s in _PLACEHOLDER_HOST_SUFFIXES)
+
+
+def is_local_url(url: str) -> bool:
+    return url_host(url) in _LOCAL_HOSTS
+
+
+def same_url(a: Any, b: Any) -> bool:
+    """URLs equal up to case of scheme/host and a trailing slash."""
+    def norm(u: Any) -> str:
+        text = str(u).strip()
+        try:
+            parts = urlsplit(text)
+        except ValueError:
+            return text.rstrip("/")
+        return (
+            f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path}"
+        ).rstrip("/")
+    return norm(a) == norm(b)
+
+
+def resolve_settings(
+    env_settings: Settings, file_cfg: "AppConfig",
+) -> tuple[Settings, dict[str, str], list[str]]:
+    """Apply config.yaml under the environment (pure).
+
+    Returns the resolved settings, the source of each overlapping key
+    (``env`` / ``config.yaml`` / ``default``), and the keys where the
+    environment and config.yaml both set a value and disagree (the
+    environment wins; the caller decides whether that is fatal).
+    """
+    updates: dict[str, Any] = {}
+    sources: dict[str, str] = {}
+    conflicts: list[str] = []
+    for path, field, convert in FILE_OVERLAY:
+        file_set, raw = _file_value(file_cfg, path)
+        file_value = convert(raw) if file_set else None
+        if _env_explicit(env_settings, field):
+            sources[path] = "env"
+            env_value = getattr(env_settings, field)
+            differs = (
+                not same_url(file_value, env_value)
+                if field == "public_base_url"
+                else file_value != env_value
+            )
+            if file_set and differs:
+                conflicts.append(path)
+            continue
+        if file_set:
+            updates[field] = file_value
+            sources[path] = "config.yaml"
+        else:
+            sources[path] = "default"
+    resolved = env_settings.model_copy(update=updates) if updates else env_settings
+    return resolved, sources, conflicts
+
+
+def production_problems(
+    settings: Settings, file_cfg: "AppConfig", conflicts: list[str],
+) -> list[str]:
+    """Reasons ``settings`` must not run in production (pure; secret-free).
+
+    Each entry names a setting and what is wrong, never its value.
+    """
+    problems: list[str] = []
+    secret = settings.session_secret.get_secret_value()
+    if secret == DEFAULT_SESSION_SECRET or len(secret) < MIN_SESSION_SECRET_LEN:
+        problems.append(
+            "OWNCHART_SESSION_SECRET is the placeholder or shorter than "
+            f"{MIN_SESSION_SECRET_LEN} characters"
+        )
+    if settings.token_dek is None or not settings.token_dek.get_secret_value().strip():
+        problems.append("OWNCHART_TOKEN_DEK is not set")
+    if settings.debug_payloads:
+        problems.append(
+            "debug payload logging is on (OWNCHART_DEBUG_PAYLOADS or "
+            "privacy.debug_payloads_default); it writes PHI to logs"
+        )
+    url = settings.public_base_url
+    if urlsplit(url).scheme not in ("http", "https") or not url_host(url):
+        problems.append("public_base_url is not an http(s) URL")
+    elif is_placeholder_url(url):
+        problems.append("public_base_url still points at an example host")
+    if "instance.public_base_url" in conflicts:
+        _, file_url = _file_value(file_cfg, "instance.public_base_url")
+        if not is_placeholder_url(str(file_url)):
+            problems.append(
+                "instance.public_base_url in config.yaml differs from "
+                "OWNCHART_PUBLIC_BASE_URL; set one, or make them match"
+            )
+    return problems
+
+
+def _build_settings() -> tuple[Settings, "AppConfig", dict[str, str], list[str], list[str]]:
+    # Local import: app_config imports the logger, which imports this module.
+    from .app_config import load_app_config
+
+    env_settings = Settings()
+    strict = is_production(env_settings)
+    file_cfg, notes = load_app_config(strict=strict)
+    resolved, sources, conflicts = resolve_settings(env_settings, file_cfg)
+    if is_production(resolved):
+        problems = production_problems(resolved, file_cfg, conflicts)
+        if problems:
+            raise ConfigError(
+                "Refusing to start with env=prod: " + "; ".join(problems)
+            )
+    for path in conflicts:
+        notes.append(f"{path}: config.yaml value ignored, the environment wins")
+    if is_production(resolved) and is_local_url(resolved.public_base_url):
+        notes.append(
+            "public_base_url is a localhost URL; EHR redirects and email "
+            "links will not work for anyone else"
+        )
+    return resolved, file_cfg, sources, conflicts, notes
+
+
+# Everything ``get_settings()`` resolved besides the Settings object, for
+# the startup report. Rebuilt whenever ``get_settings`` recomputes.
+_last_resolution: dict[str, Any] = {}
+
+
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    return Settings()
+    settings, file_cfg, sources, conflicts, notes = _build_settings()
+    _last_resolution.clear()
+    _last_resolution.update(
+        file_cfg=file_cfg, sources=sources, conflicts=conflicts, notes=notes,
+    )
+    return settings
+
+
+def effective_config_report() -> dict[str, Any]:
+    """Secret-free summary of the effective configuration, for the
+    startup log. Secrets are reported as set / unset only."""
+    from .app_config import AppConfig
+
+    settings = get_settings()
+    file_cfg = _last_resolution.get("file_cfg") or AppConfig()
+    sources = _last_resolution.get("sources") or {}
+    conflicts = _last_resolution.get("conflicts") or []
+    notes = _last_resolution.get("notes") or []
+    secrets = {
+        name: getattr(settings, name) is not None
+        and bool(getattr(settings, name).get_secret_value())
+        for name in (
+            "session_secret", "token_dek", "anthropic_api_key", "smtp_password",
+            "auto_export_token", "google_calendar_client_id",
+            "google_calendar_client_secret",
+        )
+    }
+    return {
+        "env": settings.env,
+        "demo_mode": settings.demo_mode,
+        "public_base_url": settings.public_base_url,
+        "session_cookie_name": settings.session_cookie_name,
+        "session_max_age_seconds": settings.session_max_age_seconds,
+        "anthropic_default_model": settings.anthropic_default_model,
+        "anthropic_vision_model": settings.anthropic_vision_model,
+        "debug_payloads": settings.debug_payloads,
+        "data_dir": str(settings.data_dir),
+        "smtp_enabled": file_cfg.smtp.enabled,
+        "self_registration": file_cfg.auth.allow_self_registration,
+        "trusted_proxies": len(file_cfg.server.trusted_proxies),
+        "secrets_set": secrets,
+        "sources": dict(sources),
+        "conflicts": list(conflicts),
+        "notes": list(notes),
+    }
