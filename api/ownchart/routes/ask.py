@@ -18,7 +18,7 @@ from typing import Any
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from datetime import datetime, timezone
@@ -30,6 +30,12 @@ from ..core.demo_session import apply_demo_session_scope, require_demo_session_i
 from ..core.logger import get_logger
 from ..core.rate_limit import enforce_demo_ai_budget
 from ..llm import call_with_tool, get_registry
+from ..llm.citations import (
+    CitationAudit,
+    citation_audit,
+    fact_citations_from_claims,
+    validate_claims,
+)
 from ..llm.retrieval_coverage import (
     build_retrieval_coverage,
     format_coverage_block,
@@ -93,6 +99,11 @@ class AskResponse(BaseModel):
     # facts shown vs cap, imported counts, unprocessed sources). Additive;
     # older clients ignore it.
     retrieval_coverage: dict[str, Any] | None = None
+    # ownchart#22: claim-level evidence (statement, fact_ids, support,
+    # ungrounded) checked against the retrieved facts, and the counts of
+    # what was stripped or flagged. Additive; older clients ignore them.
+    claims: list[dict[str, Any]] = Field(default_factory=list)
+    citation_audit: dict[str, Any] | None = None
     # Persisted Conversation so the user can "Save as Dossier" /
     # "Continue in chat" from the Ask page. None when the answer was
     # blocked (e.g., self-harm guard).
@@ -274,6 +285,38 @@ async def ask(
         if isinstance(fid, str) and fid in retrieved_ids:
             citations_filtered.append(Citation(**c))
 
+    # ownchart#22: every claim's fact_ids must be in the same retrieved
+    # set. Claims left without support are flagged, and claim ids the
+    # flat list missed are added to it so the two never disagree.
+    claims, claim_audit = validate_claims(
+        out.get("claims"),
+        fact_ids={f.id for f in facts},
+        completeness=coverage.completeness,
+    )
+    flat_count = len(citations_filtered)
+    citations_filtered = [
+        Citation(**c) for c in fact_citations_from_claims(
+            [c.model_dump() for c in citations_filtered], claims,
+        )
+    ]
+    # `well_supported` is plain strings with no ids, and clients show it
+    # under a "well supported" heading. When the reply has claims, list
+    # only the direct claims that kept evidence after the check.
+    well_supported = out.get("well_supported", []) or []
+    if isinstance(out.get("claims"), list):
+        well_supported = [
+            c["statement"] for c in claims
+            if c["support"] == "direct" and not c["ungrounded"]
+        ]
+    audit_out = citation_audit(
+        CitationAudit(
+            accepted=flat_count,
+            dropped=max(len(citations_in) - flat_count, 0),
+        ),
+        claim_audit,
+        added_from_claims=len(citations_filtered) - flat_count,
+    )
+
     # Persist the Q+A as a Conversation so the user can Save-as-Dossier
     # or continue the thread in /chat. Skipped when the model refused
     # or gave us nothing to save. Kind='ask' is the existing default —
@@ -319,11 +362,10 @@ async def ask(
             model_run_id=result.model_run_id,
             structured_output={
                 **out,
+                "well_supported": well_supported,
                 "citations": [c.model_dump() for c in citations_filtered],
-                "citation_audit": {
-                    "accepted": len(citations_filtered),
-                    "dropped": max(len(citations_in) - len(citations_filtered), 0),
-                },
+                "claims": claims,
+                "citation_audit": audit_out,
                 "retrieval_coverage": coverage.as_dict(),
             },
         )
@@ -348,7 +390,7 @@ async def ask(
     return AskResponse(
         question=body.question,
         answer=answer_text,
-        well_supported=out.get("well_supported", []),
+        well_supported=well_supported,
         uncertain=out.get("uncertain", []),
         suggested_next_steps=out.get("suggested_next_steps", []),
         citations=citations_filtered,
@@ -357,5 +399,7 @@ async def ask(
         safety_response=out.get("safety_response"),
         error=result.error,
         retrieval_coverage=coverage.as_dict(),
+        claims=claims,
+        citation_audit=audit_out,
         conversation_id=conv_id_out,
     )

@@ -62,7 +62,6 @@ NOT_RECORD_SCOPED: dict[tuple[str, str], str] = {
     ("POST", "/api/auto-export/push"): "push-token auth; the token is bound to one record",
     ("GET", "/api/healthkit/capabilities"): "static type registry",
     ("GET", "/api/healthkit/sync/cursors"): "caller's own device cursors",
-    ("POST", "/api/healthkit/sync/deletions"): "caller's own device; deletion sync is a stub",
     ("GET", "/api/settings/registry"): "static settings registry",
     ("GET", "/api/settings/effective"): "caller's own settings",
     ("PATCH", "/api/settings/user"): "caller's own settings",

@@ -1047,7 +1047,12 @@ async def add_user_message_and_reply(
     # verify are dropped, and the count of removals is stored on the
     # message as `citation_audit` so the saved artifact does not present
     # a quietly shortened source list as complete.
-    from .citations import filter_citations
+    from .citations import (
+        citation_audit,
+        filter_citations,
+        typed_citations_from_claims,
+        validate_claims,
+    )
     in_scope_fact_ids = {f.id for f in facts}
     in_scope_source_ids = {s.id for s in sources}
     in_scope_anchor_ids = {
@@ -1059,6 +1064,17 @@ async def add_user_message_and_reply(
         source_ids=in_scope_source_ids,
         anchor_ids=in_scope_anchor_ids,
     )
+    # ownchart#22: each claim's ids are checked against the same evidence;
+    # a claim that asserts support it lacks is flagged, not hidden. The
+    # flat list stays a superset of the claim ids for older clients.
+    claims, claim_audit = validate_claims(
+        (structured or {}).get("claims"),
+        fact_ids=in_scope_fact_ids,
+        source_ids=in_scope_source_ids,
+        completeness=coverage.completeness,
+    )
+    flat_count = len(accepted)
+    accepted = typed_citations_from_claims(accepted, claims)
     for ord_, c in enumerate(accepted):
         db.add(ConversationCitation(
             message_id=assistant_msg.id,
@@ -1075,16 +1091,21 @@ async def add_user_message_and_reply(
     assistant_msg.structured_output = {
         **(assistant_msg.structured_output or {}),
         "citations": accepted,
-        "citation_audit": audit.as_dict(),
+        "claims": claims,
+        "citation_audit": citation_audit(
+            audit, claim_audit, added_from_claims=len(accepted) - flat_count,
+        ),
         "evidence_revision": revision,
         "retrieval_coverage": coverage.as_dict(),
     }
-    if audit.dropped:
+    if audit.dropped or claim_audit.claim_ids_stripped or claim_audit.claims_ungrounded:
         log.warning(
             "citations_dropped",
             conversation_id=str(conv.id),
             dropped=audit.dropped,
             reasons=audit.reasons,
+            claim_ids_stripped=claim_audit.claim_ids_stripped,
+            claims_ungrounded=claim_audit.claims_ungrounded,
         )
 
     # Denormalize last provider/model on the conversation header.

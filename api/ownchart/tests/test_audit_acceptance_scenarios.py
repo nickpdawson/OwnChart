@@ -682,10 +682,15 @@ async def test_s2_chat_over_an_injected_document_keeps_only_shown_citations(
         )).all()
     assert {(t, str(i)) for t, i in rows} == expected
     audit = (msg.structured_output or {})["citation_audit"]
-    assert audit == {"accepted": 3, "dropped": 5, "reasons": {
-        "not_in_evidence:fact": 2, "not_in_evidence:source": 1,
-        "malformed": 1, "unverifiable_type:topic": 1,
-    }}
+    assert {k: audit[k] for k in ("accepted", "dropped", "reasons")} == {
+        "accepted": 3, "dropped": 5, "reasons": {
+            "not_in_evidence:fact": 2, "not_in_evidence:source": 1,
+            "malformed": 1, "unverifiable_type:topic": 1,
+        },
+    }
+    # ownchart#22 adds claim counts beside the original keys; this reply
+    # has no `claims`, so only the flat drops count as stripped.
+    assert audit["claims_total"] == 0 and audit["stripped_ids_count"] == 5
     # An answer is not a fact: nothing new landed on the record.
     assert await _count(pg, select(func.count()).select_from(ExtractedFact)) == facts_before
 

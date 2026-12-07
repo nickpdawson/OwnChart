@@ -44,6 +44,7 @@ OWNCHART_DATABASE_URL set (CI's alembic-check job). Skipped otherwise.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -1642,3 +1643,285 @@ async def test_ei_planner_reads_only_the_runs_record(
         failures.append(f"route made {len(model_tap.requests) - sent} model calls")
     failures += [f"record A text sent to a model: {x}" for x in model_tap.leaked(ALPHA_MARK)]
     assert not failures, "\n".join(failures)
+
+
+# ---------------------------------------------------------------------------
+# 8. HealthKit deletion tombstones (ownchart#50)
+#
+# Facts go in through the real /sync route with each member's own device
+# token, so the deletion route is checked against the rows /sync really
+# writes. Record A and record B both hold a sample with the same key.
+
+HK_BODY_MASS = "HKQuantityTypeIdentifierBodyMass"
+HK_RESTING_HR = "HKQuantityTypeIdentifierRestingHeartRate"
+HK_UNITS = {HK_BODY_MASS: "kg", HK_RESTING_HR: "count/min"}
+HK_SHARED_KEY = "6f1c2c4e-0b8e-4d55-9a1e-shared000001"
+
+
+async def _device_bearer(scratch: Scratch, user_id: uuid.UUID, record: uuid.UUID
+                         ) -> dict[str, str]:
+    raw = secrets.token_urlsafe(32)
+    async with scratch.sessions() as s:
+        event.listen(s.sync_session, "before_flush", _stamp_timestamps)
+        s.add(DeviceToken(user_id=user_id, name="hk bearer",
+                          hashed_token=hashlib.sha256(raw.encode()).hexdigest()))
+        await s.commit()
+    return {"authorization": f"Bearer {raw}", HEADER_PERSON_RECORD: str(record)}
+
+
+def _hk_sample(key: str, day: int, **extra: Any) -> dict[str, Any]:
+    start = EVENT_DAY + timedelta(days=day)
+    return {"client_sample_key": key, "start_at": start.isoformat(),
+            "end_at": (start + timedelta(minutes=30)).isoformat(), **extra}
+
+
+async def _hk_sync(client: httpx.AsyncClient, headers: dict[str, str], identifier: str,
+                   samples: list[dict[str, Any]]) -> dict[str, Any]:
+    r = await client.post("/api/healthkit/sync", headers=headers, json={
+        "device_id": "probe-device", "identifier": identifier, "strategy": "raw",
+        "unit": HK_UNITS.get(identifier), "samples": samples,
+    })
+    assert r.status_code == 200, r.text
+    return dict(r.json())
+
+
+async def _hk_delete(client: httpx.AsyncClient, headers: dict[str, str], keys: list[str],
+                     identifier: str = HK_BODY_MASS) -> httpx.Response:
+    return await client.post("/api/healthkit/sync/deletions", headers=headers,
+                             json={"identifier": identifier, "client_sample_keys": keys})
+
+
+async def _hk_state(scratch: Scratch, record: uuid.UUID) -> dict[str, tuple[str, bool]]:
+    async with scratch.engine.connect() as conn:
+        rows = await conn.execute(text(
+            "SELECT client_sample_key, review_state, "
+            "coalesce(raw_metadata ? 'tombstone', false) FROM extracted_facts "
+            "WHERE person_record_id = :r AND client_sample_key IS NOT NULL"
+        ), {"r": record})
+        return {str(k): (str(st), bool(t)) for k, st, t in rows}
+
+
+async def test_healthkit_deletions_tombstone_only_the_callers_healthkit_samples(
+    scratch: Scratch, client: httpx.AsyncClient
+) -> None:
+    world = await _seed(scratch)
+    a, b, c, d, e = (world.actors[k] for k in "abcde")
+    rec_a, rec_b = world.a.record, world.b.record
+    a_dev = await _device_bearer(scratch, a.user_id, rec_a)
+    b_dev = await _device_bearer(scratch, b.user_id, rec_b)
+
+    await _hk_sync(client, a_dev, HK_BODY_MASS, [
+        _hk_sample(HK_SHARED_KEY, 1, value=80.0),
+        _hk_sample("a-mass-2", 2, value=81.0),
+        _hk_sample("a-mass-3", 3, value=82.0),
+        _hk_sample("a-mass-4", 5, value=83.0),
+    ])
+    await _hk_sync(client, a_dev, "HKWorkoutType", [_hk_sample(
+        "a-workout-1", 4, workout_activity_type="running", duration_s=1800,
+        source={"name": "Apple Watch"},
+    )])
+    await _hk_sync(client, b_dev, HK_BODY_MASS, [_hk_sample(HK_SHARED_KEY, 1, value=70.0)])
+    async with scratch.engine.begin() as conn:
+        # A clinical (PDF/FHIR) fact on A that carries a guessable key and,
+        # appended to its anchors, record B's HealthKit anchor; and a daily
+        # aggregate: none of them came from a deleted HealthKit sample on A.
+        b_anchor = (await conn.execute(text(
+            "SELECT evidence_anchor_ids[1] FROM extracted_facts "
+            "WHERE person_record_id = :r AND client_sample_key = :k"
+        ), {"r": rec_b, "k": HK_SHARED_KEY})).scalar_one()
+        await conn.execute(text(
+            "UPDATE extracted_facts SET client_sample_key = 'a-pdf-key', "
+            "evidence_anchor_ids = evidence_anchor_ids || CAST(:b AS uuid) WHERE id = :f"
+        ), {"f": world.a.ids["fact_id"], "b": b_anchor})
+        # A workout synced before the workout lane (2026-05-18): generic
+        # sample anchor, hkquantitytype HKWorkoutType.
+        await conn.execute(text(
+            "UPDATE extracted_facts SET client_sample_key = 'a-legacy-workout', "
+            "coded_concepts = '{\"hkquantitytype\": [\"HKWorkoutType\"]}' "
+            "WHERE person_record_id = :r AND client_sample_key = 'a-mass-4'"
+        ), {"r": rec_a})
+        await conn.execute(text(
+            "UPDATE extracted_facts SET date_precision = 'day' "
+            "WHERE person_record_id = :r AND client_sample_key = 'a-mass-3'"
+        ), {"r": rec_a})
+    a_before = await _hk_state(scratch, rec_a)
+    assert all(st != "rejected" for st, _ in a_before.values()), a_before
+
+    # B deletes the shared key on B's own record: B's row only.
+    r = await _hk_delete(client, b_dev, [HK_SHARED_KEY, HK_SHARED_KEY])
+    assert r.status_code == 200, r.text
+    assert r.json() == {"tombstoned": 1, "accepted": 1, "deduplicated": 0}
+    assert (await _hk_state(scratch, rec_b))[HK_SHARED_KEY] == ("rejected", True)
+    assert await _hk_state(scratch, rec_a) == a_before
+
+    # B naming record A, viewer C, revoked E: refused, nothing written.
+    before = await _fingerprint(scratch, world)
+    for label, headers, want in (
+        ("B bearer+header A", {**b_dev, HEADER_PERSON_RECORD: str(rec_a)}, 403),
+        ("B cookie+header A", b.headers(rec_a), 403),
+        ("viewer C", c.headers(rec_a), 403),
+        ("revoked E", e.headers(rec_a), 403),
+        ("anonymous", {HEADER_PERSON_RECORD: str(rec_a)}, 401),
+    ):
+        r = await _hk_delete(client, headers, [HK_SHARED_KEY, "a-mass-2"])
+        assert r.status_code == want, (label, r.status_code, r.text)
+    assert await _fingerprint(scratch, world) == before
+
+    # Non-HealthKit and aggregate rows on A cannot be reached by key, nor
+    # can a workout through another identifier.
+    r = await _hk_delete(client, a_dev, ["a-pdf-key", "a-mass-3", "a-workout-1", "nope"])
+    assert r.status_code == 200, r.text
+    assert r.json() == {"tombstoned": 0, "accepted": 0, "deduplicated": 4}
+    r = await _hk_delete(client, a_dev, ["a-mass-2"], identifier="HKWorkoutType")
+    assert r.json()["tombstoned"] == 0
+    assert await _hk_state(scratch, rec_a) == a_before
+
+    # Caregiver D on A, by web session: tombstones, then a repeat is a no-op.
+    r = await _hk_delete(client, d.headers(rec_a), [HK_SHARED_KEY, "a-mass-2"])
+    assert r.status_code == 200, r.text
+    assert r.json() == {"tombstoned": 2, "accepted": 2, "deduplicated": 0}
+    r = await _hk_delete(client, a_dev, [HK_SHARED_KEY, "a-mass-2"])
+    assert r.json() == {"tombstoned": 0, "accepted": 0, "deduplicated": 2}
+    # Two identical requests at once tombstone each fact once between them.
+    pair = await asyncio.gather(*(
+        _hk_delete(client, h, ["a-workout-1", "a-legacy-workout"], identifier="HKWorkoutType")
+        for h in (a_dev, d.headers(rec_a))
+    ))
+    assert sorted(x.json()["tombstoned"] for x in pair) in ([0, 2], [1, 1]), [
+        x.text for x in pair]
+
+    after = await _hk_state(scratch, rec_a)
+    assert after[HK_SHARED_KEY] == ("rejected", True)
+    assert after["a-mass-2"] == ("rejected", True)
+    assert after["a-workout-1"] == ("rejected", True)
+    assert after["a-legacy-workout"] == ("rejected", True)
+    assert after["a-pdf-key"] == a_before["a-pdf-key"]
+    assert after["a-mass-3"] == a_before["a-mass-3"]
+
+    # A replayed /sync of a tombstoned key dedupes and stays tombstoned.
+    out = await _hk_sync(client, a_dev, HK_BODY_MASS, [_hk_sample("a-mass-2", 2, value=81.0)])
+    assert (out["accepted"], out["deduplicated"]) == (0, 1)
+    assert (await _hk_state(scratch, rec_a))["a-mass-2"] == ("rejected", True)
+
+    # The row, its anchor and its source stay; the stamp holds no PHI.
+    async with scratch.engine.connect() as conn:
+        meta, anchors = (await conn.execute(text(
+            "SELECT raw_metadata->'tombstone', cardinality(evidence_anchor_ids) "
+            "FROM extracted_facts WHERE person_record_id = :r AND client_sample_key = 'a-mass-2'"
+        ), {"r": rec_a})).one()
+        audits = (await conn.execute(text(
+            "SELECT person_record_id, user_id, subject_id, detail FROM audit_events "
+            "WHERE event_type = 'healthkit_samples_tombstoned' ORDER BY created_at"
+        ))).all()
+    assert anchors == 1
+    assert set(meta) == {"reason", "at", "identifier", "by_user_id",
+                         "previous_review_state"}
+    assert meta["previous_review_state"] == "confirmed"
+    assert meta["reason"] == "healthkit_deletion" and meta["identifier"] == HK_BODY_MASS
+    assert meta["by_user_id"] == str(d.user_id)
+    assert [(x[0], x[1], x[2]) for x in audits[:2]] == [
+        (rec_b, b.user_id, HK_BODY_MASS),
+        (rec_a, d.user_id, HK_BODY_MASS),
+    ]
+    assert [(x[0], x[2]) for x in audits[2:]] in (
+        [(rec_a, "HKWorkoutType")], [(rec_a, "HKWorkoutType")] * 2)
+    async with scratch.engine.connect() as conn:
+        workout_meta = (await conn.execute(text(
+            "SELECT raw_metadata FROM extracted_facts "
+            "WHERE person_record_id = :r AND client_sample_key = 'a-workout-1'"
+        ), {"r": rec_a})).scalar_one()
+    assert "healthkit" in workout_meta and "tombstone" in workout_meta
+
+    # The patient re-confirms a tombstoned fact; a repeated deletion keeps
+    # the patient's decision.
+    async with scratch.engine.begin() as conn:
+        await conn.execute(text(
+            "UPDATE extracted_facts SET review_state = 'confirmed' "
+            "WHERE person_record_id = :r AND client_sample_key = 'a-mass-2'"
+        ), {"r": rec_a})
+    r = await _hk_delete(client, a_dev, ["a-mass-2"])
+    assert r.json()["tombstoned"] == 0
+    assert (await _hk_state(scratch, rec_a))["a-mass-2"] == ("confirmed", True)
+    for x in audits:
+        assert set(x[3]) == {"identifier", "tombstoned", "requested"}
+        assert ALPHA_MARK not in json.dumps(x[3]) and BRAVO_MARK not in json.dumps(x[3])
+
+    # Batch bounds.
+    r = await _hk_delete(client, a_dev, [])
+    assert r.json() == {"tombstoned": 0, "accepted": 0, "deduplicated": 0}
+    r = await _hk_delete(client, a_dev, [f"k{i}" for i in range(5001)])
+    assert r.status_code == 413, r.text
+    r = await _hk_delete(client, a_dev, ["x" * 129])
+    assert r.status_code == 422, r.text
+    r = await _hk_delete(client, a_dev, ["k"], identifier="HKNotAType")
+    assert r.status_code == 400, r.text
+
+
+async def test_healthkit_tombstones_leave_the_read_paths(
+    scratch: Scratch, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ownchart.canonical.episode_intelligence import _facts_in_window
+    from ownchart.retrieval.wearable_summary import summarize_wearable_window
+
+    world = await _seed(scratch)
+    a = world.actors["a"]
+    rec_a = world.a.record
+    a_dev = await _device_bearer(scratch, a.user_id, rec_a)
+    await _hk_sync(client, a_dev, HK_RESTING_HR, [
+        _hk_sample("keep-1", 1, value=55.0), _hk_sample("gone-1", 2, value=95.0),
+    ])
+    lo, hi = EVENT_DAY, EVENT_DAY + timedelta(days=5)
+
+    async def wearable_rows() -> tuple[int, float | None]:
+        async with scratch.sessions() as s:
+            summaries, _ = await summarize_wearable_window(
+                s, person_record_id=rec_a, time_min=lo, time_max=hi)
+        rows = [x for x in summaries if x.metric == "resting_heart_rate"]
+        return sum(x.row_count for x in rows), max((x.max or 0.0 for x in rows), default=None)
+
+    async def ei_keys() -> set[str | None]:
+        async with scratch.sessions() as s:
+            facts = await _facts_in_window(s, lo, hi, person_record_id=rec_a,
+                                           wearable_only=True)
+        return {f.client_sample_key for f in facts}
+
+    async def period_count() -> int:
+        r = await client.get("/api/timeline/period", headers=a.headers(rec_a), params={
+            "start": lo.isoformat(), "end": hi.isoformat()})
+        assert r.status_code == 200, r.text
+        return int(r.json()["wearable_summary"]["fact_count"])
+
+    from ownchart.llm import sensemaking as sm
+
+    captured: list[dict[str, Any]] = []
+
+    async def fake_call_with_tool(*_a: Any, **kw: Any) -> SimpleNamespace:
+        captured.append(kw)
+        return SimpleNamespace(model_run_id=None, error="captured", tool_input=None)
+
+    monkeypatch.setattr(sm, "call_with_tool", fake_call_with_tool)
+    async with scratch.engine.connect() as conn:
+        gone_source = (await conn.execute(text(
+            "SELECT ea.source_document_id FROM extracted_facts f "
+            "JOIN evidence_anchors ea ON ea.id = f.evidence_anchor_ids[1] "
+            "WHERE f.person_record_id = :r AND f.client_sample_key = 'gone-1'"
+        ), {"r": rec_a})).scalar_one()
+
+    async def sensemade_facts() -> str:
+        r = await client.post(f"/api/sources/{gone_source}/sensemake",
+                              headers=a.headers(rec_a))
+        assert r.status_code < 500, r.text
+        return json.dumps(captured[-1]["user_vars"])
+
+    assert await ei_keys() == {"keep-1", "gone-1"}
+    assert await period_count() == 2
+    assert await wearable_rows() == (2, 95.0)
+    assert "95.00" in await sensemade_facts()
+
+    r = await _hk_delete(client, a_dev, ["gone-1"], identifier=HK_RESTING_HR)
+    assert r.json()["tombstoned"] == 1
+
+    assert await ei_keys() == {"keep-1"}
+    assert await period_count() == 1
+    assert await wearable_rows() == (1, 55.0)
+    assert "95.00" not in await sensemade_facts()
