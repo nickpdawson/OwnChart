@@ -47,8 +47,21 @@ from ..retrieval.wearable_summary import (
 from ..settings.registry import effective as setting_effective
 from .anthropic_client import call_with_tool
 from .prompts import get_registry
+from .retrieval_coverage import (
+    build_retrieval_coverage,
+    format_coverage_block,
+    has_more_matches,
+)
 
 log = get_logger("ownchart.llm.conversations")
+
+# Facts handed to the model per Chat turn. Retrieval coverage reports the
+# cap as reached when a turn returns this many (ownchart#23).
+CHAT_RETRIEVAL_LIMIT = 25
+
+# extraction_method of the in-memory wearable summary the fact-scope
+# planner appends. It is not an imported fact and is not counted as one.
+_PLANNER_SUMMARY_METHOD = "planner_summary"
 
 
 # ---------------------------------------------------------------------------
@@ -107,7 +120,7 @@ async def _gather_evidence(
     *,
     scope: dict[str, Any],
     question: str,
-    limit: int = 25,
+    limit: int = CHAT_RETRIEVAL_LIMIT,
     user_id: uuid.UUID | None = None,
     person_record_id: uuid.UUID | None = None,
     demo_session_id: str | None = None,
@@ -405,7 +418,7 @@ async def _gather_evidence(
                                 description="; ".join(summary_bits),
                                 date_start=None,
                                 evidence_anchor_ids=[],
-                                extraction_method="planner_summary",
+                                extraction_method=_PLANNER_SUMMARY_METHOD,
                                 review_state="confirmed",
                                 significance="background",
                             )
@@ -772,9 +785,32 @@ async def add_user_message_and_reply(
     conv_sid = conv_scope.get("demo_session_id")
     facts, sources = await _gather_evidence(
         db, scope=conv_scope, question=content,
+        limit=CHAT_RETRIEVAL_LIMIT,
         user_id=user.id,
         person_record_id=conv_record_id,
         demo_session_id=conv_sid if isinstance(conv_sid, str) else None,
+    )
+    # ownchart#23: what this turn could and could not see, so an answer
+    # about a missing item says "not retrieved" or "not found in your
+    # imported records" and never "you never had it".
+    scope_type = str(conv_scope.get("type") or "whole_record")
+    real_fact_count = sum(
+        1 for f in facts if f.extraction_method != _PLANNER_SUMMARY_METHOD
+    )
+    more_matches = False
+    if scope_type == "whole_record" and real_fact_count < CHAT_RETRIEVAL_LIMIT:
+        more_matches = await has_more_matches(
+            db, content, shown={f.id for f in facts}, limit=CHAT_RETRIEVAL_LIMIT,
+            user_id=user.id, person_record_id=conv_record_id,
+        )
+    coverage = await build_retrieval_coverage(
+        db,
+        person_record_id=conv_record_id,
+        scope_type=scope_type,
+        facts_retrieved=real_fact_count,
+        retrieval_limit=CHAT_RETRIEVAL_LIMIT,
+        more_matches=more_matches,
+        question=content,
     )
 
     # FU-CAL-CONVERSATIONS-INTEGRATION (2026-05-22) — pull projected
@@ -941,6 +977,10 @@ async def add_user_message_and_reply(
         temporal_semantics=(
             temporal.semantics if temporal is not None else None
         ),
+        coverage_completeness=coverage.completeness,
+        coverage_facts_total=coverage.facts_total_in_record,
+        coverage_pending_sources=coverage.unextracted_or_pending_sources,
+        coverage_retrieval_capped=coverage.retrieval_capped,
     )
 
     result = await call_with_tool(
@@ -952,6 +992,7 @@ async def add_user_message_and_reply(
             "scope_description": _scope_description(conv.scope or {}),
             "evidence_count": str(len(facts)),
             "evidence_block": evidence_block,
+            "coverage_block": format_coverage_block(coverage),
             "history_block": _history_block(history),
             "needs_title": "yes" if not conv.title else "no",
         },
@@ -1036,6 +1077,7 @@ async def add_user_message_and_reply(
         "citations": accepted,
         "citation_audit": audit.as_dict(),
         "evidence_revision": revision,
+        "retrieval_coverage": coverage.as_dict(),
     }
     if audit.dropped:
         log.warning(
