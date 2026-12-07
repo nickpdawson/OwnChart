@@ -236,8 +236,19 @@ def _start_fallback(job_id: str) -> asyncio.Task[Any]:
         asyncio.wait_for(run_export({}, job_id), timeout=EXPORT_JOB_TIMEOUT_SECONDS)
     )
     _fallback_tasks.add(task)
-    task.add_done_callback(_fallback_tasks.discard)
+    task.add_done_callback(_fallback_done)
     return task
+
+
+def _fallback_done(task: asyncio.Task[Any]) -> None:
+    _fallback_tasks.discard(task)
+    # Read the outcome so a timeout or crash is logged once, by class
+    # name, instead of asyncio's "exception was never retrieved".
+    if not task.cancelled() and task.exception() is not None:
+        log.warning(
+            "export_fallback_failed",
+            extra={"error_type": type(task.exception()).__name__},
+        )
 
 
 async def _schedule(job_id: str) -> asyncio.Task[Any] | None:
