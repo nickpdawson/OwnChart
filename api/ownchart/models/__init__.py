@@ -21,10 +21,10 @@ from .episode import Episode, EpisodeMember
 from .evidence_anchor import EvidenceAnchor
 from .export_file import FILE_TYPES, ExportFile
 from .export_job import JOB_STATUSES, REQUESTED_FORMATS, ExportJob
-from .healthkit_cursor import HealthKitCursor
 from .extracted_fact import ExtractedFact
 from .extraction_job import ExtractionJob
 from .health_event import HealthEvent
+from .healthkit_cursor import HealthKitCursor
 from .invitation import Invitation
 from .llm_provider_credential import LlmProviderCredential
 from .membership import MEMBERSHIP_ROLES, Membership, role_rank

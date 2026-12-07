@@ -19,7 +19,7 @@ also covered by the route-level integration tests.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from ownchart.models.invitation import Invitation
 from ownchart.routes.auth import _classify_invite_for_accept
@@ -36,7 +36,7 @@ def _invite(
     accepted_at: datetime | None = None,
     revoked_at: datetime | None = None,
 ) -> Invitation:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     return Invitation(
         id=_u(),
         invited_email=invited_email,
@@ -56,7 +56,7 @@ def _invite(
 
 def test_ok_when_active_and_email_matches():
     """FU test §E.3: valid invite allows registration."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     inv = _invite(
         invited_email="b@example.com",
         expires_at=now + timedelta(days=1),
@@ -69,7 +69,7 @@ def test_ok_when_active_and_email_matches():
 def test_not_found_when_invite_is_none():
     """The token-lookup query returned no row that verified —
     caller passes None."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     assert _classify_invite_for_accept(
         None, "b@example.com", now=now,
     ) == "not_found"
@@ -77,7 +77,7 @@ def test_not_found_when_invite_is_none():
 
 def test_expired_when_past_expires_at():
     """FU test §E.4: expired invite fails."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     inv = _invite(expires_at=now - timedelta(seconds=1))
     assert _classify_invite_for_accept(
         inv, "b@example.com", now=now,
@@ -86,7 +86,7 @@ def test_expired_when_past_expires_at():
 
 def test_accepted_when_already_used():
     """FU test §E.5: used invite fails."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     inv = _invite(
         expires_at=now + timedelta(days=1),
         accepted_at=now - timedelta(minutes=1),
@@ -98,7 +98,7 @@ def test_accepted_when_already_used():
 
 def test_revoked_when_owner_revoked():
     """FU test §E.6: revoked invite fails."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     inv = _invite(
         expires_at=now + timedelta(days=1),
         revoked_at=now - timedelta(minutes=1),
@@ -112,7 +112,7 @@ def test_email_mismatch_case_sensitive_input_normalized():
     """FU test §E.7: email mismatch is detected case-insensitively
     so 'Bob@Example.com' vs 'bob@example.com' is treated as same,
     but a genuinely different address fails."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     inv = _invite(
         invited_email="b@example.com",
         expires_at=now + timedelta(days=1),
@@ -136,7 +136,7 @@ def test_accepted_state_takes_priority_over_email_mismatch():
     a stranger comes along with the wrong email and the token by
     chance. This stops a leak about whether the email matches
     once the invite is terminal."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     inv = _invite(
         invited_email="b@example.com",
         expires_at=now + timedelta(days=1),
@@ -148,7 +148,7 @@ def test_accepted_state_takes_priority_over_email_mismatch():
 
 
 def test_revoked_state_takes_priority_over_email_mismatch():
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     inv = _invite(
         invited_email="b@example.com",
         expires_at=now + timedelta(days=1),

@@ -28,14 +28,14 @@ classifier in Python at write time.
 """
 from __future__ import annotations
 
-from typing import Sequence, Union
+from collections.abc import Sequence
 
 from alembic import op
 
 revision: str = "0006_classify_template_noise"
-down_revision: Union[str, None] = "0005_rename_claim_to_fact"
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
+down_revision: str | None = "0005_rename_claim_to_fact"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
 
 
 # Patterns that mark template/workflow/intake noise. Postgres regex is

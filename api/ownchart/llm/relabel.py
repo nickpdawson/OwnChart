@@ -15,8 +15,8 @@ Cost guardrails (per Nick, 2026-05-10):
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
-from typing import Iterable
+from collections.abc import Iterable
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -189,7 +189,7 @@ async def relabel_pending(
         relabeled=relabeled,
         declined=declined,
         errored=errored,
-        ran_at=datetime.now(timezone.utc).isoformat(),
+        ran_at=datetime.now(UTC).isoformat(),
     )
     return {
         "checked": len(rows),

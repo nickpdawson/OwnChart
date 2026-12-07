@@ -29,14 +29,12 @@ from __future__ import annotations
 
 import inspect
 import uuid
-from datetime import datetime, timezone
-from unittest.mock import AsyncMock, patch
+from datetime import UTC, datetime
 from urllib.parse import parse_qs, urlsplit
 
-import httpx
 import pytest
 
-from ownchart.core.config import Settings, get_settings
+from ownchart.core.config import get_settings
 from ownchart.core.oauth_state import (
     decode_oauth_state,
     sign_oauth_state,
@@ -51,7 +49,6 @@ from ownchart.ingest.google_calendar import (
     is_google_calendar_configured,
     list_events,
 )
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -251,6 +248,7 @@ def test_oauth_credential_model_token_columns_are_largebinary():
     LargeBinary (bytea) — a String column would imply we're
     storing plaintext."""
     from sqlalchemy import LargeBinary
+
     from ownchart.models.calendar_oauth_credential import (
         CalendarOAuthCredential,
     )
@@ -285,7 +283,7 @@ def test_google_event_to_wire_timed_event():
     assert wire["ical_uid"] == "google-ical-uid-1"
     assert wire["attendees_count"] == 2
     assert wire["start_at"] == datetime(
-        2026, 1, 15, 10, 0, tzinfo=timezone.utc,
+        2026, 1, 15, 10, 0, tzinfo=UTC,
     )
 
 
@@ -546,8 +544,9 @@ def test_list_credentials_uses_viewer_role_for_read():
     """Reads use viewer+ to match list_sources; writes (bind /
     callback) require caregiver+. Static-source check."""
     import inspect
+
     from ownchart.routes.calendar_google import list_credentials
-    sig = inspect.signature(list_credentials, eval_str=True)
+    inspect.signature(list_credentials, eval_str=True)  # annotations must resolve
     src = inspect.getsource(list_credentials)
     assert 'require_role("viewer")' in src
 
@@ -587,8 +586,8 @@ async def test_list_events_percent_encodes_calendar_id_with_hash_and_at():
     await list_events(
         access_token="fake-access",
         calendar_external_id=cal_id,
-        time_min=datetime(2026, 1, 1, tzinfo=timezone.utc),
-        time_max=datetime(2026, 2, 1, tzinfo=timezone.utc),
+        time_min=datetime(2026, 1, 1, tzinfo=UTC),
+        time_max=datetime(2026, 2, 1, tzinfo=UTC),
         client=_FakeClient(),
     )
 
@@ -633,8 +632,8 @@ async def test_list_events_simple_calendar_id_round_trips():
     await list_events(
         access_token="fake-access",
         calendar_external_id="primary",
-        time_min=datetime(2026, 1, 1, tzinfo=timezone.utc),
-        time_max=datetime(2026, 2, 1, tzinfo=timezone.utc),
+        time_min=datetime(2026, 1, 1, tzinfo=UTC),
+        time_max=datetime(2026, 2, 1, tzinfo=UTC),
         client=_FakeClient(),
     )
     assert "/calendars/primary/events" in captured["url"]

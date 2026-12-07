@@ -37,7 +37,7 @@ Lifecycle:
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy import Boolean, DateTime, ForeignKey, String
 from sqlalchemy.dialects.postgresql import UUID
@@ -110,7 +110,7 @@ class Invitation(Base):
 
     @property
     def is_active(self) -> bool:
-        from datetime import datetime as _dt, timezone as _tz
+        from datetime import datetime as _dt
         if self.accepted_at is not None or self.revoked_at is not None:
             return False
-        return self.expires_at > _dt.now(_tz.utc)
+        return self.expires_at > _dt.now(UTC)

@@ -42,7 +42,7 @@ PM resolution (2026-05-22) lockings reflected here:
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -54,10 +54,10 @@ from ..core.agreements import record_agreement_acceptance
 from ..core.app_config import get_app_config
 from ..core.auth_context import AuthContext, get_auth_context
 from ..core.config import get_settings
+from ..core.db import get_session
 from ..core.device_auth import (
     get_user_from_device_token_or_session as get_current_user,
 )
-from ..core.db import get_session
 from ..core.email import is_smtp_configured, send_invitation_email
 from ..core.logger import get_logger
 from ..core.rate_limit import enforce_rate_limit
@@ -198,7 +198,7 @@ class PreviewInviteRequest(BaseModel):
 def _classify_invite_state(
     invite: Invitation, *, now: datetime | None = None,
 ) -> Literal["active", "accepted", "revoked", "expired"]:
-    n = now or datetime.now(timezone.utc)
+    n = now or datetime.now(UTC)
     if invite.accepted_at is not None:
         return "accepted"
     if invite.revoked_at is not None:
@@ -328,7 +328,7 @@ async def create_invitation(
     decision; the listing UI surfaces every outstanding invite so
     the owner can revoke stale ones.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     invited_email = body.invited_email.lower().strip()
 
     if body.target_kind == "existing_record":
@@ -598,7 +598,7 @@ async def revoke_invitation(
             },
         )
     if invite.revoked_at is None:
-        invite.revoked_at = datetime.now(timezone.utc)
+        invite.revoked_at = datetime.now(UTC)
         await db.commit()
         await db.refresh(invite)
     return {"ok": True, "id": str(invite.id), "status": "revoked"}
@@ -809,7 +809,7 @@ async def accept_invitation(
             },
         )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     # Same verification + single-use lock as registration. Binds to the
     # signed-in caller's email, so an invite issued to someone else can't

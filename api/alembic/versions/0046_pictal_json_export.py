@@ -23,7 +23,6 @@ from __future__ import annotations
 
 from alembic import op
 
-
 revision = "0046_pictal_json_export"
 down_revision = "0045_export_job_filters"
 branch_labels = None

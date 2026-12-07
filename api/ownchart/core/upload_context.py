@@ -21,7 +21,7 @@ in V1.1 if it earns the complexity.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, timedelta
 
 from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,7 +30,6 @@ from ..models.evidence_anchor import EvidenceAnchor
 from ..models.extracted_fact import ExtractedFact
 from ..models.source_document import SourceDocument
 from ..models.user import User
-
 
 _MAJOR_SIGNIFICANCE = (
     "major_event",
@@ -65,7 +64,7 @@ async def attach_nearby_clinical_events(
         return []
 
     if anchor_date.tzinfo is None:
-        anchor_date = anchor_date.replace(tzinfo=timezone.utc)
+        anchor_date = anchor_date.replace(tzinfo=UTC)
 
     window_start = anchor_date - timedelta(days=window_days)
     window_end = anchor_date + timedelta(days=window_days)
@@ -124,7 +123,8 @@ async def attach_nearby_clinical_events(
     seen_keys: set[str] = set()
     events: list[dict] = []
     for fact, src_label in rows:
-        key = fact.equivalence_key or f"{(fact.label or '').lower().strip()}|{fact.date_start.date().isoformat() if fact.date_start else ''}"
+        start_iso = fact.date_start.date().isoformat() if fact.date_start else ""
+        key = fact.equivalence_key or f"{(fact.label or '').lower().strip()}|{start_iso}"
         if key in seen_keys:
             continue
         seen_keys.add(key)

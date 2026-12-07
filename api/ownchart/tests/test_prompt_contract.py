@@ -47,7 +47,8 @@ def test_registry_hashes_the_composed_text(tmp_path: Path):
     (tmp_path / "shared").mkdir()
     (tmp_path / "shared" / "contract.v1.md").write_text("CONTRACT ONE", encoding="utf-8")
     (tmp_path / "t.v1.yaml").write_text(
-        "id: t\nversion: 1\nmodel: m\npurpose: p\nsystem: |\n  {{shared_contract}}\n  body\nuser_template: 'u'\n",
+        "id: t\nversion: 1\nmodel: m\npurpose: p\n"
+        "system: |\n  {{shared_contract}}\n  body\nuser_template: 'u'\n",
         encoding="utf-8",
     )
     h1 = PromptRegistry(tmp_path).get("t").content_sha256
@@ -61,7 +62,8 @@ def test_registry_hashes_the_composed_text(tmp_path: Path):
 
 def test_missing_contract_is_a_load_error(tmp_path: Path):
     (tmp_path / "t.v1.yaml").write_text(
-        "id: t\nversion: 1\nmodel: m\npurpose: p\nsystem: |\n  {{shared_contract}}\nuser_template: 'u'\n",
+        "id: t\nversion: 1\nmodel: m\npurpose: p\n"
+        "system: |\n  {{shared_contract}}\nuser_template: 'u'\n",
         encoding="utf-8",
     )
     with pytest.raises(PromptError):

@@ -16,8 +16,11 @@ No DB, no LLM. Locks down behavior the iOS app depends on.
 
 from __future__ import annotations
 
+from datetime import UTC
+
 import pytest
 
+from ownchart.canonical.equivalence import daily_metric_key
 from ownchart.ingest.healthkit import (
     HK_REGISTRY,
     StrategyRejected,
@@ -26,8 +29,6 @@ from ownchart.ingest.healthkit import (
     format_raw_label,
     registry_for_capabilities,
 )
-from ownchart.canonical.equivalence import daily_metric_key
-
 
 # ---------------------------------------------------------------------------
 # Strategy enforcement
@@ -132,18 +133,18 @@ def test_daily_metric_key_is_date_keyed():
     """Aggregate keys must be deterministic across pushes for the
     same identifier + date so re-syncs collapse on the partial
     unique index. Two distinct dates → two distinct keys."""
-    from datetime import datetime, timezone
+    from datetime import datetime
     k1 = daily_metric_key(
         "HKQuantityTypeIdentifierStepCount",
-        datetime(2026, 5, 15, 8, 30, tzinfo=timezone.utc),
+        datetime(2026, 5, 15, 8, 30, tzinfo=UTC),
     )
     k2 = daily_metric_key(
         "HKQuantityTypeIdentifierStepCount",
-        datetime(2026, 5, 15, 22, 15, tzinfo=timezone.utc),
+        datetime(2026, 5, 15, 22, 15, tzinfo=UTC),
     )
     k3 = daily_metric_key(
         "HKQuantityTypeIdentifierStepCount",
-        datetime(2026, 5, 16, 8, 30, tzinfo=timezone.utc),
+        datetime(2026, 5, 16, 8, 30, tzinfo=UTC),
     )
     assert k1 == k2, "same identifier+date must produce same key regardless of time-of-day"
     assert k1 != k3, "different dates must produce different keys"
@@ -151,8 +152,8 @@ def test_daily_metric_key_is_date_keyed():
 
 def test_daily_metric_key_distinguishes_identifiers():
     """Step count and heart rate on the same day must be distinct."""
-    from datetime import datetime, timezone
-    when = datetime(2026, 5, 15, 12, 0, tzinfo=timezone.utc)
+    from datetime import datetime
+    when = datetime(2026, 5, 15, 12, 0, tzinfo=UTC)
     steps = daily_metric_key("HKQuantityTypeIdentifierStepCount", when)
     hr = daily_metric_key("HKQuantityTypeIdentifierHeartRate", when)
     assert steps != hr
@@ -161,8 +162,8 @@ def test_daily_metric_key_distinguishes_identifiers():
 def test_daily_metric_key_none_for_non_aggregate_identifiers():
     """Identifiers outside the daily-aggregate set (e.g. body mass,
     sleep analysis) return None — they bucket by other means."""
-    from datetime import datetime, timezone
-    when = datetime(2026, 5, 15, 12, 0, tzinfo=timezone.utc)
+    from datetime import datetime
+    when = datetime(2026, 5, 15, 12, 0, tzinfo=UTC)
     # BodyMass is point-in-time, not a daily aggregate.
     assert daily_metric_key("HKQuantityTypeIdentifierBodyMass", when) is None
     # Sleep is a category type; no daily-metric key.

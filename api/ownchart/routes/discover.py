@@ -31,7 +31,7 @@ from __future__ import annotations
 import re
 import statistics
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -319,7 +319,7 @@ async def _connected_episodes(
         if r.fact_id in seen_fact_ids:
             continue
         seen_fact_ids.add(r.fact_id)
-        date_key = r.date_start.astimezone(timezone.utc).date()
+        date_key = r.date_start.astimezone(UTC).date()
         groups[(date_key, r.source_id)].append({
             "fact_id": r.fact_id,
             "fact_type": r.fact_type,
@@ -390,8 +390,8 @@ async def _connected_episodes(
                 f"not separate moments."
             ),
             evidence_window=EvidenceWindow(
-                start=datetime.combine(date, datetime.min.time(), tzinfo=timezone.utc),
-                end=datetime.combine(date, datetime.max.time(), tzinfo=timezone.utc),
+                start=datetime.combine(date, datetime.min.time(), tzinfo=UTC),
+                end=datetime.combine(date, datetime.max.time(), tzinfo=UTC),
             ),
             signal_strength=strength,
             suggested_action="Open the Event to see what happened.",
@@ -555,8 +555,9 @@ async def undismiss_discover_item(
     dismiss at read time. M02 perimeter: only deletes dismisses
     scoped to the active record, so undismissing on Mom's record
     leaves the dismiss intact on Dad's."""
-    from ..models.audit_event import AuditEvent
     from sqlalchemy import delete
+
+    from ..models.audit_event import AuditEvent
     user = ctx.user
     # Hard-delete the dismiss audit rows for this item — undismiss is
     # rare, so cleaning up is preferable to layered tombstones.

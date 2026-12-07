@@ -29,7 +29,7 @@ Run with:
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import select, update
 
@@ -77,7 +77,7 @@ async def main() -> None:
             .values(review_state="pattern_managed")
         )
         flipped = result.rowcount or 0
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         db.add(AuditEvent(
             user_id=accepted[0].user_id,
             event_type="pattern_managed_backfill",

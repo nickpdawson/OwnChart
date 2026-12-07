@@ -31,9 +31,8 @@ import argparse
 import asyncio
 import sys
 import uuid
-from typing import Optional
 
-from sqlalchemy import or_, select
+from sqlalchemy import select
 
 from ..core.db import SessionLocal
 from ..core.logger import get_logger
@@ -64,7 +63,7 @@ def _looks_historical(label: str | None, description: str | None) -> bool:
 
 
 async def main(
-    user_id: Optional[uuid.UUID] = None,
+    user_id: uuid.UUID | None = None,
     dry_run: bool = False,
 ) -> int:
     async with SessionLocal() as db:
@@ -178,7 +177,7 @@ def _parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = _parse_args()
-    uid: Optional[uuid.UUID] = None
+    uid: uuid.UUID | None = None
     if args.user:
         try:
             uid = uuid.UUID(args.user)

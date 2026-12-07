@@ -35,7 +35,10 @@ class ProviderConnection(Base, TimestampMixin):
         UUID(as_uuid=True), ForeignKey("person_records.id", ondelete="CASCADE"),
     )
     connector_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("provider_connectors.id", ondelete="RESTRICT"), nullable=False, index=True
+        UUID(as_uuid=True),
+        ForeignKey("provider_connectors.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
     )
 
     patient_fhir_id: Mapped[str | None] = mapped_column(String(255))

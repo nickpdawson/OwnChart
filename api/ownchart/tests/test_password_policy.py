@@ -18,7 +18,6 @@ from ownchart.core.password_policy import (
 )
 from ownchart.core.security import normalize_email
 
-
 # ---------------------------------------------------------------------------
 # password_policy_violations — pure
 

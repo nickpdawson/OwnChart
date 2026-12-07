@@ -32,8 +32,9 @@ shape when filters is absent, matching pre-Phase-1 behavior.
 from __future__ import annotations
 
 import sqlalchemy as sa
-from alembic import op
 from sqlalchemy.dialects import postgresql
+
+from alembic import op
 
 revision = "0045_export_job_filters"
 down_revision = "0044_extracted_fact_date_provenance"

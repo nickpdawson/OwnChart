@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
@@ -280,7 +280,7 @@ async def run_episode_intelligence(
     which demo Events can anchor the run; a seeded conversation's own
     stamp wins over the kwarg.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     privacy_mode = await setting_effective(db, user, "ai.privacy_mode")
 
     job = SensemakingJob(
@@ -311,7 +311,7 @@ async def run_episode_intelligence(
     if privacy_mode == "off" or not user.phi_consent_granted:
         job.status = "refused"
         job.error = "ai.privacy_mode is off or PHI consent missing"
-        job.completed_at = datetime.now(timezone.utc)
+        job.completed_at = datetime.now(UTC)
         await db.commit()
         return {"job_id": str(job.id), "status": "refused",
                 "error": job.error, "candidate": None,
@@ -325,7 +325,7 @@ async def run_episode_intelligence(
         if conv is None or conv.user_id != user.id:
             job.status = "failed"
             job.error = "prefilled_conversation_id missing or not owned by user"
-            job.completed_at = datetime.now(timezone.utc)
+            job.completed_at = datetime.now(UTC)
             await db.commit()
             return {"job_id": str(job.id), "status": "failed",
                     "error": job.error, "candidate": None,
@@ -371,10 +371,13 @@ async def run_episode_intelligence(
         )
         job.status = "failed"
         job.error = safe_error_summary(e, code="planner_error")
-        job.completed_at = datetime.now(timezone.utc)
+        job.completed_at = datetime.now(UTC)
         await db.commit()
         return {"job_id": str(job.id), "status": "failed",
-                "error": "OwnChart hit an error gathering the evidence for this question. Try a more specific anchor (a fact id) or check the API logs.",
+                "error": (
+                    "OwnChart hit an error gathering the evidence for this question. "
+                    "Try a more specific anchor (a fact id) or check the API logs."
+                ),
                 "candidate": None,
                 "conversation_id": None}
     if planner_payload is None:
@@ -384,7 +387,7 @@ async def run_episode_intelligence(
         # deterministic "we can't answer this with what we have."
         job.status = "refused"
         job.error = "could not resolve an anchor"
-        job.completed_at = datetime.now(timezone.utc)
+        job.completed_at = datetime.now(UTC)
         await db.commit()
         return {"job_id": str(job.id), "status": "refused",
                 "error": (
@@ -519,7 +522,7 @@ async def run_episode_intelligence(
         raise
 
     job.model_run_id = result.model_run_id
-    job.completed_at = datetime.now(timezone.utc)
+    job.completed_at = datetime.now(UTC)
 
     structured: dict[str, Any] | None = result.tool_input
     if result.error or not structured:
@@ -598,9 +601,9 @@ async def run_episode_intelligence(
                 "retrieval_coverage": coverage_dict,
             },
             usage=result.usage,
-            created_at=datetime.now(timezone.utc),
+            created_at=datetime.now(UTC),
         ))
-        conv.last_message_at = datetime.now(timezone.utc)
+        conv.last_message_at = datetime.now(UTC)
         conv.updated_at = conv.last_message_at
         await db.commit()
         return {"job_id": str(job.id), "status": "completed",
@@ -681,7 +684,7 @@ async def run_episode_intelligence(
         model_run_id=result.model_run_id,
         structured_output=checked,
         usage=result.usage,
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
     )
     db.add(a_msg)
     await db.flush()
@@ -696,7 +699,7 @@ async def run_episode_intelligence(
             excerpt=c.get("excerpt"),
             note=c.get("note"),
             ordinal=ord_,
-            created_at=datetime.now(timezone.utc),
+            created_at=datetime.now(UTC),
         ))
     # The candidate and the API response carry the checked copy too.
     a_msg.structured_output = {
@@ -804,7 +807,7 @@ async def seed_episode_intelligence_conversation(
     record onto the Conversation + its first ConversationMessage so
     the background EI run inherits the scope from the seed row.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     scope: dict = {"type": "whole_record", "status": "running"}
     if extra_scope:
         scope.update(extra_scope)
@@ -922,9 +925,13 @@ async def run_episode_intelligence_in_background(
                             "logged the detail; try a more specific "
                             "anchor, or check back in a moment."
                         ),
-                        created_at=datetime.now(timezone.utc),
+                        created_at=datetime.now(UTC),
                     ))
-                    conv.last_message_at = datetime.now(timezone.utc)
+                    conv.last_message_at = datetime.now(UTC)
                     await db.commit()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as mark_err:  # noqa: BLE001
+                log.warning(
+                    "ei_failure_mark_failed",
+                    conversation_id=str(conversation_id),
+                    error_type=type(mark_err).__name__,
+                )

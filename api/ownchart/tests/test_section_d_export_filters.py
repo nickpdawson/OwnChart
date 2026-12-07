@@ -23,7 +23,7 @@ What this pins:
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from ownchart.exports.snapshot import (
     ResolvedFilters,
@@ -35,7 +35,6 @@ from ownchart.routes.exports import (
     ExportFilters,
     _filters_to_jsonb,
 )
-
 
 # ---------------------------------------------------------------------------
 # resolve_filters
@@ -72,7 +71,7 @@ def test_all_kind_no_bounds():
 
 
 def test_last_90d_window_is_90_days_back():
-    now = datetime(2026, 5, 23, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 5, 23, 12, 0, tzinfo=UTC)
     out = resolve_filters({"date_range_kind": "last_90d"}, now=now)
     assert out.date_end is None  # we don't cap the upper end
     assert out.date_start is not None
@@ -82,13 +81,13 @@ def test_last_90d_window_is_90_days_back():
 
 
 def test_last_1y_window_is_365_days_back():
-    now = datetime(2026, 5, 23, tzinfo=timezone.utc)
+    now = datetime(2026, 5, 23, tzinfo=UTC)
     out = resolve_filters({"date_range_kind": "last_1y"}, now=now)
     assert out.date_start == now - timedelta(days=365)
 
 
 def test_custom_with_start_only_defaults_end_to_now():
-    now = datetime(2026, 5, 23, tzinfo=timezone.utc)
+    now = datetime(2026, 5, 23, tzinfo=UTC)
     out = resolve_filters(
         {
             "date_range_kind": "custom",
@@ -96,7 +95,7 @@ def test_custom_with_start_only_defaults_end_to_now():
         },
         now=now,
     )
-    assert out.date_start == datetime(2020, 1, 1, tzinfo=timezone.utc)
+    assert out.date_start == datetime(2020, 1, 1, tzinfo=UTC)
     assert out.date_end == now
 
 
@@ -106,8 +105,8 @@ def test_custom_with_start_and_end_honors_both():
         "date_range_start": "2020-01-01T00:00:00Z",
         "date_range_end":   "2022-12-31T00:00:00Z",
     })
-    assert out.date_start == datetime(2020, 1, 1, tzinfo=timezone.utc)
-    assert out.date_end == datetime(2022, 12, 31, tzinfo=timezone.utc)
+    assert out.date_start == datetime(2020, 1, 1, tzinfo=UTC)
+    assert out.date_end == datetime(2022, 12, 31, tzinfo=UTC)
 
 
 def test_custom_with_swapped_dates_normalizes():
@@ -118,8 +117,8 @@ def test_custom_with_swapped_dates_normalizes():
         "date_range_start": "2022-12-31T00:00:00Z",
         "date_range_end":   "2020-01-01T00:00:00Z",
     })
-    assert out.date_start == datetime(2020, 1, 1, tzinfo=timezone.utc)
-    assert out.date_end == datetime(2022, 12, 31, tzinfo=timezone.utc)
+    assert out.date_start == datetime(2020, 1, 1, tzinfo=UTC)
+    assert out.date_end == datetime(2022, 12, 31, tzinfo=UTC)
 
 
 def test_invalid_kind_collapses_to_all():
@@ -152,7 +151,7 @@ def test_malformed_iso_string_silently_ignored():
         "date_range_end":   "2022-12-31T00:00:00Z",
     })
     assert out.date_start is None
-    assert out.date_end == datetime(2022, 12, 31, tzinfo=timezone.utc)
+    assert out.date_end == datetime(2022, 12, 31, tzinfo=UTC)
 
 
 # ---------------------------------------------------------------------------
@@ -248,14 +247,14 @@ def test_filters_to_jsonb_round_trips_through_resolver():
     route's `_filters_to_jsonb` writer and the runner's reader."""
     req_filters = ExportFilters(
         date_range_kind="custom",
-        date_range_start=datetime(2020, 1, 1, tzinfo=timezone.utc),
-        date_range_end=datetime(2022, 12, 31, tzinfo=timezone.utc),
+        date_range_start=datetime(2020, 1, 1, tzinfo=UTC),
+        date_range_end=datetime(2022, 12, 31, tzinfo=UTC),
         domains=["clinical", "calendar"],
     )
     jsonb = _filters_to_jsonb(req_filters)
     resolved = resolve_filters(jsonb)
-    assert resolved.date_start == datetime(2020, 1, 1, tzinfo=timezone.utc)
-    assert resolved.date_end == datetime(2022, 12, 31, tzinfo=timezone.utc)
+    assert resolved.date_start == datetime(2020, 1, 1, tzinfo=UTC)
+    assert resolved.date_end == datetime(2022, 12, 31, tzinfo=UTC)
     assert resolved.include_clinical is True
     assert resolved.include_body_signals is False
     assert resolved.include_calendar is True
@@ -268,8 +267,8 @@ def test_filters_to_jsonb_emits_iso_strings_not_datetimes():
     psycopg can't bind."""
     req_filters = ExportFilters(
         date_range_kind="custom",
-        date_range_start=datetime(2020, 1, 1, tzinfo=timezone.utc),
-        date_range_end=datetime(2022, 12, 31, tzinfo=timezone.utc),
+        date_range_start=datetime(2020, 1, 1, tzinfo=UTC),
+        date_range_end=datetime(2022, 12, 31, tzinfo=UTC),
     )
     jsonb = _filters_to_jsonb(req_filters)
     assert isinstance(jsonb["date_range_start"], str)

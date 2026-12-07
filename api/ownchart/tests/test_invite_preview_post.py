@@ -19,7 +19,7 @@ exercised end to end without a Postgres.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from ownchart.core.security import (
     generate_invite_token,
@@ -83,7 +83,7 @@ def _invite(
     accepted_at: datetime | None = None,
     revoked_at: datetime | None = None,
 ) -> Invitation:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     return Invitation(
         id=uuid.uuid4(),
         invited_email="b@example.com",
@@ -103,7 +103,7 @@ def _invite(
 
 
 def _record(rid, name="Mom"):
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     return PersonRecord(
         id=rid,
         display_name=name,
@@ -211,7 +211,7 @@ def _assert_uniform_410(r, token):
 
 def test_post_preview_expired_410(app_fixture):
     token = generate_invite_token()
-    past = datetime.now(timezone.utc) - timedelta(minutes=1)
+    past = datetime.now(UTC) - timedelta(minutes=1)
     invite = _invite(token, expires_at=past)
     c = _client(app_fixture, _FakeSession(execute_rows=[invite]))
     r = c.post("/api/invitations/preview", json={"token": token}, headers=_ip())
@@ -220,7 +220,7 @@ def test_post_preview_expired_410(app_fixture):
 
 def test_post_preview_consumed_410(app_fixture):
     token = generate_invite_token()
-    invite = _invite(token, accepted_at=datetime.now(timezone.utc))
+    invite = _invite(token, accepted_at=datetime.now(UTC))
     c = _client(app_fixture, _FakeSession(execute_rows=[invite]))
     r = c.post("/api/invitations/preview", json={"token": token}, headers=_ip())
     _assert_uniform_410(r, token)
@@ -228,7 +228,7 @@ def test_post_preview_consumed_410(app_fixture):
 
 def test_post_preview_revoked_410(app_fixture):
     token = generate_invite_token()
-    invite = _invite(token, revoked_at=datetime.now(timezone.utc))
+    invite = _invite(token, revoked_at=datetime.now(UTC))
     c = _client(app_fixture, _FakeSession(execute_rows=[invite]))
     r = c.post("/api/invitations/preview", json={"token": token}, headers=_ip())
     _assert_uniform_410(r, token)
@@ -304,7 +304,7 @@ def test_post_preview_does_not_log_token(app_fixture, capsys):
     assert ok.status_code == 200, ok.text
 
     gone_token = generate_invite_token()
-    gone = _invite(gone_token, revoked_at=datetime.now(timezone.utc))
+    gone = _invite(gone_token, revoked_at=datetime.now(UTC))
     c2 = _client(app_fixture, _FakeSession(execute_rows=[gone]))
     r = c2.post(
         "/api/invitations/preview", json={"token": gone_token}, headers=_ip(),

@@ -8,11 +8,11 @@ the projection reads.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from ownchart.retrieval import effective as eff
 from ownchart.llm.conversations import _evidence_block
+from ownchart.retrieval import effective as eff
 from ownchart.routes.ask import _format_context
 from ownchart.routes.topics import _format_assertions_block, _format_facts_block
 
@@ -25,7 +25,7 @@ def _fact(**over):
         label="Right knee arthroscopy",
         display_label=None,
         description="Arthroscopy of the right knee",
-        date_start=datetime(2024, 3, 1, tzinfo=timezone.utc),
+        date_start=datetime(2024, 3, 1, tzinfo=UTC),
         date_end=None,
         date_precision="day",
         confidence=80,
@@ -42,7 +42,7 @@ def _assert(kind, when, **over):
     base = dict(
         id=uuid.uuid4(),
         assertion_type=kind,
-        created_at=datetime(2026, 1, when, tzinfo=timezone.utc),
+        created_at=datetime(2026, 1, when, tzinfo=UTC),
         canonical_label=None,
         canonical_description=None,
         canonical_date_start=None,
@@ -81,7 +81,7 @@ def test_correction_overrides_label_and_keeps_original():
 
 def test_later_date_only_correction_does_not_erase_earlier_label_fix():
     f = _fact()
-    new_date = datetime(2024, 4, 9, tzinfo=timezone.utc)
+    new_date = datetime(2024, 4, 9, tzinfo=UTC)
     ef = eff.apply_assertions(f, [
         # deliberately out of order: the merge must sort by created_at
         _assert("correct", 9, canonical_date_start=new_date),
@@ -128,7 +128,7 @@ def _corrected_pair():
     f = _fact()
     ef = eff.apply_assertions(f, [
         _assert("correct", 5, canonical_label="Left knee arthroscopy",
-                canonical_date_start=datetime(2024, 4, 9, tzinfo=timezone.utc)),
+                canonical_date_start=datetime(2024, 4, 9, tzinfo=UTC)),
     ])
     return f, ef
 

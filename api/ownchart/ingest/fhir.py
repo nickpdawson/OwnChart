@@ -469,7 +469,9 @@ async def fetch_patient_record(
                     snap.auth_failures += 1
                 except Exception as e:  # noqa: BLE001
                     snap.note_failure(f"{rt}: {type(e).__name__}")
-                    log.warning("fhir_query_failed", resource=rt, label=q.get("label"), error=str(e))
+                    log.warning(
+                        "fhir_query_failed", resource=rt, label=q.get("label"), error=str(e)
+                    )
 
         await asyncio.gather(*[run_query(q) for q in queries])
 
@@ -525,8 +527,13 @@ async def fetch_patient_record(
                     r = await client.get(url)
                     if r.is_success:
                         snap.add(r.json())
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as e:  # noqa: BLE001
+                    # A missing referenced resource must not fail the snapshot.
+                    log.debug(
+                        "fhir_reference_fetch_failed",
+                        resource_type=rt,
+                        error_type=type(e).__name__,
+                    )
 
         ref_tasks = []
         for rt, ids in wanted.items():

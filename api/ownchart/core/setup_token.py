@@ -57,7 +57,7 @@ _ENV_PIN = "OWNCHART_SETUP_TOKEN"
 # 32 random bytes url-safe (~256 bits) — same strength as invite tokens.
 _SETUP_TOKEN_BYTES = 32
 
-_TOKEN_FILENAME = "setup_token"
+_TOKEN_FILENAME = "setup_token"  # noqa: S105 - file name, not a secret
 
 _FIX_DATA_DIR = (
     "Make the data directory writable by the api user (UID 1000; on the "

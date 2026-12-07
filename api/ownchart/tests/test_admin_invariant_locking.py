@@ -23,7 +23,6 @@ from ownchart.routes.admin import (
 )
 from ownchart.routes.auth import _BOOTSTRAP_ADVISORY_LOCK_KEY
 
-
 # ---------------------------------------------------------------------------
 # ensure_admin_remains (revoke-admin) — existing invariant, now serialized
 

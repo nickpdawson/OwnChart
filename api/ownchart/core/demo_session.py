@@ -27,7 +27,8 @@ cookie if the first session expired (24h).
 from __future__ import annotations
 
 import uuid
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from fastapi import HTTPException, Request, Response, status
 from sqlalchemy import text
@@ -35,7 +36,6 @@ from sqlalchemy.sql.elements import TextClause
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from .config import get_settings
-
 
 # Cookie name. Distinct from the session cookie (which authenticates
 # the demo user); this one identifies the *visitor* inside that

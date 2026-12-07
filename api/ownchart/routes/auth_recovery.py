@@ -25,7 +25,7 @@ existing classifier-test pattern (see ``_classify_invite_for_accept``).
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -110,7 +110,7 @@ def classify_reset_token(
 ) -> Literal["ok", "not_found", "consumed", "expired"]:
     """Pure classifier for an attempted reset. Separated from the DB lookup
     so the decision tree can be unit-tested without Postgres."""
-    n = now or datetime.now(timezone.utc)
+    n = now or datetime.now(UTC)
     if token_row is None:
         return "not_found"
     if token_row.consumed_at is not None:
@@ -144,7 +144,7 @@ async def _issue_and_send_reset(
     swallowed — the token still exists, and we never want a flaky MTA to
     turn an always-200 endpoint into an enumeration oracle via timing/500s.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     ttl = get_settings().password_reset_token_ttl_seconds
     raw = generate_reset_token()
     row = PasswordResetToken(
@@ -287,7 +287,7 @@ async def reset_password(
             },
         )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     user.password_hash = hash_password(body.new_password)
     user.session_token_version = (user.session_token_version or 0) + 1
     token_row.consumed_at = now
@@ -354,7 +354,7 @@ async def verify_email(
     try:
         uid = uuid.UUID(str(payload["uid"]))
     except (ValueError, KeyError, TypeError):
-        raise invalid
+        raise invalid from None
 
     user = await db.get(User, uid)
     if user is None:
@@ -364,7 +364,7 @@ async def verify_email(
     if user.email.lower().strip() != str(payload.get("email", "")).lower().strip():
         raise invalid
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     did_change = False
     if not user.email_verified:
         user.email_verified = True

@@ -28,7 +28,7 @@ endpoint owns the on-server + with-provider columns only.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Request
@@ -147,8 +147,9 @@ def evidence_bytes_on_disk(
             if root not in path.parents:
                 continue
             total += path.stat().st_size
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             # File gone, permission error, bad path — count as 0.
+            log.debug("data_map_stat_failed", error_type=type(e).__name__)
             continue
     return total
 
@@ -465,7 +466,7 @@ async def _collect_ai_posture(
     ceiling = ceiling_from_setting(
         await setting_effective(db, user, "ai.monthly_spend_ceiling_usd")
     )
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     spent = await month_to_date_spend_usd(db, user.id, now=now)
 
     return AiPostureBlock(

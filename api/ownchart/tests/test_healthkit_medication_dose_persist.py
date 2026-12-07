@@ -37,7 +37,7 @@ Pure-function + source-level coverage (no DB, no HTTP client):
 from __future__ import annotations
 
 import inspect
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 from fastapi import HTTPException
@@ -55,7 +55,6 @@ from ownchart.routes.healthkit_sync import (
     _fact_type_for,
 )
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -72,8 +71,8 @@ def _dose_sample(
     source_bundle_id: str | None = "com.apple.Health",
     hk_uuid: str | None = None,
 ) -> SyncSample:
-    day_start = datetime(2026, 7, 10, 0, 0, tzinfo=timezone.utc)
-    day_end = datetime(2026, 7, 10, 23, 59, tzinfo=timezone.utc)
+    day_start = datetime(2026, 7, 10, 0, 0, tzinfo=UTC)
+    day_end = datetime(2026, 7, 10, 23, 59, tzinfo=UTC)
     return SyncSample(
         client_sample_key=client_sample_key,
         start_at=day_start,

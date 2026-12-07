@@ -11,23 +11,21 @@ DB-free.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime
 
 import pytest
 
 from ownchart.retrieval.wearable_summary import (
-    WearableDaySummary,
     _METRIC_AGGREGATION,
     _merge_intervals_minutes,
-    _summarize_bucket,
     _PerMetricBucket,
+    _summarize_bucket,
     classify_metric,
     format_wearable_summary_block,
     parse_duration_minutes,
     parse_scalar_value,
     question_is_wearable_pattern,
 )
-
 
 # ---------------------------------------------------------------------------
 # question_is_wearable_pattern — trigger vocabulary
@@ -570,6 +568,7 @@ def test_summarize_window_pulls_date_end_in_select():
     computed from timestamps (Apple HK sleep rows have no
     duration in the label)."""
     import inspect
+
     from ownchart.retrieval import wearable_summary as mod
     src = inspect.getsource(mod.summarize_wearable_window)
     assert "ExtractedFact.date_end" in src, (
@@ -589,6 +588,7 @@ def test_summarize_window_prefers_timestamp_intervals_over_label():
     AND mergeable). A label-only fallback covers Auto Export
     workout summary lines that don't have date_end."""
     import inspect
+
     from ownchart.retrieval import wearable_summary as mod
     src = inspect.getsource(mod.summarize_wearable_window)
     # Timestamp branch comes first.
@@ -730,7 +730,7 @@ def test_format_block_for_pm_failing_question_renders_sleep_hours():
 
 
 _T = datetime  # alias for brevity in fixtures
-_TZ = timezone.utc
+_TZ = UTC
 
 
 def _i(start_hr: float, end_hr: float, day: date | None = None) -> tuple[_T, _T]:
@@ -1049,6 +1049,7 @@ def test_summarize_window_appends_intervals_not_durations_for_sleep_workout():
     b.intervals (so the dedupe step can merge), NOT to
     b.durations_min (which is summed unchanged)."""
     import inspect
+
     from ownchart.retrieval import wearable_summary as mod
     src = inspect.getsource(mod.summarize_wearable_window)
     assert "b.intervals.append((dt, dt_end))" in src, (
@@ -1065,6 +1066,7 @@ def test_no_phi_constants_in_module():
     (provider names, patient identifiers, real DOB-shaped values,
     etc.) in the module source."""
     import inspect
+
     from ownchart.retrieval import wearable_summary as mod
     src = inspect.getsource(mod)
     forbidden = (

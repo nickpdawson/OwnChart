@@ -39,14 +39,13 @@ worker can run them inside the existing arq runtime; they take
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
 from ..core.config import get_settings
-
 
 # ---------------------------------------------------------------------------
 # Doctrine constants
@@ -64,7 +63,7 @@ READ_ONLY_SCOPES: tuple[str, ...] = (
 
 # Google's authorize + token + API base.
 GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth"
-GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"  # noqa: S105 - public endpoint
 GOOGLE_CALENDAR_API = "https://www.googleapis.com/calendar/v3"
 GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
 
@@ -393,8 +392,8 @@ async def list_events(
 def _to_rfc3339(dt: datetime) -> str:
     """Coerce a tz-aware datetime to RFC3339 with ``Z`` suffix."""
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def google_event_to_wire(ev: dict[str, Any]) -> dict[str, Any]:
@@ -462,8 +461,8 @@ def _parse_date_or_datetime(s: str | None) -> datetime | None:
         return None
     if len(s) == 10 and s[4] == "-" and s[7] == "-":
         d = date.fromisoformat(s)
-        return datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
+        return datetime(d.year, d.month, d.day, tzinfo=UTC)
     # RFC3339; Python's fromisoformat handles ``Z`` suffix in 3.11+.
     if s.endswith("Z"):
         s = s.replace("Z", "+00:00")
-    return datetime.fromisoformat(s).astimezone(timezone.utc)
+    return datetime.fromisoformat(s).astimezone(UTC)

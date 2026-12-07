@@ -14,10 +14,10 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import desc, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.config import get_settings
@@ -84,7 +84,7 @@ async def create_conversation(
     to None for legacy in-process callers (workers, tests) but the
     route layer always passes ctx.active_record_id.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     conv = Conversation(
         user_id=user.id,
         person_record_id=person_record_id,
@@ -392,8 +392,9 @@ async def _gather_evidence(
                                 # crashed chat send with AttributeError.
                                 if isinstance(v, dict):
                                     if "mean" in v:
+                                        unit = v.get("unit") or ""
                                         metric_parts.append(
-                                            f"{k}={v.get('mean')}{v.get('unit') or ''} (n={v.get('n')})"
+                                            f"{k}={v.get('mean')}{unit} (n={v.get('n')})"
                                         )
                                     elif "total" in v:
                                         unit = v.get("unit") or ""
@@ -742,7 +743,7 @@ async def add_user_message_and_reply(
     model_override per turn. Without overrides we read
     ai.default_provider from settings.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     # M02 perimeter (Batch 5): inherit the record scope from the
     # parent Conversation. Every message + assistant reply on this
     # thread carries the same person_record_id; retrieval below uses
@@ -773,7 +774,7 @@ async def add_user_message_and_reply(
             role="assistant",
             content=refusal,
             privacy_mode=privacy_mode,
-            created_at=datetime.now(timezone.utc),
+            created_at=datetime.now(UTC),
         )
         db.add(sys_msg)
         conv.last_message_at = sys_msg.created_at
@@ -843,11 +844,12 @@ async def add_user_message_and_reply(
     wearable_summaries: list = []
     wearable_telemetry: dict[str, int] = {}
     if conv_record_id is not None and question_is_wearable_pattern(content):
-        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        from datetime import datetime as _dt
+        from datetime import timedelta as _td
         if temporal is not None:
             w_min, w_max = temporal.time_min, temporal.time_max
         else:
-            now_utc = _dt.now(_tz.utc)
+            now_utc = _dt.now(UTC)
             w_min, w_max = now_utc - _td(days=7), now_utc
         wearable_summaries, wearable_telemetry = (
             await summarize_wearable_window(
@@ -1034,7 +1036,7 @@ async def add_user_message_and_reply(
             "follow_up_questions": follow_ups,
         },
         usage=result.usage,
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
     )
     db.add(assistant_msg)
     await db.flush()
@@ -1084,7 +1086,7 @@ async def add_user_message_and_reply(
             excerpt=c.get("excerpt"),
             note=c.get("note"),
             ordinal=ord_,
-            created_at=datetime.now(timezone.utc),
+            created_at=datetime.now(UTC),
         ))
     # The stored structured output must match the persisted rows: keep
     # only accepted citations there too, plus the audit.

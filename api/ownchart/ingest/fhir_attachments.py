@@ -23,7 +23,7 @@ import re
 import socket
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -329,7 +329,9 @@ async def _fetch_one(
             )
 
     if not ref.url:
-        return FetchedAttachment(ref=ref, bytes_=b"", mime="", plaintext=None, error="no url and no inline data")
+        return FetchedAttachment(
+            ref=ref, bytes_=b"", mime="", plaintext=None, error="no url and no inline data"
+        )
 
     # SSRF guard: validate scheme + resolve the host to a public IP, and
     # decide whether the EHR bearer token may be sent. A tampered
@@ -414,6 +416,7 @@ async def fetch_attachments(
     out = AttachmentSummary()
     refs = refs[:max_attachments]
     import asyncio
+
     sem = asyncio.Semaphore(concurrency)
 
     # No client-level Authorization: the bearer token is attached
@@ -434,7 +437,8 @@ async def fetch_attachments(
 
     for r in results:
         if r.error:
-            out.errors.append(f"{r.ref.source_resource_type}/{r.ref.source_resource_id}#{r.ref.content_index}: {r.error}")
+            where = f"{r.ref.source_resource_type}/{r.ref.source_resource_id}"
+            out.errors.append(f"{where}#{r.ref.content_index}: {r.error}")
         if r.bytes_:
             out.fetched.append(r)
     log.info(
@@ -512,7 +516,9 @@ def derive_source_type(mime: str | None) -> str:
     return "clinical_note"
 
 
-def summary_for_metadata(att: FetchedAttachment, parent_connection_id: uuid.UUID | None) -> dict[str, Any]:
+def summary_for_metadata(
+    att: FetchedAttachment, parent_connection_id: uuid.UUID | None
+) -> dict[str, Any]:
     # `title` / `creation` come from operator-uncontrolled FHIR resource
     # fields (DocumentReference.description, .date) and can carry an
     # embedded NUL (a literal 0x00 in the source JSON). This dict is
@@ -525,7 +531,7 @@ def summary_for_metadata(att: FetchedAttachment, parent_connection_id: uuid.UUID
         "creation": att.ref.creation,
         "content_type": att.mime,
         "size_bytes": len(att.bytes_),
-        "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "fetched_at": datetime.now(UTC).isoformat(),
         "parent_connection_id": str(parent_connection_id) if parent_connection_id else None,
         "has_plaintext": att.plaintext is not None,
         "plaintext_length": len(att.plaintext) if att.plaintext else 0,

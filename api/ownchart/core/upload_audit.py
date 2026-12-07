@@ -35,7 +35,6 @@ from typing import Any
 
 from fastapi import Header, Request
 
-
 # Header names. iOS must spell them exactly (HTTP header names are
 # case-insensitive but the documented contract is X-Client-Batch-Id
 # / X-Client-Item-Id so iOS source reads cleanly).

@@ -21,6 +21,7 @@ application code has to special-case a NULL.
 from __future__ import annotations
 
 import sqlalchemy as sa
+
 from alembic import op
 
 revision = "0049_user_session_token_version"

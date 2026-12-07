@@ -32,7 +32,6 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import Base, TimestampMixin, new_uuid
 
-
 JOB_STATUSES: tuple[str, ...] = ("pending", "running", "completed", "failed")
 REQUESTED_FORMATS: tuple[str, ...] = (
     "ownchart_json",

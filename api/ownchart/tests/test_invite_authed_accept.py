@@ -13,7 +13,7 @@ Two layers, matching the classifier-plus-route-contract pattern:
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
 
@@ -23,7 +23,6 @@ from ownchart.models.person_record import PersonRecord
 from ownchart.routes import invitations as inv
 from ownchart.routes.invitations import classify_authed_accept
 from ownchart.tests.conftest import authed_client
-
 
 # ---------------------------------------------------------------------------
 # 1. Pure classifier
@@ -103,7 +102,7 @@ def _override_session(app, session):
 
 
 def _existing_record_invite(*, target_id, role="caregiver", creator=None):
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     return Invitation(
         id=uuid.uuid4(),
         invited_email="b@example.com",
@@ -128,8 +127,8 @@ def _record(rid, name="Mom"):
         display_name=name,
         is_self=False,
         created_by_user_id=uuid.uuid4(),
-        created_at=datetime.now(timezone.utc),
-        updated_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
     )
 
 
@@ -213,7 +212,7 @@ def test_authed_accept_already_member_409_and_does_not_consume(app_fixture, monk
     # execute returns an existing membership row → caller is already a member.
     existing = Membership(
         id=uuid.uuid4(), user_id=uid, person_record_id=rid, role="viewer",
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
     )
     session = _FakeSession(get_map={rid: _record(rid)}, execute_rows=[existing])
     _override_session(app_fixture, session)
@@ -230,7 +229,7 @@ def test_authed_accept_already_member_409_and_does_not_consume(app_fixture, monk
 
 def test_authed_accept_create_new_record_invite_rejected_400(app_fixture, monkeypatch):
     uid = uuid.uuid4()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     invite = Invitation(
         id=uuid.uuid4(),
         invited_email="b@example.com",

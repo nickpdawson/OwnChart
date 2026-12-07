@@ -25,8 +25,9 @@ Postgres-only (functional index + ``array_agg``); OwnChart ships on Postgres.
 
 from __future__ import annotations
 
-from alembic import op
 import sqlalchemy as sa
+
+from alembic import op
 
 revision = "0056_email_ci_unique"
 down_revision = "0055_invitation_pending_accept"

@@ -35,7 +35,7 @@ Postgres test fixture lands.
 from __future__ import annotations
 
 import uuid
-from typing import Callable
+from collections.abc import Callable
 
 import pytest
 
@@ -239,6 +239,7 @@ def test_correct_fact_route_stamps_person_record_id():
     """PATCH /api/facts/{id} must pass person_record_id=ctx.active_record_id
     to the UserAssertion constructor."""
     import inspect
+
     from ownchart.routes.facts import correct_fact
     src = inspect.getsource(correct_fact)
     assert "person_record_id=ctx.active_record_id" in src, (
@@ -252,6 +253,7 @@ def test_bulk_correct_facts_route_stamps_person_record_id():
     """POST /api/facts/bulk must pass person_record_id=ctx.active_record_id
     to every UserAssertion it creates inside the loop."""
     import inspect
+
     from ownchart.routes.facts import bulk_correct_facts
     src = inspect.getsource(bulk_correct_facts)
     assert "person_record_id=ctx.active_record_id" in src, (

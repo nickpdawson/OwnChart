@@ -18,7 +18,7 @@ trusts the row already passed the consent gate when the api enqueued).
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -82,7 +82,7 @@ async def extract_pages_task(ctx: dict[str, Any], job_id: str) -> dict[str, Any]
         if source is None or user is None:
             job.status = "failed"
             job.error = "source or user missing"
-            job.completed_at = datetime.now(timezone.utc)
+            job.completed_at = datetime.now(UTC)
             await db.commit()
             return {"status": "failed"}
 
@@ -154,7 +154,7 @@ async def extract_pages_task(ctx: dict[str, Any], job_id: str) -> dict[str, Any]
                 )
 
         job.status = "running"
-        job.started_at = datetime.now(timezone.utc)
+        job.started_at = datetime.now(UTC)
         job.total_pages = len(page_entries)
         await db.commit()
 
@@ -248,7 +248,7 @@ async def extract_pages_task(ctx: dict[str, Any], job_id: str) -> dict[str, Any]
         if live is None:
             return {"status": "missing"}
         live.status = "completed"
-        live.completed_at = datetime.now(timezone.utc)
+        live.completed_at = datetime.now(UTC)
         live.facts_added = facts_added
         live.page_errors = list(page_errors)
         await db.commit()
@@ -336,6 +336,7 @@ async def process_personal_photo(ctx: dict[str, Any], source_id: str) -> dict[st
       (timeline / dossier) while staying in the evidence vault.
     """
     from pathlib import Path
+
     from sqlalchemy import select
 
     source_uuid = uuid.UUID(source_id)
@@ -455,7 +456,7 @@ async def process_personal_photo(ctx: dict[str, Any], source_id: str) -> dict[st
                 # without deleting them. Source detail page still shows.
                 fact.significance = "source_only"
                 fact.significance_source = "personal_photo_vision"
-                fact.significance_set_at = datetime.now(timezone.utc)
+                fact.significance_set_at = datetime.now(UTC)
 
         # Structured-screenshot facts (P0-3, 2026-05-16). When the
         # photo is a screenshot of a vaccine card / lab result /
@@ -488,7 +489,7 @@ async def process_personal_photo(ctx: dict[str, Any], source_id: str) -> dict[st
                 try:
                     s = date_iso.strip()
                     if len(s) == 10:
-                        date_start = datetime.fromisoformat(s).replace(tzinfo=timezone.utc)
+                        date_start = datetime.fromisoformat(s).replace(tzinfo=UTC)
                     else:
                         date_start = datetime.fromisoformat(s.replace("Z", "+00:00"))
                 except ValueError:

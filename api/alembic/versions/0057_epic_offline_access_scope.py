@@ -22,8 +22,9 @@ and fail the whole authorize request when it is requested unapproved.
 
 from __future__ import annotations
 
-from alembic import op
 import sqlalchemy as sa
+
+from alembic import op
 
 revision = "0057_epic_offline_access_scope"
 down_revision = "0056_email_ci_unique"

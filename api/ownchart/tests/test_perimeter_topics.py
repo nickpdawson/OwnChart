@@ -27,7 +27,7 @@ list SELECT carries `Topic.person_record_id == ctx.active_record_id`).
 from __future__ import annotations
 
 import uuid
-from typing import Callable
+from collections.abc import Callable
 
 import pytest
 
@@ -159,6 +159,7 @@ def test_tp_writes_caregiver_gated_for_viewer(
 
 def test_tp_handler_signatures_include_auth_context():
     from typing import get_type_hints
+
     from ownchart.core.auth_context import AuthContext
     from ownchart.routes.topics import (
         ask_followup,
@@ -205,7 +206,9 @@ def test_tp_handler_signatures_include_auth_context():
 
 def test_tp_writes_use_caregiver_role_gate():
     import inspect
+
     from fastapi.params import Depends as DependsParam
+
     from ownchart.routes.topics import (
         ask_followup,
         attach_conversation_to_topic_route,
@@ -248,6 +251,7 @@ def test_resolve_topic_requires_person_record_id():
     refactor that drops the kwarg, which would silently revert to
     global lookup."""
     import inspect
+
     from ownchart.routes.topics import _resolve_topic_or_404
     sig = inspect.signature(_resolve_topic_or_404)
     assert "person_record_id" in sig.parameters

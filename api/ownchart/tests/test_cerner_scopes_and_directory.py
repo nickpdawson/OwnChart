@@ -34,7 +34,6 @@ from ownchart.routes.connectors import (
     _default_scopes_for,
 )
 
-
 # ---------------------------------------------------------------------------
 # Scope contract
 

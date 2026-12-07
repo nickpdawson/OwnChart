@@ -22,8 +22,9 @@ the month-to-date spend SUM the monthly ceiling and /usage view run.
 from __future__ import annotations
 
 import sqlalchemy as sa
-from alembic import op
 from sqlalchemy.dialects import postgresql
+
+from alembic import op
 
 revision = "0053_model_run_user_cost"
 down_revision = "0052_agreement_acceptances"

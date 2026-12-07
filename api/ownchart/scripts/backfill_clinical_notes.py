@@ -28,7 +28,7 @@ import argparse
 import asyncio
 import sys
 import uuid
-from typing import Optional
+from datetime import UTC
 
 from sqlalchemy import select
 
@@ -53,8 +53,8 @@ async def _has_anchors(db, source_id: uuid.UUID) -> bool:
 
 
 async def main(
-    user_id: Optional[uuid.UUID] = None,
-    limit: Optional[int] = None,
+    user_id: uuid.UUID | None = None,
+    limit: int | None = None,
     dry_run: bool = False,
 ) -> int:
     """Returns the number of newly-created facts."""
@@ -85,7 +85,6 @@ async def main(
     skipped_empty = 0
     errored = 0
     facts_total = 0
-    needs_review_total = 0
 
     for s in rows:
         async with SessionLocal() as db:
@@ -142,13 +141,13 @@ async def main(
                 # Stamp the source so the UI / future inbox can surface
                 # a Retry. Re-fetch in case the extractor's own mid-
                 # transaction commit left stale state on the instance.
-                from datetime import datetime as _dt, timezone as _tz
+                from datetime import datetime as _dt
                 src2 = await db.get(SourceDocument, source.id)
                 if src2 is not None:
                     rm = dict(src2.raw_metadata or {})
                     rm["extraction_status"] = "failed"
                     rm["extraction_error"] = err_msg[:1000]
-                    rm["extraction_failed_at"] = _dt.now(_tz.utc).isoformat()
+                    rm["extraction_failed_at"] = _dt.now(UTC).isoformat()
                     src2.raw_metadata = rm
                     await db.commit()
                 continue
@@ -187,7 +186,7 @@ def _parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = _parse_args()
-    uid: Optional[uuid.UUID] = None
+    uid: uuid.UUID | None = None
     if args.user:
         try:
             uid = uuid.UUID(args.user)

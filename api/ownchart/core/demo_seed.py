@@ -15,10 +15,10 @@ from __future__ import annotations
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..models.user import User
 from .config import get_settings
 from .logger import get_logger
 from .security import hash_password
-from ..models.user import User
 
 log = get_logger("ownchart.core.demo_seed")
 

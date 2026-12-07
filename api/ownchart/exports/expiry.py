@@ -23,7 +23,7 @@ observed which rows were going to die.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +41,7 @@ def compute_export_expiry(
     Pure function; ``now`` injectable for tests via the
     ``completed_at`` argument.
     """
-    base = completed_at or datetime.now(timezone.utc)
+    base = completed_at or datetime.now(UTC)
     return base + timedelta(hours=EXPORT_TTL_HOURS)
 
 
@@ -83,12 +83,13 @@ async def purge_expired_exports(
     """
     from sqlalchemy import delete, select
 
+    from ..core.logger import get_logger
     from ..models.audit_event import AuditEvent
     from ..models.export_job import ExportJob
     from .audit import EXPORT_EXPIRED, EXPORT_SUBJECT_TYPE
     from .runner import delete_job_files_on_disk
 
-    cutoff = now or datetime.now(timezone.utc)
+    cutoff = now or datetime.now(UTC)
 
     # --- Class A: completed + expired -----------------------------------
     expiring = (await db.execute(
@@ -105,12 +106,16 @@ async def purge_expired_exports(
                 delete_job_files_on_disk(
                     data_dir=Path(data_dir), job_id=job.id,
                 )
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
                 # Tolerate FS errors during purge — the audit still
                 # records the attempt; an operator can clean up by
                 # hand if needed. We never let an FS issue block the
                 # DB row delete (otherwise rows pile up forever).
-                pass
+                get_logger("ownchart.exports.expiry").warning(
+                    "export_purge_files_failed",
+                    job_id=str(job.id),
+                    error_type=type(e).__name__,
+                )
         db.add(AuditEvent(
             id=uuid.uuid4(),
             user_id=None,  # system-attributed (purge worker)

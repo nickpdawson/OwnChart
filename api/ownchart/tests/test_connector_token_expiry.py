@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -34,7 +34,6 @@ from ownchart.ingest import fhir
 from ownchart.routes import connectors
 from ownchart.routes.connectors import _default_scopes_for
 from ownchart.tests.conftest import authed_client
-
 
 # ---------------------------------------------------------------------------
 # Scopes
@@ -262,7 +261,7 @@ def test_sync_expired_without_refresh_token_is_409_and_marks_expired(app_fixture
     client, db = _wire(
         app_fixture,
         monkeypatch,
-        expires_at=datetime.now(timezone.utc) - timedelta(days=180),
+        expires_at=datetime.now(UTC) - timedelta(days=180),
     )
 
     async def _never(**kw):
@@ -296,7 +295,7 @@ def test_sync_empty_fetch_is_502_and_marks_error_but_keeps_tokens(app_fixture, m
     client, db = _wire(
         app_fixture,
         monkeypatch,
-        expires_at=datetime.now(timezone.utc) + timedelta(minutes=50),
+        expires_at=datetime.now(UTC) + timedelta(minutes=50),
     )
 
     async def _empty(**kw):
@@ -315,7 +314,7 @@ def test_sync_response_detail_is_json_string(app_fixture, monkeypatch):
     client, db = _wire(
         app_fixture,
         monkeypatch,
-        expires_at=datetime.now(timezone.utc) - timedelta(hours=2),
+        expires_at=datetime.now(UTC) - timedelta(hours=2),
     )
     r = client.post(f"/api/connectors/{db.conn.id}/sync")
     body = json.loads(r.text)

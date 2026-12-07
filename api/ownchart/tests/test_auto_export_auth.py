@@ -16,7 +16,6 @@ from ownchart.core.auto_export_auth import (
     verify_token_hash,
 )
 
-
 # ---------------------------------------------------------------------------
 # Token hashing
 

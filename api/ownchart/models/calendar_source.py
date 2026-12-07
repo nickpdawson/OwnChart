@@ -28,7 +28,6 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import Base, TimestampMixin, new_uuid
 
-
 PRIVACY_MODES: tuple[str, ...] = (
     "full_details",
     "title_and_time",

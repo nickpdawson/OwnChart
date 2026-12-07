@@ -29,22 +29,21 @@ Per PM directive, four contracts must be pinned:
 from __future__ import annotations
 
 import inspect
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import ValidationError
 
 from ownchart.ingest.calendar_eventkit import (
-    IOSEventKitEvent,
     PRIVACY_MODES_TUPLE,
     PURGE_TTL_DAYS_DEFAULT,
+    IOSEventKitEvent,
     compute_purge_cutoff,
     dedupe_events_for_projection,
     project_event_for_llm,
     redact_event_for_storage,
 )
 from ownchart.models import CalendarEvent, CalendarSource
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -53,9 +52,9 @@ from ownchart.models import CalendarEvent, CalendarSource
 def _event_dict(**over) -> dict:
     base = {
         "external_id": "ek-event-1",
-        "external_modified_at": datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc),
-        "start_at": datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc),
-        "end_at": datetime(2026, 1, 15, 11, 0, tzinfo=timezone.utc),
+        "external_modified_at": datetime(2026, 1, 15, 10, 0, tzinfo=UTC),
+        "start_at": datetime(2026, 1, 15, 10, 0, tzinfo=UTC),
+        "end_at": datetime(2026, 1, 15, 11, 0, tzinfo=UTC),
         "all_day": False,
         "title": "Dr. Patel — annual physical",
         "location": "Bozeman Health, Suite 305",
@@ -86,8 +85,8 @@ def test_busy_only_preserves_times_and_all_day():
     out = redact_event_for_storage(
         _event_dict(all_day=True), privacy_mode="busy_only",
     )
-    assert out["start_at"] == datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc)
-    assert out["end_at"] == datetime(2026, 1, 15, 11, 0, tzinfo=timezone.utc)
+    assert out["start_at"] == datetime(2026, 1, 15, 10, 0, tzinfo=UTC)
+    assert out["end_at"] == datetime(2026, 1, 15, 11, 0, tzinfo=UTC)
     assert out["all_day"] is True
 
 
@@ -172,9 +171,9 @@ def test_iosevent_optional_fields_omit_cleanly():
     already None client-side — must validate without requiring them."""
     minimal = {
         "external_id": "ek-min",
-        "external_modified_at": datetime(2026, 1, 15, 10, tzinfo=timezone.utc),
-        "start_at": datetime(2026, 1, 15, 10, tzinfo=timezone.utc),
-        "end_at": datetime(2026, 1, 15, 11, tzinfo=timezone.utc),
+        "external_modified_at": datetime(2026, 1, 15, 10, tzinfo=UTC),
+        "start_at": datetime(2026, 1, 15, 10, tzinfo=UTC),
+        "end_at": datetime(2026, 1, 15, 11, tzinfo=UTC),
     }
     ev = IOSEventKitEvent.model_validate(minimal)
     assert ev.title is None
@@ -191,8 +190,8 @@ def test_iosevent_optional_fields_omit_cleanly():
 def _project(**over):
     """Convenience caller — defaults to a full-storage row."""
     base = dict(
-        start_at=datetime(2026, 1, 15, 10, tzinfo=timezone.utc),
-        end_at=datetime(2026, 1, 15, 11, tzinfo=timezone.utc),
+        start_at=datetime(2026, 1, 15, 10, tzinfo=UTC),
+        end_at=datetime(2026, 1, 15, 11, tzinfo=UTC),
         all_day=False,
         title="Dr. Patel — annual physical",
         location="Bozeman Health",
@@ -222,8 +221,8 @@ def test_llm_floor_consent_false_even_when_privacy_mode_full():
     to the LLM."""
     out = _project(privacy_mode_applied="full_details", source_consent=False)
     assert out == {
-        "start_at": datetime(2026, 1, 15, 10, tzinfo=timezone.utc),
-        "end_at": datetime(2026, 1, 15, 11, tzinfo=timezone.utc),
+        "start_at": datetime(2026, 1, 15, 10, tzinfo=UTC),
+        "end_at": datetime(2026, 1, 15, 11, tzinfo=UTC),
         "all_day": False,
     }
 
@@ -259,8 +258,8 @@ def test_llm_consent_true_busy_only_storage_strips_title_too():
         title=None, location=None, notes=None, attendees_count=None,
     )
     assert out == {
-        "start_at": datetime(2026, 1, 15, 10, tzinfo=timezone.utc),
-        "end_at": datetime(2026, 1, 15, 11, tzinfo=timezone.utc),
+        "start_at": datetime(2026, 1, 15, 10, tzinfo=UTC),
+        "end_at": datetime(2026, 1, 15, 11, tzinfo=UTC),
         "all_day": False,
     }
 
@@ -269,8 +268,8 @@ def test_llm_projector_pure_intersection_of_storage_and_consent():
     """Property-style: for every combination of (storage, consent),
     the projection is the intersection. Spot-check the matrix."""
     times = dict(
-        start_at=datetime(2026, 1, 15, 10, tzinfo=timezone.utc),
-        end_at=datetime(2026, 1, 15, 11, tzinfo=timezone.utc),
+        start_at=datetime(2026, 1, 15, 10, tzinfo=UTC),
+        end_at=datetime(2026, 1, 15, 11, tzinfo=UTC),
         all_day=False,
     )
     fields = dict(
@@ -307,7 +306,7 @@ def test_purge_cutoff_default_is_30_days():
 
 
 def test_purge_cutoff_subtracts_ttl_from_now():
-    now = datetime(2026, 5, 18, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 5, 18, 12, 0, tzinfo=UTC)
     cutoff = compute_purge_cutoff(ttl_days=30, now=now)
     assert cutoff == now - timedelta(days=30)
 
@@ -315,7 +314,7 @@ def test_purge_cutoff_subtracts_ttl_from_now():
 def test_purge_cutoff_injectable_for_test_determinism():
     """Production callers default ``now``; tests inject. Ensures the
     test harness can reason about cutoff without time travel."""
-    fixed = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    fixed = datetime(2026, 1, 1, tzinfo=UTC)
     cutoff_short = compute_purge_cutoff(ttl_days=7, now=fixed)
     cutoff_long = compute_purge_cutoff(ttl_days=90, now=fixed)
     assert cutoff_long < cutoff_short < fixed
@@ -328,14 +327,16 @@ def test_purge_cutoff_injectable_for_test_determinism():
 def test_create_source_uses_require_role_caregiver():
     """Slice 1 perimeter compliance: writes require caregiver+."""
     from fastapi import Depends
+
     from ownchart.routes.calendar import create_source
 
     sig = inspect.signature(create_source)
     ctx_default = sig.parameters["ctx"].default
     assert isinstance(ctx_default, type(Depends(lambda: None)))
     # The dependency callable's repr should reference require_role("caregiver").
-    assert "caregiver" in repr(ctx_default.dependency.__qualname__ if hasattr(ctx_default.dependency, '__qualname__') else ctx_default.dependency) \
-        or "caregiver" in inspect.getsource(create_source)
+    dep = ctx_default.dependency
+    dep_name = dep.__qualname__ if hasattr(dep, "__qualname__") else dep
+    assert "caregiver" in repr(dep_name) or "caregiver" in inspect.getsource(create_source)
 
 
 @pytest.mark.parametrize(
@@ -432,7 +433,7 @@ def test_patch_route_runs_redaction_sweep_on_tightening():
     """A privacy_mode tightening sweep redacts existing events
     immediately, so the user's privacy posture takes effect for
     historical data without requiring a re-sync."""
-    from ownchart.routes.calendar import patch_source, _redact_events_for_tightening
+    from ownchart.routes.calendar import _redact_events_for_tightening, patch_source
     src = inspect.getsource(patch_source)
     # patch_source detects tightening direction and calls the sweep.
     assert "_PRIVACY_RANK" in src
@@ -639,7 +640,6 @@ def test_calendar_sources_unique_on_external_id_not_just_adapter():
     external_id so a user can hold a personal calendar + work
     calendar + Family calendar + shared-trip calendar simultaneously.
     """
-    from sqlalchemy import inspect as sqla_inspect
     cs_table = CalendarSource.__table__
     uniques = [c for c in cs_table.constraints
                if c.__class__.__name__ == "UniqueConstraint"]
@@ -685,10 +685,10 @@ def test_at_least_four_distinct_sources_can_carry_events_for_one_record():
     storage keeps every per-source row distinct (no implicit
     collapse at the redactor level) and that the projection-time
     deduper can collapse the cross-calendar duplicates."""
-    fixed_start = datetime(2026, 7, 4, 12, tzinfo=timezone.utc)
-    fixed_end = datetime(2026, 7, 4, 13, tzinfo=timezone.utc)
+    fixed_start = datetime(2026, 7, 4, 12, tzinfo=UTC)
+    fixed_end = datetime(2026, 7, 4, 13, tzinfo=UTC)
     rows: list[dict] = []
-    for cal_id, cal_label in [
+    for cal_id, _cal_label in [
         ("ek-personal", "personal"),
         ("ek-work", "work"),
         ("ek-family", "family"),
@@ -736,8 +736,8 @@ def test_dedupe_falls_back_to_fingerprint_when_uid_absent():
     end, time_zone). Same title at the same time in the same TZ
     collapses; different times don't."""
     base_kw = dict(
-        start_at=datetime(2026, 1, 15, 10, tzinfo=timezone.utc),
-        end_at=datetime(2026, 1, 15, 11, tzinfo=timezone.utc),
+        start_at=datetime(2026, 1, 15, 10, tzinfo=UTC),
+        end_at=datetime(2026, 1, 15, 11, tzinfo=UTC),
         time_zone="America/Denver",
     )
     a = redact_event_for_storage(
@@ -756,16 +756,16 @@ def test_dedupe_does_not_collapse_different_times():
     a = redact_event_for_storage(
         _event_dict(
             external_id="cal-A", ical_uid=None, title="Dentist",
-            start_at=datetime(2026, 1, 15, 10, tzinfo=timezone.utc),
-            end_at=datetime(2026, 1, 15, 11, tzinfo=timezone.utc),
+            start_at=datetime(2026, 1, 15, 10, tzinfo=UTC),
+            end_at=datetime(2026, 1, 15, 11, tzinfo=UTC),
         ),
         privacy_mode="full_details",
     )
     b = redact_event_for_storage(
         _event_dict(
             external_id="cal-B", ical_uid=None, title="Dentist",
-            start_at=datetime(2026, 1, 16, 10, tzinfo=timezone.utc),
-            end_at=datetime(2026, 1, 16, 11, tzinfo=timezone.utc),
+            start_at=datetime(2026, 1, 16, 10, tzinfo=UTC),
+            end_at=datetime(2026, 1, 16, 11, tzinfo=UTC),
         ),
         privacy_mode="full_details",
     )
@@ -777,8 +777,8 @@ def test_dedupe_distinguishes_time_zones():
     same UTC instant shouldn't collapse — they're different events
     even if the wall-clock happens to look similar."""
     common = dict(
-        start_at=datetime(2026, 1, 15, 10, tzinfo=timezone.utc),
-        end_at=datetime(2026, 1, 15, 11, tzinfo=timezone.utc),
+        start_at=datetime(2026, 1, 15, 10, tzinfo=UTC),
+        end_at=datetime(2026, 1, 15, 11, tzinfo=UTC),
         ical_uid=None,  # force fingerprint path
         title="standup",
     )
@@ -836,9 +836,9 @@ def test_iosevent_ical_uid_and_time_zone_default_to_none():
     to the fingerprint path."""
     ev = IOSEventKitEvent.model_validate({
         "external_id": "ek-1",
-        "external_modified_at": datetime(2026, 1, 15, 10, tzinfo=timezone.utc),
-        "start_at": datetime(2026, 1, 15, 10, tzinfo=timezone.utc),
-        "end_at": datetime(2026, 1, 15, 11, tzinfo=timezone.utc),
+        "external_modified_at": datetime(2026, 1, 15, 10, tzinfo=UTC),
+        "start_at": datetime(2026, 1, 15, 10, tzinfo=UTC),
+        "end_at": datetime(2026, 1, 15, 11, tzinfo=UTC),
     })
     assert ev.ical_uid is None
     assert ev.time_zone is None
@@ -1081,8 +1081,8 @@ def test_llm_projector_consent_flip_changes_visibility_in_place():
     user can toggle the LLM-visibility bit without re-syncing /
     re-storing anything."""
     common = dict(
-        start_at=datetime(2026, 1, 15, 10, tzinfo=timezone.utc),
-        end_at=datetime(2026, 1, 15, 11, tzinfo=timezone.utc),
+        start_at=datetime(2026, 1, 15, 10, tzinfo=UTC),
+        end_at=datetime(2026, 1, 15, 11, tzinfo=UTC),
         all_day=False,
         title="Dr. Patel",
         location="Bozeman Health",
@@ -1103,8 +1103,8 @@ def test_llm_consent_off_is_invariant_to_storage_mode(storage_mode):
     """Regardless of how the data was stored, consent=False projects
     the busy-only-equivalent set. This is the floor."""
     out = project_event_for_llm(
-        start_at=datetime(2026, 1, 15, 10, tzinfo=timezone.utc),
-        end_at=datetime(2026, 1, 15, 11, tzinfo=timezone.utc),
+        start_at=datetime(2026, 1, 15, 10, tzinfo=UTC),
+        end_at=datetime(2026, 1, 15, 11, tzinfo=UTC),
         all_day=False,
         title="T", location="L", notes="N", attendees_count=1,
         privacy_mode_applied=storage_mode,
@@ -1178,7 +1178,7 @@ def test_calendar_source_out_count_defaults_are_zero():
         display_name="Test",
         privacy_mode="title_and_time",
         llm_full_details_consent=False,
-        connected_at=datetime(2026, 5, 20, tzinfo=timezone.utc),
+        connected_at=datetime(2026, 5, 20, tzinfo=UTC),
         disconnected_at=None,
     )
     assert s.visible_event_count == 0

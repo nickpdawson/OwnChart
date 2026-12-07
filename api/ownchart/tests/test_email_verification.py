@@ -13,13 +13,13 @@ from __future__ import annotations
 
 import time
 import uuid
+from datetime import UTC
 
 from fastapi.testclient import TestClient
 
 from ownchart.core import security
 from ownchart.core.app_config import AppConfig, AuthConfig, InstanceConfig
 from ownchart.routes import auth as auth_routes
-
 
 # ---------------------------------------------------------------------------
 # Fakes (mirror test_password_reset)
@@ -304,12 +304,12 @@ def test_register_with_invite_defers_membership_until_verified(app_fixture, monk
     # consumes the invite but does NOT create a membership. It records the
     # pending-accept debt; the membership is materialized only at verify time.
     import uuid as _uuid
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     from ownchart.models.invitation import Invitation
     from ownchart.models.membership import Membership
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     invite = Invitation(
         id=_uuid.uuid4(),
         invited_email="newbie@example.com",
@@ -364,13 +364,13 @@ def test_verify_email_materializes_pending_invite(app_fixture):
     # P0-4: verifying the mailbox materializes the deferred membership and
     # clears the pending marker so a repeat verify is a no-op.
     import uuid as _uuid
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     from ownchart.models.invitation import Invitation
     from ownchart.models.membership import Membership
 
     user = _user(email="pending@example.com", verified=False)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     invite = Invitation(
         id=_uuid.uuid4(),
         invited_email="pending@example.com",

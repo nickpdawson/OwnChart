@@ -34,13 +34,10 @@ from __future__ import annotations
 
 import inspect
 import uuid
-from typing import Callable
-from unittest.mock import patch
 
 import pytest
 
 from ownchart.tests.conftest import authed_client, denied_client
-
 
 # ---------------------------------------------------------------------------
 # HealthKit
@@ -84,7 +81,9 @@ def test_hk_sync_uses_require_role_caregiver():
     Reads (capabilities, cursors) stay on the device-token dep —
     they don't write record data."""
     import inspect
+
     from fastapi.params import Depends as DependsParam
+
     from ownchart.routes.healthkit_sync import sync_healthkit
 
     sig = inspect.signature(sync_healthkit)
@@ -152,6 +151,7 @@ def test_auto_export_config_403_on_denial(app_fixture):
 
 def test_auto_export_config_signature_includes_auth_context():
     from typing import get_type_hints
+
     from ownchart.core.auth_context import AuthContext
     from ownchart.routes.auto_export import get_push_config
     hints = get_type_hints(get_push_config)
@@ -315,6 +315,7 @@ def test_connectors_callback_does_not_depend_on_auth_context():
     would fall back to active record). It depends on the bare
     user dep and decodes the SIGNED state for the binding."""
     from typing import get_type_hints
+
     from ownchart.core.auth_context import AuthContext
     from ownchart.routes.connectors import oauth_callback
     hints = get_type_hints(oauth_callback)
@@ -432,6 +433,7 @@ def test_connectors_disconnect_403_insufficient_role_for_viewer(app_fixture):
 
 def test_connector_handler_signatures_include_auth_context():
     from typing import get_type_hints
+
     from ownchart.core.auth_context import AuthContext
     from ownchart.routes.connectors import (
         create_connector,
@@ -483,7 +485,7 @@ def test_oauth_state_round_trip_carries_person_record_id():
     """A signed state token decodes back to the same user_id +
     person_record_id. This is the contract start_connect/oauth_callback
     rely on."""
-    from ownchart.core.oauth_state import sign_oauth_state, decode_oauth_state
+    from ownchart.core.oauth_state import decode_oauth_state, sign_oauth_state
 
     user_id = uuid.uuid4()
     record_id = uuid.uuid4()
@@ -502,9 +504,9 @@ def test_oauth_state_round_trip_carries_person_record_id():
 def test_oauth_state_bad_signature_rejected():
     """Tampering with the state must raise OAuthStateError."""
     from ownchart.core.oauth_state import (
-        sign_oauth_state,
-        decode_oauth_state,
         OAuthStateError,
+        decode_oauth_state,
+        sign_oauth_state,
     )
 
     token = sign_oauth_state(

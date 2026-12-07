@@ -33,7 +33,7 @@ Two acceptance criteria from the M02 tracker §Slice 2:
 from __future__ import annotations
 
 import inspect
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 from fastapi import HTTPException
@@ -46,7 +46,6 @@ from ownchart.routes.healthkit_sync import (
     _format_workout_label,
     _sync_healthkit_inner,
 )
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -63,8 +62,8 @@ def _running_sample(
     bits they're varying."""
     return SyncSample(
         client_sample_key=key,
-        start_at=datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc),
-        end_at=datetime(2026, 1, 15, 10, 36, tzinfo=timezone.utc),
+        start_at=datetime(2026, 1, 15, 10, 0, tzinfo=UTC),
+        end_at=datetime(2026, 1, 15, 10, 36, tzinfo=UTC),
         workout_activity_type="running",
         workout_activity_type_raw=37,
         duration_s=2160.0,
@@ -340,8 +339,8 @@ def test_sync_sample_accepts_non_workout_payload_unchanged():
     still validates — the optional workout fields default None."""
     s = SyncSample(
         client_sample_key="agg-steps-2026-01-15",
-        start_at=datetime(2026, 1, 15, 0, 0, tzinfo=timezone.utc),
-        end_at=datetime(2026, 1, 15, 23, 59, 59, tzinfo=timezone.utc),
+        start_at=datetime(2026, 1, 15, 0, 0, tzinfo=UTC),
+        end_at=datetime(2026, 1, 15, 23, 59, 59, tzinfo=UTC),
         value=8421.0,
         source_name="Apple Watch",
         source_bundle_id="com.apple.health",

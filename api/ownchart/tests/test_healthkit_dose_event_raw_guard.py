@@ -41,7 +41,6 @@ from ownchart.ingest.healthkit import (
     is_medication_dose_event_identifier,
 )
 
-
 # ---------------------------------------------------------------------------
 # 1. is_medication_dose_event_identifier — robustness
 # ---------------------------------------------------------------------------

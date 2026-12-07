@@ -29,21 +29,20 @@ from __future__ import annotations
 
 import base64
 import uuid
-from datetime import UTC, datetime, timezone
-from typing import Annotated, Literal
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import and_, any_, case, func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.sql.dml import Update
-from sqlalchemy.sql.selectable import Exists
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from typing import Any
+from sqlalchemy.sql.dml import Update
+from sqlalchemy.sql.selectable import Exists
 
 from ..canonical.equivalence import daily_metric_key
-from ..core.auth_context import AuthContext, get_auth_context, require_role
+from ..core.auth_context import AuthContext, require_role
 from ..core.config import get_settings
 from ..core.db import get_session
 from ..core.device_auth import get_user_from_device_token_or_session
@@ -199,7 +198,7 @@ def _decode_anchor(blob: str | None) -> bytes | None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="anchor_blob is not valid base64",
-        )
+        ) from None
 
 
 def _encode_anchor(blob: bytes | None) -> str | None:
@@ -233,7 +232,7 @@ async def _upsert_source_for_day(
     insert fails because another concurrent batch already created the
     same day-source, swallow the IntegrityError and re-select.
     """
-    day_start = day.astimezone(timezone.utc).replace(
+    day_start = day.astimezone(UTC).replace(
         hour=0, minute=0, second=0, microsecond=0
     )
     label = f"native-healthkit-{day_start.date().isoformat()}"
@@ -271,7 +270,7 @@ async def _upsert_source_for_day(
                 storage_uri="memory://native-healthkit",
                 hash=f"native-healthkit-{day_start.isoformat()}",
                 mime_type="application/json",
-                acquired_at=datetime.now(timezone.utc),
+                acquired_at=datetime.now(UTC),
                 source_system="HealthKit",
                 source_label=label,
                 raw_metadata={
@@ -348,7 +347,7 @@ async def sync_healthkit(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=detail,
-        )
+        ) from exc
 
 
 def _format_workout_label(
@@ -441,7 +440,7 @@ def _build_workout_fact_payload(
                 f"{sample.client_sample_key!r} failed BE-3 validation: "
                 f"{e.errors()[0].get('msg', str(e))}"
             ),
-        )
+        ) from e
     coded, raw_meta = workout_sample_to_fact_shape(hk, sync_mode=sync_mode)
     label = _format_workout_label(coded, raw_meta)
     return label, coded, raw_meta
@@ -552,7 +551,7 @@ async def _sync_healthkit_inner(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(e),
-        )
+        ) from e
 
     device_token_id: uuid.UUID | None = getattr(
         request.state, "device_token_id", None
@@ -647,7 +646,7 @@ async def _sync_healthkit_inner(
     # SourceDocument. Most batches will be one day or close to it.
     samples_by_day: dict[str, list[SyncSample]] = {}
     for s in body.samples:
-        day_key = s.start_at.astimezone(timezone.utc).date().isoformat()
+        day_key = s.start_at.astimezone(UTC).date().isoformat()
         samples_by_day.setdefault(day_key, []).append(s)
 
     source_doc_by_day: dict[str, SourceDocument] = {}

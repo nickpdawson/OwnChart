@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -80,7 +80,7 @@ async def triage_provider_patterns(
     so triage results live on the active record only. Defaults to
     None for legacy in-process callers.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     job = SensemakingJob(
         user_id=user.id,
         person_record_id=person_record_id,
@@ -167,7 +167,7 @@ async def triage_provider_patterns(
         created += 1
 
     job.status = "completed"
-    job.completed_at = datetime.now(timezone.utc)
+    job.completed_at = datetime.now(UTC)
     db.add(AuditEvent(
         user_id=user.id,
         person_record_id=person_record_id,

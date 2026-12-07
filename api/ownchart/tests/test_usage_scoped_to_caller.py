@@ -18,7 +18,7 @@ perimeter suite).
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 from ownchart.routes.llm_providers import get_usage
@@ -52,7 +52,7 @@ class _CapturingSession:
 def _run_row(*, model="claude-haiku-4-5", cost=0.80):
     return SimpleNamespace(
         id=uuid.uuid4(),
-        created_at=datetime(2026, 7, 10, 12, 0, tzinfo=timezone.utc),
+        created_at=datetime(2026, 7, 10, 12, 0, tzinfo=UTC),
         provider="anthropic",
         model=model,
         purpose="ask_query",

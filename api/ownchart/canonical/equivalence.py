@@ -24,8 +24,7 @@ lands the key shape extends to `user-{uid}|...`.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
-
+from datetime import UTC, date, datetime
 
 # ---------------------------------------------------------------------------
 # Auto Export name → canonical HK identifier
@@ -79,7 +78,7 @@ def _local_date(dt: datetime) -> date:
     sample at 23:30 PT (06:30 UTC next day) lands consistently across
     sources — the cost is users in deep negative offsets get one
     bucket-shift edge case at midnight, acceptable for V1."""
-    return dt.astimezone(timezone.utc).date()
+    return dt.astimezone(UTC).date()
 
 
 def daily_metric_key(hk_identifier: str, when: datetime) -> str | None:

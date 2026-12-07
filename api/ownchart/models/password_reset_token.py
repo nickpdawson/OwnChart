@@ -19,7 +19,7 @@ returns 200 and only creates a row when the email maps to a real user.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import DateTime, ForeignKey, String
 from sqlalchemy.dialects.postgresql import UUID
@@ -60,4 +60,4 @@ class PasswordResetToken(Base):
     def is_active(self) -> bool:
         if self.consumed_at is not None:
             return False
-        return self.expires_at > datetime.now(timezone.utc)
+        return self.expires_at > datetime.now(UTC)

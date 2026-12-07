@@ -40,10 +40,10 @@ Failure modes:
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from ..core.crypto import decrypt_str, encrypt
@@ -56,8 +56,8 @@ from ..ingest.calendar_eventkit import (
 )
 from ..ingest.google_calendar import (
     GoogleAuthError,
-    granted_scope_is_read_only,
     google_event_to_wire,
+    granted_scope_is_read_only,
     list_events,
     refresh_access_token,
 )
@@ -130,7 +130,7 @@ async def sync_google_calendar_source(
     needs_refresh = (
         not access_token
         or access_expires_at is None
-        or access_expires_at <= datetime.now(timezone.utc) + timedelta(seconds=60)
+        or access_expires_at <= datetime.now(UTC) + timedelta(seconds=60)
     )
     if needs_refresh:
         try:
@@ -144,7 +144,7 @@ async def sync_google_calendar_source(
                     .values(
                         status=new_status,
                         last_error=safe_error_summary(e, code="refresh_failed"),
-                        updated_at=datetime.now(timezone.utc),
+                        updated_at=datetime.now(UTC),
                     )
                 )
                 await db.commit()
@@ -162,13 +162,13 @@ async def sync_google_calendar_source(
                     .values(
                         status="error",
                         last_error="refresh_returned_write_scope",
-                        updated_at=datetime.now(timezone.utc),
+                        updated_at=datetime.now(UTC),
                     )
                 )
                 await db.commit()
             return {"error": "refresh_returned_write_scope"}
         access_token = tok["access_token"]
-        new_expires_at = datetime.now(timezone.utc) + timedelta(
+        new_expires_at = datetime.now(UTC) + timedelta(
             seconds=int(tok.get("expires_in") or 3600),
         )
         async with SessionLocal() as db:
@@ -178,13 +178,13 @@ async def sync_google_calendar_source(
                 .values(
                     access_token_enc=encrypt(access_token),
                     access_token_expires_at=new_expires_at,
-                    updated_at=datetime.now(timezone.utc),
+                    updated_at=datetime.now(UTC),
                 )
             )
             await db.commit()
 
     # Compute the time window.
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     back = _HISTORY_DELTAS.get(history_window_back) or timedelta(days=365 * 10)
     time_min = now - back
     time_max = now + _FORWARD_WINDOW
@@ -203,7 +203,7 @@ async def sync_google_calendar_source(
                 .where(CalendarOAuthCredential.id == cred.id)
                 .values(
                     last_error=safe_error_summary(e, code="list_events_failed"),
-                    updated_at=datetime.now(timezone.utc),
+                    updated_at=datetime.now(UTC),
                 )
             )
             await db.commit()
@@ -216,7 +216,7 @@ async def sync_google_calendar_source(
     # Upsert via the same redactor the iOS path uses.
     accepted = 0
     tombstoned_count = 0
-    upsert_now = datetime.now(timezone.utc)
+    upsert_now = datetime.now(UTC)
     async with SessionLocal() as db:
         for raw_ev in events:
             wire = google_event_to_wire(raw_ev)
@@ -225,8 +225,10 @@ async def sync_google_calendar_source(
             # Validate via Pydantic; same wire model the iOS adapter uses.
             try:
                 model = IOSEventKitEvent.model_validate(wire)
-            except Exception:  # noqa: BLE001
-                continue  # skip events that fail validation
+            except Exception as e:  # noqa: BLE001
+                # Skip events that fail validation.
+                log.debug("google_event_invalid", error_type=type(e).__name__)
+                continue
             redacted = redact_event_for_storage(
                 model.model_dump(),
                 privacy_mode=privacy_mode,

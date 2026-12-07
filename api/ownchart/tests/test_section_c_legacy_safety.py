@@ -31,14 +31,12 @@ from __future__ import annotations
 
 import inspect
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
-from ownchart.routes import connectors as connectors_route
 from ownchart.routes import discover as discover_route
 from ownchart.routes import home_ai as home_ai_route
 from ownchart.routes.connectors import _date_for
-
 
 _MIGRATION_PATH = (
     Path(__file__).resolve().parents[2]
@@ -136,7 +134,7 @@ def test_new_fhir_condition_with_onset_still_stamps_explicit():
         "onsetDateTime": "2014-03-15T00:00:00Z",
     }
     d, _, prov = _date_for(res)
-    assert d == datetime(2014, 3, 15, tzinfo=timezone.utc)
+    assert d == datetime(2014, 3, 15, tzinfo=UTC)
     assert prov == "explicit"
 
 
@@ -146,7 +144,7 @@ def test_new_fhir_procedure_with_performedDateTime_still_stamps_explicit():
         "performedDateTime": "2014-04-01T08:30:00Z",
     }
     d, _, prov = _date_for(res)
-    assert d == datetime(2014, 4, 1, 8, 30, tzinfo=timezone.utc)
+    assert d == datetime(2014, 4, 1, 8, 30, tzinfo=UTC)
     assert prov == "explicit"
 
 

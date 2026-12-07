@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import or_, select
@@ -307,12 +307,14 @@ def _parse_absolute_date(natural_language: str, *, now: datetime) -> datetime | 
             year = int(m.group(9))
             if year < 100:
                 year += 2000
-        return datetime(year, month, day, tzinfo=timezone.utc)
+        return datetime(year, month, day, tzinfo=UTC)
     except (ValueError, KeyError):
         return None
 
 
-def _parse_relative_window(natural_language: str, *, now: datetime) -> tuple[datetime, datetime] | None:
+def _parse_relative_window(
+    natural_language: str, *, now: datetime
+) -> tuple[datetime, datetime] | None:
     """If the question contains a relative date reference OR an explicit
     calendar date, return a (start, end) UTC window. Otherwise None."""
     abs_date = _parse_absolute_date(natural_language, now=now)
@@ -621,7 +623,7 @@ async def resolve_anchor(
     visitor saved, resolves to nothing.
     """
     person_record_id = _require_record(person_record_id)
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
 
     if fact_id is not None:
         f = await _load_fact(db, fact_id, person_record_id=person_record_id)
@@ -1200,7 +1202,7 @@ async def plan_episode_intelligence(
     Events to seeded ones plus this visitor's own.
     """
     person_record_id = _require_record(person_record_id)
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     anchor = await resolve_anchor(
         db, person_record_id=person_record_id, user_id=user_id,
         demo_session_id=demo_session_id, fact_id=fact_id,

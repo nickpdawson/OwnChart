@@ -66,7 +66,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-
 # ---------------------------------------------------------------------------
 # Wire shape (Pydantic — what iOS posts)
 

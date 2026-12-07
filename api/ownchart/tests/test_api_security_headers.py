@@ -9,8 +9,6 @@ probes are left alone.
 
 from __future__ import annotations
 
-from ownchart.tests.conftest import client  # noqa: F401  (pytest fixture)
-
 
 def test_api_error_response_carries_security_headers(client):
     # A validation error still flows out through the header middleware.

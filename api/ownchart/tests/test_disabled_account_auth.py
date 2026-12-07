@@ -32,7 +32,6 @@ from ownchart.core.security import hash_password, sign_session
 from ownchart.models.device_token import DeviceToken
 from ownchart.models.user import User
 
-
 # ---------------------------------------------------------------------------
 # Fakes
 

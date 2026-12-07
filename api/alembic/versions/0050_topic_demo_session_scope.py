@@ -21,8 +21,9 @@ before this migration.
 from __future__ import annotations
 
 import sqlalchemy as sa
-from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB
+
+from alembic import op
 
 revision = "0050_topic_demo_session_scope"
 down_revision = "0049_user_session_token_version"

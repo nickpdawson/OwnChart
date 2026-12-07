@@ -14,8 +14,10 @@ registered with the EHR vendor (e.g. on file with Epic at fhir.epic.com).
 from __future__ import annotations
 
 import json
+import os
+import re
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse
@@ -35,11 +37,9 @@ from ..core.oauth_state import (
     decode_oauth_state,
     sign_oauth_state,
 )
-import os
-import re
-
 from ..ingest import fhir as fhir_ingest
-from ..ingest import fhir_attachments, pdf as pdf_ingest, provider_directory, storage
+from ..ingest import fhir_attachments, provider_directory, storage
+from ..ingest import pdf as pdf_ingest
 from ..ingest.fact_classifier import review_state_for_fhir
 from ..models.evidence_anchor import EvidenceAnchor
 from ..models.extracted_fact import ExtractedFact
@@ -361,7 +361,9 @@ async def list_connectors(
                         "id": str(link.id),
                         "status": link.status,
                         "expires_at": link.expires_at.isoformat() if link.expires_at else None,
-                        "last_synced_at": link.last_synced_at.isoformat() if link.last_synced_at else None,
+                        "last_synced_at": link.last_synced_at.isoformat()
+                        if link.last_synced_at
+                        else None,
                         "last_error": link.last_error,
                         "has_refresh_token": bool(link.refresh_token_enc),
                         "patient_display_name": link.patient_display_name,
@@ -432,9 +434,13 @@ async def create_connector(
     """Materialize a directory hit (or a manually-typed entry) into a
     provider_connectors row this user can then Connect to."""
     if not body.name.strip() or not body.fhir_base.strip():
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="name and fhir_base required")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="name and fhir_base required"
+        )
     if not body.fhir_base.startswith(("https://", "http://")):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="fhir_base must be an absolute URL")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="fhir_base must be an absolute URL"
+        )
     slug = _slugify(body.name)
     existing = (await db.execute(
         select(ProviderConnector).where(ProviderConnector.slug == slug)
@@ -568,11 +574,16 @@ async def start_connect(
         select(ProviderConnector).where(ProviderConnector.slug == slug)
     )).scalar_one_or_none()
     if c is None or not c.enabled:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown or disabled connector")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Unknown or disabled connector"
+        )
     if not c.client_id:
         raise HTTPException(
             status_code=status.HTTP_412_PRECONDITION_FAILED,
-            detail=f"{c.name} has no client_id configured. Register OwnChart with the EHR and set client_id.",
+            detail=(
+                f"{c.name} has no client_id configured. "
+                "Register OwnChart with the EHR and set client_id."
+            ),
         )
 
     # Discover authorize/token endpoints if we don't already have them cached.
@@ -610,7 +621,7 @@ async def start_connect(
         connector_id=c.id,
         pkce_verifier=verifier,
         redirect_back_to="/connectors",
-        expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+        expires_at=datetime.now(UTC) + timedelta(minutes=10),
     )
     db.add(sess)
     await db.commit()
@@ -709,7 +720,9 @@ async def oauth_callback(
     if sess is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown state")
     if sess.user_id != user.id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="State does not match session user")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="State does not match session user"
+        )
     # Defense-in-depth: the DB row's person_record_id must match
     # what was signed. If they differ, someone tampered with the DB
     # or replayed an old state — refuse.
@@ -721,14 +734,18 @@ async def oauth_callback(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="State record binding does not match session",
         )
-    if sess.expires_at < datetime.now(timezone.utc):
+    if sess.expires_at < datetime.now(UTC):
         await db.delete(sess)
         await db.commit()
-        raise HTTPException(status_code=status.HTTP_410_GONE, detail="State expired; restart connect flow")
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE, detail="State expired; restart connect flow"
+        )
 
     connector = await db.get(ProviderConnector, sess.connector_id)
     if connector is None or not connector.token_endpoint or not connector.client_id:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Connector misconfigured")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Connector misconfigured"
+        )
 
     # The destination record for the new ProviderConnection. Comes
     # from the SIGNED state, not the request.
@@ -778,7 +795,7 @@ async def oauth_callback(
         )
 
     expires_at = (
-        datetime.now(timezone.utc) + timedelta(seconds=tok.expires_in)
+        datetime.now(UTC) + timedelta(seconds=tok.expires_in)
         if tok.expires_in
         else None
     )
@@ -926,7 +943,12 @@ def _label_for(resource: dict) -> str:
             if disp:
                 return disp[:512]
 
-    elif rt in {"MedicationRequest", "MedicationDispense", "MedicationStatement", "MedicationAdministration"}:
+    elif rt in {
+        "MedicationRequest",
+        "MedicationDispense",
+        "MedicationStatement",
+        "MedicationAdministration",
+    }:
         disp = _coding_display(resource.get("medicationCodeableConcept"))
         if disp:
             return disp[:512]
@@ -1115,7 +1137,9 @@ def _classify_condition_lifecycle(
 _ENCOUNTER_REF_RE = re.compile(r"^Encounter/(.+)$")
 
 
-def _build_encounter_date_index(snap_fhir: dict[str, list[dict]]) -> dict[str, tuple[datetime, str]]:
+def _build_encounter_date_index(
+    snap_fhir: dict[str, list[dict]],
+) -> dict[str, tuple[datetime, str]]:
     """Map encounter id → its earliest dated period start (or end fallback).
 
     Used so resources that reference an Encounter but lack their own date
@@ -1207,14 +1231,18 @@ async def sync_connection(
     dest_record_id = conn.person_record_id or ctx.active_record_id
     connector = await db.get(ProviderConnector, conn.connector_id)
     if connector is None:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Connector missing")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Connector missing"
+        )
 
     access_token = decrypt_str(conn.access_token_enc)
     if not access_token:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No access token; reconnect")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="No access token; reconnect"
+        )
 
     # Refresh if expired (or close to it).
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if conn.expires_at and conn.expires_at <= now + timedelta(seconds=30):
         refresh_token = decrypt_str(conn.refresh_token_enc)
         if not (refresh_token and connector.token_endpoint and connector.client_id):
@@ -1250,7 +1278,7 @@ async def sync_connection(
             if tok.refresh_token:
                 conn.refresh_token_enc = encrypt(tok.refresh_token)
             conn.expires_at = (
-                datetime.now(timezone.utc) + timedelta(seconds=tok.expires_in)
+                datetime.now(UTC) + timedelta(seconds=tok.expires_in)
                 if tok.expires_in
                 else None
             )
@@ -1273,7 +1301,10 @@ async def sync_connection(
     if not conn.patient_fhir_id:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="No patient context on this connection. Re-connect to obtain launch/patient scope.",
+            detail=(
+                "No patient context on this connection. "
+                "Re-connect to obtain launch/patient scope."
+            ),
         )
 
     try:
@@ -1332,11 +1363,11 @@ async def sync_connection(
         owner_user_id=user.id,
         person_record_id=dest_record_id,
         source_type="fhir_bundle",
-        original_filename=f"{connector.slug}-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}.json",
+        original_filename=f"{connector.slug}-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}.json",
         storage_uri=blob.storage_uri,
         hash=f"sha256:{blob.sha256}",
         mime_type="application/fhir+json",
-        acquired_at=datetime.now(timezone.utc),
+        acquired_at=datetime.now(UTC),
         source_system=f"{connector.ehr_vendor or 'fhir'}:{connector.slug}",
         source_label=connector.name,
         raw_metadata={
@@ -1467,11 +1498,17 @@ async def sync_connection(
             owner_user_id=user.id,
             person_record_id=dest_record_id,
             source_type=fhir_attachments.derive_source_type(att.mime),
-            original_filename=(att.ref.title or f"{att.ref.source_resource_type}-{att.ref.source_resource_id}-{att.ref.content_index}")[:512],
+            original_filename=(
+                att.ref.title
+                or (
+                    f"{att.ref.source_resource_type}-{att.ref.source_resource_id}"
+                    f"-{att.ref.content_index}"
+                )
+            )[:512],
             storage_uri=att_blob.storage_uri,
             hash=f"sha256:{att_blob.sha256}",
             mime_type=att.mime,
-            acquired_at=datetime.now(timezone.utc),
+            acquired_at=datetime.now(UTC),
             source_system=f"{connector.ehr_vendor or 'fhir'}:{connector.slug}",
             source_label=connector.name,
             raw_metadata=meta,
@@ -1516,13 +1553,16 @@ async def sync_connection(
             source_document_id=src.id,
             person_record_id=dest_record_id,
             anchor_type="fhir_attachment",
-            section_path=f"{att.ref.source_resource_type}/{att.ref.source_resource_id}/content/{att.ref.content_index} → SourceDocument/{att_src.id}",
+            section_path=(
+                f"{att.ref.source_resource_type}/{att.ref.source_resource_id}"
+                f"/content/{att.ref.content_index} → SourceDocument/{att_src.id}"
+            ),
             text_excerpt=(att.plaintext or "")[:2000] or None,
         )
         db.add(anchor)
         attachment_count += 1
 
-    conn.last_synced_at = datetime.now(timezone.utc)
+    conn.last_synced_at = datetime.now(UTC)
     conn.cached_resource_counts = {**snap.counts, "_attachments": attachment_count}
     # A sync that reached here fetched real data: clear any earlier
     # "error" state so the UI stops showing a stale failure.
@@ -1585,6 +1625,7 @@ async def disconnect(
 # or ccda_xml attachment lands. Opens a fresh SessionLocal because the
 # request's session closes when the response is sent.
 
+
 async def _extract_clinical_note_in_background(
     *,
     source_id: uuid.UUID,
@@ -1597,7 +1638,8 @@ async def _extract_clinical_note_in_background(
     feed records the failure for the inbox. The UI can then offer a
     Retry button on the affected source.
     """
-    from datetime import datetime as _dt, timezone as _tz
+    from datetime import datetime as _dt
+
     from ..core.db import SessionLocal
     from ..extract.clinical_note import extract_clinical_note
     from ..models.audit_event import AuditEvent
@@ -1640,7 +1682,7 @@ async def _extract_clinical_note_in_background(
                 rm = dict(src2.raw_metadata or {})
                 rm["extraction_status"] = "failed"
                 rm["extraction_error"] = error_msg[:1000]
-                rm["extraction_failed_at"] = _dt.now(_tz.utc).isoformat()
+                rm["extraction_failed_at"] = _dt.now(UTC).isoformat()
                 src2.raw_metadata = rm
                 db.add(AuditEvent(
                     user_id=user_id,

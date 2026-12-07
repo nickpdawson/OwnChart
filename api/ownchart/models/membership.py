@@ -29,7 +29,6 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import Base, new_uuid
 
-
 # Canonical role enum. Schema-side CHECK enforces the same set.
 # Order matters for `require_role()` — earlier == lower privilege.
 MEMBERSHIP_ROLES: tuple[str, ...] = ("viewer", "caregiver", "owner")

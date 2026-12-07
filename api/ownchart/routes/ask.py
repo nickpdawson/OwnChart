@@ -12,16 +12,14 @@ rejected if it contains nothing else.
 
 from __future__ import annotations
 
-import uuid
-from typing import Any
-
 import re
+import uuid
+from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from datetime import datetime, timezone
 
 from ..core.auth_context import AuthContext, get_auth_context
 from ..core.consent import require_phi_consent
@@ -324,7 +322,7 @@ async def ask(
     # from chat-originated ones via this field.
     conv_id_out: str | None = None
     if answer_text:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         title = (body.question.strip().splitlines()[0] or "Ask")[:200]
         conv = Conversation(
             user_id=user.id,

@@ -35,7 +35,7 @@ and the route's normalization wiring.
 from __future__ import annotations
 
 import inspect
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -47,7 +47,6 @@ from ownchart.ingest.healthkit import (
     registry_for_capabilities,
 )
 from ownchart.routes.healthkit_sync import SyncRequest, SyncSample
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -93,8 +92,8 @@ def _two_same_day_dose_samples() -> tuple[SyncSample, SyncSample]:
     Each one is a (local-day, medication) tuple per the iOS contract
     in cb9c1f7. Both must validate and be carried separately by
     SyncRequest — no collapse, no overwrite."""
-    day_start = datetime(2026, 6, 18, 0, 0, tzinfo=timezone.utc)
-    day_end = datetime(2026, 6, 18, 23, 59, tzinfo=timezone.utc)
+    day_start = datetime(2026, 6, 18, 0, 0, tzinfo=UTC)
+    day_end = datetime(2026, 6, 18, 23, 59, tzinfo=UTC)
     a = _dose_sample(
         client_sample_key="dose-2026-06-18-metformin",
         medication_display_key="med:metformin:500mg:tablet",
@@ -172,8 +171,8 @@ def test_event_time_preserved_verbatim():
     being collapsed to noon-of-the-day or recomputed. PM directive:
     'Preserve Apple provenance and event time.'"""
     a, b = _two_same_day_dose_samples()
-    assert a.start_at == datetime(2026, 6, 18, 0, 0, tzinfo=timezone.utc)
-    assert a.end_at == datetime(2026, 6, 18, 23, 59, tzinfo=timezone.utc)
+    assert a.start_at == datetime(2026, 6, 18, 0, 0, tzinfo=UTC)
+    assert a.end_at == datetime(2026, 6, 18, 23, 59, tzinfo=UTC)
     assert b.start_at == a.start_at  # same local day
     assert b.end_at == a.end_at
     # Two separate samples; the timestamps are equal but the medication
@@ -239,8 +238,8 @@ def test_non_negative_count_constraint_enforced_by_schema():
             dose_count=-1,
             scheduled_count=0,
             as_needed_count=0,
-            start_at=datetime(2026, 6, 18, 0, 0, tzinfo=timezone.utc),
-            end_at=datetime(2026, 6, 18, 23, 59, tzinfo=timezone.utc),
+            start_at=datetime(2026, 6, 18, 0, 0, tzinfo=UTC),
+            end_at=datetime(2026, 6, 18, 23, 59, tzinfo=UTC),
         )
 
 

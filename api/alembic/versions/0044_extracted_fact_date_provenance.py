@@ -70,6 +70,7 @@ Without the index, that's a per-record seq scan.
 from __future__ import annotations
 
 import sqlalchemy as sa
+
 from alembic import op
 
 revision = "0044_extracted_fact_date_provenance"

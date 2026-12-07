@@ -17,8 +17,9 @@ evidence along with the subject it describes.
 from __future__ import annotations
 
 import sqlalchemy as sa
-from alembic import op
 from sqlalchemy.dialects import postgresql
+
+from alembic import op
 
 revision = "0052_agreement_acceptances"
 down_revision = "0051_password_reset_and_email_verification"

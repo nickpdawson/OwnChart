@@ -41,7 +41,7 @@ class PromptError(RuntimeError):
     pass
 
 
-SHARED_CONTRACT_TOKEN = "{{shared_contract}}"
+SHARED_CONTRACT_TOKEN = "{{shared_contract}}"  # noqa: S105 - template placeholder
 
 # Templates fence untrusted text with `<<<EVIDENCE ...>>>` / `<<<END
 # EVIDENCE>>>` style markers or a bare `---` line before and after. A

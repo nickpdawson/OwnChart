@@ -29,9 +29,8 @@ data exclusion) follows once a real DB fixture lands.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 from fastapi import HTTPException, status
@@ -101,8 +100,8 @@ def _synthetic_record(
         display_name=display_name,
         is_self=True,
         created_by_user_id=created_by_user_id or uuid.uuid4(),
-        created_at=datetime.now(timezone.utc),
-        updated_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
     )
 
 

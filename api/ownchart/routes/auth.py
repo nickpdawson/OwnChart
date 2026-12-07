@@ -1,6 +1,6 @@
 import hashlib
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
@@ -268,7 +268,7 @@ async def _bootstrap_self_record(
     needed because the FK constraint requires the record row
     first.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     record = PersonRecord(
         display_name="Me",
         is_self=True,
@@ -514,7 +514,7 @@ async def _consume_invite(
             break
 
     verdict = _classify_invite_for_accept(
-        invite, invitee_email, now=datetime.now(timezone.utc),
+        invite, invitee_email, now=datetime.now(UTC),
     )
     if verdict == "ok":
         return invite  # type: ignore[return-value]
@@ -645,7 +645,7 @@ async def register(
     # The first user (bootstrap) is always auto-verified, mirroring how the
     # invite token is ignored on that path.
     verification_required = not is_first_user and verification_is_required(cfg)
-    now_reg = datetime.now(timezone.utc)
+    now_reg = datetime.now(UTC)
 
     user = User(
         email=email_normalized,
@@ -662,7 +662,7 @@ async def register(
             db, user, granted_via="first_owner",
         )
     elif invite is not None:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if verification_required:
             # P0-4 mailbox-ownership gate: the invitee has NOT proven they own
             # the invited mailbox yet. Consume the invite (stamp accepted so it

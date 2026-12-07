@@ -91,6 +91,8 @@ def test_category_mix_includes_required_buckets(anchor, ids):
     categories = {e.raw_metadata["category"] for e in events}
     # Nick's brief: work, travel, vacations, life events.
     assert "work" in categories
-    assert any(c.startswith("travel") or c in ("travel", "work-travel", "life-travel") for c in categories)
+    assert any(
+        c.startswith("travel") or c in ("travel", "work-travel", "life-travel") for c in categories
+    )
     assert "holiday" in categories  # winter holiday / Thanksgiving block
     assert "life" in categories

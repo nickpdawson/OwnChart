@@ -18,7 +18,6 @@ PM resolutions baked in:
 from __future__ import annotations
 
 import uuid
-from types import SimpleNamespace
 
 from ownchart.core.auth_context import (
     HEADER_PERSON_RECORD,

@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import inspect
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -33,7 +33,6 @@ from ownchart.retrieval.calendar_life_context import (
     format_calendar_context_block,
     history_window_back_to_delta,
 )
-
 
 # ---------------------------------------------------------------------------
 # 1. History window enum
@@ -78,8 +77,8 @@ def test_projector_floor_when_consent_false_under_each_storage_mode():
     """Regardless of how the event was stored, consent=False projects
     only start/end/all_day. This is the Ask floor."""
     common = dict(
-        start_at=datetime(2026, 5, 1, 9, tzinfo=timezone.utc),
-        end_at=datetime(2026, 5, 1, 10, tzinfo=timezone.utc),
+        start_at=datetime(2026, 5, 1, 9, tzinfo=UTC),
+        end_at=datetime(2026, 5, 1, 10, tzinfo=UTC),
         all_day=False,
         title="Dr. Patel",
         location="Bozeman Health",
@@ -95,8 +94,8 @@ def test_projector_floor_when_consent_false_under_each_storage_mode():
 
 def test_projector_consent_true_full_details_exposes_everything():
     proj = project_event_for_llm(
-        start_at=datetime(2026, 5, 1, 9, tzinfo=timezone.utc),
-        end_at=datetime(2026, 5, 1, 10, tzinfo=timezone.utc),
+        start_at=datetime(2026, 5, 1, 9, tzinfo=UTC),
+        end_at=datetime(2026, 5, 1, 10, tzinfo=UTC),
         all_day=False,
         title="Dr. Patel",
         location="Bozeman Health",
@@ -113,8 +112,8 @@ def test_projector_consent_true_full_details_exposes_everything():
 
 def test_projector_consent_true_title_and_time_strips_location_notes():
     proj = project_event_for_llm(
-        start_at=datetime(2026, 5, 1, 9, tzinfo=timezone.utc),
-        end_at=datetime(2026, 5, 1, 10, tzinfo=timezone.utc),
+        start_at=datetime(2026, 5, 1, 9, tzinfo=UTC),
+        end_at=datetime(2026, 5, 1, 10, tzinfo=UTC),
         all_day=False,
         title="Dr. Patel",
         location="(stored but mode-stripped)",
@@ -137,8 +136,8 @@ def test_format_calendar_context_block_renders_projected_fields_only():
     items = [
         {
             "event": {
-                "start_at": datetime(2026, 5, 1, 9, tzinfo=timezone.utc),
-                "end_at": datetime(2026, 5, 1, 10, tzinfo=timezone.utc),
+                "start_at": datetime(2026, 5, 1, 9, tzinfo=UTC),
+                "end_at": datetime(2026, 5, 1, 10, tzinfo=UTC),
                 "all_day": False,
                 # consent=true + full_details → title + location present
                 "title": "Dr. Patel",
@@ -162,8 +161,8 @@ def test_format_calendar_context_block_busy_only_floor_no_title_or_location():
     items = [
         {
             "event": {
-                "start_at": datetime(2026, 5, 1, 9, tzinfo=timezone.utc),
-                "end_at": datetime(2026, 5, 1, 10, tzinfo=timezone.utc),
+                "start_at": datetime(2026, 5, 1, 9, tzinfo=UTC),
+                "end_at": datetime(2026, 5, 1, 10, tzinfo=UTC),
                 "all_day": False,
                 # No title / location / notes — that's the floor.
             },
@@ -187,8 +186,8 @@ def test_format_calendar_context_block_all_day_event():
     items = [
         {
             "event": {
-                "start_at": datetime(2026, 7, 4, 0, tzinfo=timezone.utc),
-                "end_at": datetime(2026, 7, 5, 0, tzinfo=timezone.utc),
+                "start_at": datetime(2026, 7, 4, 0, tzinfo=UTC),
+                "end_at": datetime(2026, 7, 5, 0, tzinfo=UTC),
                 "all_day": True,
                 "title": "Vacation",
             },
@@ -284,14 +283,14 @@ def test_calendar_source_out_advertises_history_window_back():
 
 
 def test_two_year_old_event_outside_90d_window():
-    now = datetime(2026, 5, 21, tzinfo=timezone.utc)
+    now = datetime(2026, 5, 21, tzinfo=UTC)
     old = now - timedelta(days=730)
     floor = now - history_window_back_to_delta("90d")
     assert old < floor, "2-year-old event should be older than 90d floor"
 
 
 def test_two_year_old_event_inside_3y_window():
-    now = datetime(2026, 5, 21, tzinfo=timezone.utc)
+    now = datetime(2026, 5, 21, tzinfo=UTC)
     old = now - timedelta(days=730)
     floor = now - history_window_back_to_delta("3y")
     assert old >= floor, "2-year-old event should be inside 3y floor"
@@ -310,6 +309,7 @@ def test_fetch_helper_derives_source_consent_from_db_column_not_constant():
     constant. A refactor that hardcodes ``source_consent=True`` (or
     True via Boolean default) defeats the LLM exposure floor."""
     import inspect
+
     from ownchart.retrieval import calendar_life_context as mod
     src = inspect.getsource(mod.fetch_calendar_life_context)
 
@@ -338,6 +338,7 @@ def test_fetch_helper_signature_has_no_source_consent_override():
     that kwarg, so the only way to control consent is via the
     CalendarSource row itself."""
     import inspect
+
     from ownchart.retrieval.calendar_life_context import (
         fetch_calendar_life_context,
     )
@@ -355,6 +356,7 @@ def test_ask_route_does_not_override_source_consent():
     form. If a future patch adds it (perhaps for debugging) the
     projector floor becomes overridable per-Ask-request."""
     import inspect
+
     from ownchart.routes.ask import ask as ask_handler
     src = inspect.getsource(ask_handler)
     # Isolate the fetch_calendar_life_context call site.
@@ -374,6 +376,7 @@ def test_projector_floor_is_the_only_consent_gate():
     leaks fields before the consent check) would defeat the
     floor. Pin the order via static-source inspection."""
     import inspect
+
     from ownchart.ingest.calendar_eventkit import project_event_for_llm
     src = inspect.getsource(project_event_for_llm)
     # The base = {...} dict must come first, then the consent check.
@@ -423,7 +426,7 @@ def test_fetch_logic_clamps_old_events_per_source():
     confirm an old event from a 90d source is dropped while the
     same date on a 3y source survives. This pins the Python clamp
     logic that fetch_calendar_life_context uses."""
-    now = datetime(2026, 5, 21, tzinfo=timezone.utc)
+    now = datetime(2026, 5, 21, tzinfo=UTC)
     old_date = now - timedelta(days=730)
     s_90d = _fake_source("90d")
     s_3y = _fake_source("3y")
@@ -456,6 +459,7 @@ def test_calendar_life_context_fetch_emits_counts_only_log():
     summarizing the retrieval shape. Pin the event name + the count
     fields + the absence of PHI fields."""
     import inspect as _inspect
+
     from ownchart.retrieval import calendar_life_context as mod
     src = _inspect.getsource(mod.fetch_calendar_life_context)
     # Event name pinned for log-line greps.
@@ -481,6 +485,7 @@ def test_calendar_life_context_log_emits_no_phi():
     that no title, label, description, location, or event id
     appears in the log emission block."""
     import inspect as _inspect
+
     from ownchart.retrieval import calendar_life_context as mod
     src = _inspect.getsource(mod.fetch_calendar_life_context)
     # Isolate the log.info(...) block via paren balancing.
@@ -514,6 +519,7 @@ def test_ask_route_emits_retrieval_shape_log():
     can read whether the calendar block actually reached the
     prompt without inspecting the prompt body."""
     import inspect as _inspect
+
     from ownchart.routes.ask import ask as ask_handler
     src = _inspect.getsource(ask_handler)
     assert '"ask_retrieval_shape"' in src, (
@@ -538,6 +544,7 @@ def test_ask_route_retrieval_shape_log_emits_no_phi():
     """ask_retrieval_shape MUST not log titles, ids, prompt bodies,
     or answer text. Pin via static-source scan of the log block."""
     import inspect as _inspect
+
     from ownchart.routes.ask import ask as ask_handler
     src = _inspect.getsource(ask_handler)
     # Find the ask_retrieval_shape log call and balance parens.

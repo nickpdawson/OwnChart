@@ -24,7 +24,6 @@ from ownchart.core.account_deletion import (
     plan_blob_gc,
 )
 
-
 # ---------------------------------------------------------------------------
 # 1. plan_blob_gc — pure reference check
 

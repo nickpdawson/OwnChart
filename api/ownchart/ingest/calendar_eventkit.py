@@ -28,7 +28,7 @@ Both functions are pure and called from the route layer + tests.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -330,7 +330,7 @@ def compute_purge_cutoff(
     is eligible for hard delete. Pure helper; injectable ``now`` for
     tests.
     """
-    return (now or datetime.now(timezone.utc)) - timedelta(days=ttl_days)
+    return (now or datetime.now(UTC)) - timedelta(days=ttl_days)
 
 
 async def purge_tombstoned_calendar_events(
@@ -350,6 +350,7 @@ async def purge_tombstoned_calendar_events(
     importable in pure-function tests that never wire a DB.
     """
     from sqlalchemy import delete
+
     from ..models.calendar_event import CalendarEvent
 
     cutoff = compute_purge_cutoff(ttl_days=ttl_days, now=now)

@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import inspect
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -43,8 +43,7 @@ from ownchart.exports import (
 from ownchart.exports.audit import EXPORT_SUBJECT_TYPE
 from ownchart.exports.expiry import purge_expired_exports
 from ownchart.exports.snapshot import build_export_snapshot
-from ownchart.models import ExportFile, ExportJob, FILE_TYPES, JOB_STATUSES, REQUESTED_FORMATS
-
+from ownchart.models import FILE_TYPES, JOB_STATUSES, REQUESTED_FORMATS, ExportFile, ExportJob
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -52,7 +51,7 @@ from ownchart.models import ExportFile, ExportJob, FILE_TYPES, JOB_STATUSES, REQ
 
 def _empty_snapshot(generated_at: datetime | None = None) -> ExportSnapshot:
     return ExportSnapshot(
-        generated_at=generated_at or datetime(2026, 5, 19, 3, 0, tzinfo=timezone.utc),
+        generated_at=generated_at or datetime(2026, 5, 19, 3, 0, tzinfo=UTC),
         record={
             "id": "rec-1",
             "display_name": "Me",
@@ -142,7 +141,7 @@ def test_export_ttl_is_72_hours_per_pm_c6():
 
 
 def test_compute_export_expiry_adds_72h_to_completed_at():
-    completed = datetime(2026, 5, 19, 3, 0, tzinfo=timezone.utc)
+    completed = datetime(2026, 5, 19, 3, 0, tzinfo=UTC)
     expires = compute_export_expiry(completed_at=completed)
     assert expires - completed == timedelta(hours=72)
 
@@ -151,9 +150,9 @@ def test_compute_export_expiry_default_now():
     """When called without completed_at the helper bases off now().
     The exact value isn't predictable; just verify it's in the
     future and within tolerance of the 72h window."""
-    before = datetime.now(timezone.utc)
+    before = datetime.now(UTC)
     expires = compute_export_expiry()
-    after = datetime.now(timezone.utc)
+    after = datetime.now(UTC)
     # expires should be (now-ish) + 72h.
     assert expires >= before + timedelta(hours=72)
     assert expires <= after + timedelta(hours=72)
@@ -296,7 +295,7 @@ def test_txt_is_valid_utf8():
 
 def test_txt_includes_record_full_name_when_present():
     snap = ExportSnapshot(
-        generated_at=datetime(2026, 5, 19, tzinfo=timezone.utc),
+        generated_at=datetime(2026, 5, 19, tzinfo=UTC),
         record={
             "id": "r1", "display_name": "Mom",
             "given_names": "Diane", "family_name": "Walker",
@@ -309,28 +308,28 @@ def test_txt_includes_record_full_name_when_present():
 
 def test_txt_handles_facts_grouped_by_year():
     snap = ExportSnapshot(
-        generated_at=datetime(2026, 5, 19, tzinfo=timezone.utc),
+        generated_at=datetime(2026, 5, 19, tzinfo=UTC),
         record={"id": "r1", "display_name": "Me", "is_self": True},
         facts=[
             {
                 "id": "f1", "fact_type": "observation",
                 "label": "Test fact A",
-                "date_start": datetime(2025, 6, 1, tzinfo=timezone.utc),
+                "date_start": datetime(2025, 6, 1, tzinfo=UTC),
                 "review_state": "confirmed",
-                "created_at": datetime(2025, 6, 2, tzinfo=timezone.utc),
+                "created_at": datetime(2025, 6, 2, tzinfo=UTC),
             },
             {
                 "id": "f2", "fact_type": "observation",
                 "label": "Test fact B",
-                "date_start": datetime(2026, 2, 1, tzinfo=timezone.utc),
+                "date_start": datetime(2026, 2, 1, tzinfo=UTC),
                 "review_state": "needs_review",
-                "created_at": datetime(2026, 2, 2, tzinfo=timezone.utc),
+                "created_at": datetime(2026, 2, 2, tzinfo=UTC),
             },
             {
                 "id": "f3", "fact_type": "observation",
                 "label": "Undated fact",
                 "review_state": "confirmed",
-                "created_at": datetime(2026, 3, 1, tzinfo=timezone.utc),
+                "created_at": datetime(2026, 3, 1, tzinfo=UTC),
             },
         ],
     )
@@ -369,7 +368,7 @@ def test_snapshot_model_collections_default_to_empty_list():
     Optional[list[T]] = []. Avoids None-versus-empty edge cases in
     the mappers."""
     snap = ExportSnapshot(
-        generated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        generated_at=datetime(2026, 1, 1, tzinfo=UTC),
         record={"id": "r1", "display_name": "Me", "is_self": True},
     )
     assert snap.sources == []
@@ -785,7 +784,7 @@ def _rich_snapshot_with_user_data() -> ExportSnapshot:
     record — real values would leak Nick-identifying / device-
     fingerprinting data into the test corpus and through CI.
     """
-    now = datetime(2026, 5, 19, 3, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 5, 19, 3, 0, tzinfo=UTC)
     return ExportSnapshot(
         generated_at=now,
         record={

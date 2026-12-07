@@ -19,8 +19,7 @@ No DB, no LLM. Pure-function tests against the same classifier
 shipped to retrieval + the Ask prompt.
 """
 
-from ownchart.llm.conversations import _source_quality_tier, _TIER_RANK
-
+from ownchart.llm.conversations import _TIER_RANK, _source_quality_tier
 
 # Each test pair: (label, filename, source_type) → expected tier.
 # Mirrors the medication-chronology cases the Ask LLM is told to

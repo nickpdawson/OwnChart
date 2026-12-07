@@ -18,9 +18,10 @@ container handles both.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -62,11 +63,15 @@ async def process_auto_export_push(ctx: dict[str, Any], source_id: str) -> dict[
         meta = dict(src.raw_metadata or {})
         if meta.get("processing_status") not in (None, "pending"):
             await db.rollback()
-            log.info("auto_export_already_processed", source_id=source_id, status=meta.get("processing_status"))
+            log.info(
+                "auto_export_already_processed",
+                source_id=source_id,
+                status=meta.get("processing_status"),
+            )
             return {"status": meta.get("processing_status")}
 
         meta["processing_status"] = "running"
-        meta["processing_started_at"] = datetime.now(timezone.utc).isoformat()
+        meta["processing_started_at"] = datetime.now(UTC).isoformat()
         src.raw_metadata = meta
         # Slice 1 perimeter — capture record id while the row is
         # attached. Subsequent EvidenceAnchor / ExtractedFact INSERTs
@@ -76,21 +81,21 @@ async def process_auto_export_push(ctx: dict[str, Any], source_id: str) -> dict[
 
     # Load + parse outside the DB session to keep the transaction short.
     bundle_path = Path(src.storage_uri)
-    if not bundle_path.exists():
+    if not await asyncio.to_thread(bundle_path.exists):
         async with SessionLocal() as db:
             row = await db.get(SourceDocument, src_uuid)
             if row is not None:
                 m = dict(row.raw_metadata or {})
                 m["processing_status"] = "failed"
                 m["processing_error"] = "BundleMissing"
-                m["processing_completed_at"] = datetime.now(timezone.utc).isoformat()
+                m["processing_completed_at"] = datetime.now(UTC).isoformat()
                 row.raw_metadata = m
                 await db.commit()
         log.warning("auto_export_bundle_missing", source_id=source_id, path=str(bundle_path))
         return {"status": "failed", "error": "bundle missing"}
 
     try:
-        payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+        payload = json.loads(await asyncio.to_thread(bundle_path.read_text, encoding="utf-8"))
     except Exception as e:  # noqa: BLE001
         async with SessionLocal() as db:
             row = await db.get(SourceDocument, src_uuid)
@@ -100,7 +105,7 @@ async def process_auto_export_push(ctx: dict[str, Any], source_id: str) -> dict[
                 # raw_metadata is returned to clients; the parser message
                 # can quote the payload.
                 m["processing_error"] = safe_error_summary(e, code="json_parse_failed")
-                m["processing_completed_at"] = datetime.now(timezone.utc).isoformat()
+                m["processing_completed_at"] = datetime.now(UTC).isoformat()
                 row.raw_metadata = m
                 await db.commit()
         log.warning("auto_export_parse_failed", source_id=source_id, error=str(e))
@@ -180,7 +185,7 @@ async def process_auto_export_push(ctx: dict[str, Any], source_id: str) -> dict[
         if row is not None:
             m = dict(row.raw_metadata or {})
             m["processing_status"] = "completed"
-            m["processing_completed_at"] = datetime.now(timezone.utc).isoformat()
+            m["processing_completed_at"] = datetime.now(UTC).isoformat()
             m["metric_counts"] = parsed.metric_counts
             m["workout_count"] = parsed.workout_count
             m["sleep_session_count"] = parsed.sleep_session_count

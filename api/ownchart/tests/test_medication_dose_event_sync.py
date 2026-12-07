@@ -39,7 +39,6 @@ from pathlib import Path
 
 import pytest
 
-
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------
@@ -161,6 +160,7 @@ def test_negative_dose_count_rejected():
     """Defense in depth: a negative dose count is nonsense; the
     `ge=0` constraint on the Pydantic field must reject."""
     from pydantic import ValidationError
+
     from ownchart.routes.healthkit_sync import SyncSample
 
     payload = _base_sample_payload(
@@ -427,7 +427,11 @@ def test_ordinary_sync_engine_does_not_reference_medication_picker():
 
     sync_offenders: list[str] = []
     for path in sources:
-        if path.name not in {"BackfillEngine.swift", "IncrementalSyncEngine.swift", "SyncOrchestrator.swift"}:
+        if path.name not in {
+            "BackfillEngine.swift",
+            "IncrementalSyncEngine.swift",
+            "SyncOrchestrator.swift",
+        }:
             continue
         text = path.read_text(encoding="utf-8", errors="ignore")
         if (

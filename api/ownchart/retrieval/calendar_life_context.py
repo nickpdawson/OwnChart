@@ -22,7 +22,7 @@ testable without spinning up the Ask route.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -89,7 +89,7 @@ async def fetch_calendar_life_context(
     still clamps as a privacy/storage backstop even when an
     explicit window narrows further — narrowing wins.
     """
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     if time_max is not None:
         forward_at = time_max
     else:

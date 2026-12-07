@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -129,7 +129,7 @@ async def summarize_source(
         status="pending",
         privacy_mode=privacy_mode,
         scope={"source_id": str(source_id)},
-        started_at=datetime.now(timezone.utc),
+        started_at=datetime.now(UTC),
     )
     db.add(job)
     await db.flush()
@@ -146,14 +146,14 @@ async def summarize_source(
     if privacy_mode == "off":
         job.status = "refused"
         job.error = "ai.privacy_mode is off"
-        job.completed_at = datetime.now(timezone.utc)
+        job.completed_at = datetime.now(UTC)
         await db.commit()
         return job
 
     if not user.phi_consent_granted:
         job.status = "refused"
         job.error = "PHI consent not granted"
-        job.completed_at = datetime.now(timezone.utc)
+        job.completed_at = datetime.now(UTC)
         await db.commit()
         return job
 
@@ -163,7 +163,7 @@ async def summarize_source(
     if not anchor_ids:
         job.status = "refused"
         job.error = "no extracted facts"
-        job.completed_at = datetime.now(timezone.utc)
+        job.completed_at = datetime.now(UTC)
         await db.commit()
         return job
 
@@ -280,7 +280,9 @@ async def summarize_source(
             "sample_size": str(len(sample)),
             "facts_block": ("\n".join(_format_fact_line(f) for f in sample) or "(none)"),
             "excerpt_count": str(len(excerpts)),
-            "excerpts_block": ("\n".join(excerpts) if excerpts else "(privacy mode does not include excerpts)"),
+            "excerpts_block": (
+                "\n".join(excerpts) if excerpts else "(privacy mode does not include excerpts)"
+            ),
         },
         purpose="source_sensemaking",
         input_source_ids=[source_id],
@@ -289,7 +291,7 @@ async def summarize_source(
     )
 
     job.model_run_id = result.model_run_id
-    job.completed_at = datetime.now(timezone.utc)
+    job.completed_at = datetime.now(UTC)
 
     if result.error or not result.tool_input:
         job.status = "failed"

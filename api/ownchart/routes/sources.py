@@ -11,9 +11,10 @@ PDF / CCDA / FHIR / Auto Export lanes land in 2.B.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import uuid
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -85,7 +86,7 @@ class SourceDetail(SourceSummary):
     # UI doesn't have to dig into raw_metadata. Nick RC review 2026-05-14:
     # "the user/admin must be able to see when sync succeeds but
     # extraction fails 30 seconds later."
-    extraction_status: str | None = None      # "completed" | "failed" | "skipped" | "pending" | None
+    extraction_status: str | None = None  # "completed" | "failed" | "skipped" | "pending" | None
     extraction_fact_count: int | None = None
     extraction_error: str | None = None
     extraction_run_at: datetime | None = None
@@ -161,8 +162,9 @@ async def get_source(
     except ValueError:
         # Not a full UUID — try prefix resolution.
         if len(sid) < 8 or not all(c in "0123456789abcdefABCDEF-" for c in sid):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND) from None
         from sqlalchemy import text as _text
+
         like_pat = f"{sid.lower()}%"
         matches = list((await db.execute(
             select(SourceDocument)
@@ -388,7 +390,7 @@ async def upload_photo(
         storage_uri=blob.storage_uri,
         hash=f"sha256:{blob.sha256}",
         mime_type=file.content_type,
-        acquired_at=datetime.now(timezone.utc),
+        acquired_at=datetime.now(UTC),
         source_system="patient_upload",
         source_label=source_label,
         raw_metadata=stamp_raw_metadata({
@@ -468,8 +470,12 @@ async def upload_photo(
             raw_meta["nearby_clinical_events"] = []
             raw_meta["nearby_clinical_events_error"] = e.__class__.__name__
             src.raw_metadata = raw_meta
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as meta_err:  # noqa: BLE001
+            log.warning(
+                "photo_upload_nearby_events_meta_failed",
+                source_id=str(src_id),
+                error_type=type(meta_err).__name__,
+            )
 
     try:
         await db.commit()
@@ -601,7 +607,7 @@ async def upload_voice(
 
     blob = await storage.write_blob(_stream(), suffix=suffix)
     src_id = uuid.uuid4()
-    event_at = event_date or datetime.now(timezone.utc)
+    event_at = event_date or datetime.now(UTC)
     transcript_text = (transcript or "").strip()
 
     src = SourceDocument(
@@ -613,7 +619,7 @@ async def upload_voice(
         storage_uri=blob.storage_uri,
         hash=f"sha256:{blob.sha256}",
         mime_type=file.content_type,
-        acquired_at=datetime.now(timezone.utc),
+        acquired_at=datetime.now(UTC),
         source_system="patient_upload",
         source_label=source_label or title,
         raw_metadata={
@@ -735,7 +741,7 @@ async def upload_pdf(
         storage_uri=blob.storage_uri,
         hash=f"sha256:{blob.sha256}",
         mime_type=file.content_type or "application/pdf",
-        acquired_at=datetime.now(timezone.utc),
+        acquired_at=datetime.now(UTC),
         source_system="patient_upload",
         source_label=source_label,
         raw_metadata=stamp_raw_metadata(
@@ -850,14 +856,16 @@ async def _ingest_one_ccda(
         storage_uri=blob.storage_uri,
         hash=f"sha256:{blob.sha256}",
         mime_type=mime_type or "application/xml",
-        acquired_at=datetime.now(timezone.utc),
+        acquired_at=datetime.now(UTC),
         source_system=parsed.document_title or "ccda",
         source_label=source_label,
         raw_metadata={
             "patient_name": parsed.patient_name,
             "patient_dob": parsed.patient_dob.isoformat() if parsed.patient_dob else None,
             "document_title": parsed.document_title,
-            "document_effective": parsed.document_effective.isoformat() if parsed.document_effective else None,
+            "document_effective": parsed.document_effective.isoformat()
+            if parsed.document_effective
+            else None,
             "fact_count": len(parsed.facts),
             "deduplicated": blob.already_existed,
             "size_bytes": blob.size_bytes,
@@ -1044,7 +1052,7 @@ async def upload_note(
         storage_uri=blob.storage_uri,
         hash=f"sha256:{blob.sha256}",
         mime_type="text/plain",
-        acquired_at=datetime.now(timezone.utc),
+        acquired_at=datetime.now(UTC),
         source_system="patient_self_report",
         source_label=body.title,
         raw_metadata={"deduplicated": blob.already_existed, "size_bytes": blob.size_bytes},
@@ -1158,7 +1166,7 @@ async def upload_auto_export(
         storage_uri=blob.storage_uri,
         hash=f"sha256:{blob.sha256}",
         mime_type="application/json",
-        acquired_at=datetime.now(timezone.utc),
+        acquired_at=datetime.now(UTC),
         source_system="health_auto_export",
         source_label=source_label or (file.filename or "Auto Export"),
         raw_metadata={
@@ -1243,6 +1251,10 @@ async def upload_auto_export(
 class ExtractFactsRequest(BaseModel):
     only_pages: list[int] | None = None
     patient_context: str | None = None
+
+
+# Default for a POST with no body. FastAPI copies defaults per request.
+_NO_EXTRACT_OPTIONS = ExtractFactsRequest()
 
 
 class ExtractionJobReadout(BaseModel):
@@ -1381,7 +1393,7 @@ async def trigger_photo_analyze(
 @router.post("/{source_id}/extract-facts", status_code=status.HTTP_202_ACCEPTED)
 async def extract_facts_from_source(
     source_id: uuid.UUID,
-    body: ExtractFactsRequest = ExtractFactsRequest(),
+    body: ExtractFactsRequest = _NO_EXTRACT_OPTIONS,
     ctx: AuthContext = Depends(require_role("caregiver")),
     db: AsyncSession = Depends(get_session),
 ) -> ExtractionJobReadout:
@@ -1537,8 +1549,10 @@ async def get_page_image(
     if match is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Page not found")
     p = Path(str(match.get("image_path", "")))
-    if not p.exists():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Page image missing on disk")
+    if not await asyncio.to_thread(p.exists):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Page image missing on disk"
+        )
     return FileResponse(p, media_type="image/png")
 
 
@@ -1559,7 +1573,7 @@ async def get_thumbnail(
     if not path_str:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Thumbnail not generated")
     p = Path(path_str)
-    if not p.exists():
+    if not await asyncio.to_thread(p.exists):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Thumbnail file missing")
     return FileResponse(p, media_type="image/webp")
 
@@ -1694,7 +1708,7 @@ def _build_source_narrative(
         if len(linkages) == 1:
             parts.append(f"Connected into the {linkages[0]['name']} dossier.")
         else:
-            names = ", ".join(l["name"] for l in linkages[:4])
+            names = ", ".join(link["name"] for link in linkages[:4])
             parts.append(
                 f"Connected into {len(linkages)} dossier"
                 f"{'' if len(linkages) == 1 else 's'}: {names}."
@@ -1797,6 +1811,7 @@ async def get_source_contribution_summary(
     # already-fetched facts. Cheaper than re-fetching for each topic
     # via SQL; typical install has < 20 topics.
     from ..models.topic import Topic
+
     topics = list((await db.execute(select(Topic))).scalars().all())
     linkages: list[dict] = []
     for t in topics:
@@ -1805,10 +1820,8 @@ async def get_source_contribution_summary(
             linkages.append({"slug": t.slug, "name": t.name, "fact_count": matched})
     linkages.sort(key=lambda x: -x["fact_count"])
     linkages_out = [
-        SourceDossierLinkage(
-            slug=l["slug"], name=l["name"], fact_count=l["fact_count"]
-        )
-        for l in linkages
+        SourceDossierLinkage(slug=link["slug"], name=link["name"], fact_count=link["fact_count"])
+        for link in linkages
     ]
 
     summary = _build_source_narrative(

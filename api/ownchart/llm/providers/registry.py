@@ -14,7 +14,6 @@ from .base import LlmProvider, ProviderUnavailable
 from .local_echo import LocalEchoProvider
 from .openai_provider import OpenAIProvider
 
-
 _PROVIDERS: dict[str, LlmProvider] = {
     "anthropic": AnthropicProvider(),
     "openai": OpenAIProvider(),

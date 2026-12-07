@@ -11,11 +11,13 @@ doesn't abort the rest.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -79,7 +81,7 @@ def _date_from_emit(date_str: str | None) -> datetime | None:
     # Try ISO 8601 first, then YYYY-MM-DD, then YYYY-MM, then YYYY.
     for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d", "%Y-%m", "%Y"):
         try:
-            return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc)
+            return datetime.strptime(s, fmt).replace(tzinfo=UTC)
         except ValueError:
             continue
     return None
@@ -95,7 +97,8 @@ async def extract_page(
     patient_context: str | None = None,
 ) -> VisionPageResult:
     """Run Claude Vision on a single page; persist any emitted facts."""
-    if not image_path.exists():
+    # File I/O runs off the event loop; a page image can be several MB.
+    if not await asyncio.to_thread(image_path.exists):
         return VisionPageResult(
             page_number=page_number,
             model_run_id=None,
@@ -103,7 +106,8 @@ async def extract_page(
             fact_count=0,
         )
 
-    image_b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    image_bytes = await asyncio.to_thread(image_path.read_bytes)
+    image_b64 = base64.b64encode(image_bytes).decode("ascii")
     media_type = _media_type_from_path(image_path)
 
     prompt = get_registry().get("extract_fax_vision")
@@ -281,7 +285,8 @@ async def extract_page(
     notes = (emitted.get("notes_to_reviewer") or "").strip()
     if notes:
         existing = page_anchor.text_excerpt or ""
-        page_anchor.text_excerpt = (existing + ("\n---\n" if existing else "") + f"reviewer note: {notes}")[:2000]
+        separator = "\n---\n" if existing else ""
+        page_anchor.text_excerpt = (existing + separator + f"reviewer note: {notes}")[:2000]
         await db.commit()
 
     log.info(
@@ -375,10 +380,7 @@ async def extract_source_pages(
 # ---------------------------------------------------------------------------
 
 
-from dataclasses import dataclass as _dataclass
-
-
-@_dataclass
+@dataclass
 class PersonalPhotoResult:
     model_run_id: uuid.UUID | None
     description: str | None
@@ -405,23 +407,31 @@ async def extract_personal_photo(
     source: SourceDocument,
     image_path: Path,
 ) -> PersonalPhotoResult:
-    if not image_path.exists():
+    if not await asyncio.to_thread(image_path.exists):
         return PersonalPhotoResult(
-            model_run_id=None, description=None, body_parts_visible=[],
-            medical_devices=[], setting=None, recovery_signals=[],
-            relevance_score=0, safety_response=None,
+            model_run_id=None,
+            description=None,
+            body_parts_visible=[],
+            medical_devices=[],
+            setting=None,
+            recovery_signals=[],
+            relevance_score=0,
+            safety_response=None,
             error=f"image missing: {image_path}",
             structured_facts=[],
         )
 
-    image_b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    image_bytes = await asyncio.to_thread(image_path.read_bytes)
+    image_b64 = base64.b64encode(image_bytes).decode("ascii")
     media_type = _media_type_from_path(image_path)
     captured = source.captured_at or source.user_supplied_event_date
     captured_str = captured.isoformat() if captured else "unknown"
 
     prompt = get_registry().get("personal_photo_vision")
     result = await call_with_tool(
-        db, user, prompt,
+        db,
+        user,
+        prompt,
         user_vars={
             "captured_at": captured_str,
             "caption": source.user_supplied_caption or "(none)",
@@ -438,9 +448,14 @@ async def extract_personal_photo(
     if result.error and not result.tool_input:
         return PersonalPhotoResult(
             model_run_id=result.model_run_id,
-            description=None, body_parts_visible=[], medical_devices=[],
-            setting=None, recovery_signals=[], relevance_score=0,
-            safety_response=None, error=result.error,
+            description=None,
+            body_parts_visible=[],
+            medical_devices=[],
+            setting=None,
+            recovery_signals=[],
+            relevance_score=0,
+            safety_response=None,
+            error=result.error,
             structured_facts=[],
         )
 

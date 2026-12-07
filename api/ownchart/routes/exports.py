@@ -31,7 +31,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -289,7 +289,7 @@ async def _wait_briefly(
         await asyncio.sleep(_POLL_SECONDS)
 
 
-def _filters_to_jsonb(f: "ExportFilters") -> dict:
+def _filters_to_jsonb(f: ExportFilters) -> dict:
     """Pydantic → JSON-serializable dict for ExportJob.filters. Keeps
     the datetime → isoformat conversion explicit so the runner sees a
     deterministic shape regardless of how Pydantic v2 chose to dump."""
@@ -331,7 +331,7 @@ async def _emit_audit(
         user_agent=(
             request.headers.get("user-agent") if request else None
         ),
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
     ))
 
 
@@ -381,7 +381,7 @@ async def create_export(
             },
         )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     filters_jsonb = _filters_to_jsonb(body.filters)
     run_init = apply_demo_session_scope(
         {"stage": job_state.STAGE_QUEUED, "attempts": 0}, request,
@@ -543,7 +543,7 @@ async def download_export(
     # there's a window between expires_at < now() and the worker's
     # next pass where the row is technically still here. Refuse the
     # download — the user-visible contract is "72 hours then gone."
-    if job.expires_at is not None and job.expires_at < datetime.now(timezone.utc):
+    if job.expires_at is not None and job.expires_at < datetime.now(UTC):
         raise HTTPException(
             status.HTTP_410_GONE,
             detail="export has expired (past 72-hour TTL)",
@@ -629,7 +629,7 @@ async def delete_export(
     if job is None or not _visible(job, request):
         raise HTTPException(status.HTTP_404_NOT_FOUND)
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     values: dict[str, Any] = {"deleted_at": now, "updated_at": now}
     if job.status in ("pending", "running"):
         # Stop an unfinished export: a pending one is never claimed, and

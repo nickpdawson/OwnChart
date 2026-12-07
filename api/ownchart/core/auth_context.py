@@ -54,8 +54,8 @@ Role gate:
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable, Literal
 
 from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy import select
@@ -73,7 +73,6 @@ from ..models.membership import (
 from ..models.person_record import PersonRecord
 from ..models.user import User
 from .config import get_settings
-
 
 HEADER_PERSON_RECORD = "x-ownchart-person-record"
 SESSION_KEY_ACTIVE_RECORD = "active_record_id"

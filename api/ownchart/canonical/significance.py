@@ -29,7 +29,7 @@ This module owns:
 from __future__ import annotations
 
 import re
-from typing import Iterable
+from collections.abc import Iterable
 
 # Ordered, lower = more prominent.
 #
@@ -169,7 +169,8 @@ def compute(
     # usable from ingest before the row is persisted.
     fact_type = fact_type or getattr(fact_like, "fact_type", None) or ""
     label = label if label is not None else (getattr(fact_like, "label", "") or "")
-    description = description if description is not None else (getattr(fact_like, "description", "") or "")
+    if description is None:
+        description = getattr(fact_like, "description", "") or ""
     extraction_method = extraction_method or getattr(fact_like, "extraction_method", None) or ""
     review_state = review_state or getattr(fact_like, "review_state", None) or ""
     confidence = confidence if confidence is not None else getattr(fact_like, "confidence", None)

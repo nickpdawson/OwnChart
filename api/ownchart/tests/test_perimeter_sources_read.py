@@ -35,7 +35,6 @@ import pytest
 
 from ownchart.tests.conftest import denied_client
 
-
 # ---------------------------------------------------------------------------
 # /api/sources (list)
 

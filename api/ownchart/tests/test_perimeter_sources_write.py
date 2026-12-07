@@ -39,12 +39,11 @@ integration test follows once a real Postgres fixture lands.
 from __future__ import annotations
 
 import uuid
-from typing import Callable
+from collections.abc import Callable
 
 import pytest
 
 from ownchart.tests.conftest import authed_client, denied_client
-
 
 # ---------------------------------------------------------------------------
 # Endpoint inventory
@@ -280,6 +279,7 @@ def test_extract_facts_route_stamps_person_record_id():
     constructor. Static-source check — without it, the INSERT
     omits the column and the route 500s."""
     import inspect
+
     from ownchart.routes.sources import extract_facts_from_source
     src = inspect.getsource(extract_facts_from_source)
     # The constructor call must include the perimeter stamp.
@@ -364,6 +364,7 @@ def test_auto_export_worker_captures_record_id_outside_session():
     record_id while still attached, so the constructor stamps don't
     touch a detached attribute. Static check on the capture pattern."""
     import inspect as _inspect
+
     from ownchart.workers.auto_export_job import process_auto_export_push
     src = _inspect.getsource(process_auto_export_push)
     assert "record_id = src.person_record_id" in src, (

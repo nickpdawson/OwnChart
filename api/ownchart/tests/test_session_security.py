@@ -17,7 +17,6 @@ import uuid
 from ownchart.core.security import sign_session, unsign_session
 from ownchart.routes.auth import _compose_session_payload
 
-
 # ---------------------------------------------------------------------------
 # Timed serializer
 

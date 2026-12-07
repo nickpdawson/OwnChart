@@ -39,7 +39,6 @@ from datetime import date, datetime
 
 from .snapshot import ExportSnapshot
 
-
 # Patient/operator disclaimer baked into both mapper outputs.
 # Slice 4 hardening (PM 2026-05-19, review finding #7).
 #
@@ -235,7 +234,9 @@ def _txt_lines(snapshot: ExportSnapshot) -> list[str]:
                 date_part = _fmt_date(f.date_start) if f.date_start else "—"
                 sig = f.significance or "-"
                 corrected = " (corrected by you" + (
-                    f"; record said: {f.original_label}" if getattr(f, "original_label", None) else ""
+                    f"; record said: {f.original_label}" if getattr(
+                        f, "original_label", None
+                    ) else ""
                 ) + ")" if getattr(f, "corrected", False) else ""
                 lines.append(
                     f"    {date_part} [{f.fact_type}] {f.label}{corrected} "

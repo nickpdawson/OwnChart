@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import inspect
 import uuid
-from typing import Callable
+from collections.abc import Callable
 
 import pytest
 
@@ -125,6 +125,7 @@ def test_sm_write_403_insufficient_role_for_viewer(
 
 def test_sm_handler_signatures_include_auth_context():
     from typing import get_type_hints
+
     from ownchart.core.auth_context import AuthContext
     from ownchart.routes.sensemaking import (
         get_sensemaking_job,
@@ -157,6 +158,7 @@ def test_sm_writes_use_caregiver_role_gate():
     require_role('caregiver') is wired. Same identity check used
     in earlier batches."""
     from fastapi.params import Depends as DependsParam
+
     from ownchart.routes.sensemaking import (
         patch_candidate_disposition,
         run_medication_pattern_triage,
@@ -263,6 +265,7 @@ def test_audit_get_403_for_non_admin(app_fixture):
 
 def test_audit_handlers_signatures_include_auth_context():
     from typing import get_type_hints
+
     from ownchart.core.auth_context import AuthContext
     from ownchart.routes.audit import get_model_run, list_model_runs
 
@@ -316,6 +319,7 @@ def test_stats_403_on_no_memberships(app_fixture):
 
 def test_stats_handler_signature_includes_auth_context():
     from typing import get_type_hints
+
     from ownchart.core.auth_context import AuthContext
     from ownchart.routes.stats import get_dashboard_stats
     hints = get_type_hints(get_dashboard_stats)
@@ -405,9 +409,10 @@ def test_perimeter_select_compiles_for_critical_models():
     perimeter route uses, ensure it compiles. Catches the
     AttributeError class of bug at suite-load time."""
     from sqlalchemy import select
+
+    from ownchart.models.evidence_anchor import EvidenceAnchor
     from ownchart.models.extracted_fact import ExtractedFact
     from ownchart.models.source_document import SourceDocument
-    from ownchart.models.evidence_anchor import EvidenceAnchor
 
     rec = uuid.uuid4()
     for model in (ExtractedFact, SourceDocument, EvidenceAnchor):

@@ -66,9 +66,10 @@ import dataclasses
 import json
 import sys
 import uuid
-from datetime import datetime, timezone
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
@@ -84,7 +85,7 @@ class ProbeResult:
     path: str
     record: str  # "A" | "B" | "N/A" (record-agnostic call)
     expected_status: int
-    actual_status: Optional[int]
+    actual_status: int | None
     passed: bool
     detail: str = ""
 
@@ -99,7 +100,7 @@ class CreatedResource:
     kind: str  # "conversation" | "topic" | "episode" | "source" | "fact"
     id: str
     record: str  # "A" | "B"
-    delete_url: Optional[str] = None  # None → manual cleanup required
+    delete_url: str | None = None  # None → manual cleanup required
 
 
 @dataclasses.dataclass
@@ -112,7 +113,7 @@ class RunReport:
     created: list[CreatedResource] = dataclasses.field(default_factory=list)
     cleanup_results: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     orphans: list[CreatedResource] = dataclasses.field(default_factory=list)
-    finished_at: Optional[str] = None
+    finished_at: str | None = None
     overall_passed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -165,10 +166,10 @@ class Session:
         method: str,
         path: str,
         *,
-        record_id: Optional[str] = None,
-        json_body: Optional[dict] = None,
-        files: Optional[dict] = None,
-        extra_headers: Optional[dict] = None,
+        record_id: str | None = None,
+        json_body: dict | None = None,
+        files: dict | None = None,
+        extra_headers: dict | None = None,
     ) -> httpx.Response:
         headers: dict[str, str] = {}
         if record_id:
@@ -307,13 +308,13 @@ async def run_probe(
     name: str,
     method: str,
     path: str,
-    record_id: Optional[str],
+    record_id: str | None,
     record_label: str,
     expected_status: int,
-    json_body: Optional[dict] = None,
-    files: Optional[dict] = None,
-    response_assertion: Optional[Callable[[Any], Optional[str]]] = None,
-) -> Optional[Any]:
+    json_body: dict | None = None,
+    files: dict | None = None,
+    response_assertion: Callable[[Any], str | None] | None = None,
+) -> Any | None:
     """Execute one probe, append result to report, return response
     JSON (when 2xx) or None. `response_assertion` may return an
     error string (None = pass)."""
@@ -601,7 +602,7 @@ async def probe_topics(
     sess: Session, report: RunReport, rec_a: str, rec_b: str,
 ) -> None:
     """Per-record slug uniqueness: same name under A + B both succeed."""
-    shared_name = f"{PREFIX}-shared-{datetime.now(timezone.utc).strftime('%H%M%S')}"
+    shared_name = f"{PREFIX}-shared-{datetime.now(UTC).strftime('%H%M%S')}"
     topic_a = await run_probe(
         sess, report,
         name="topics/create_a",
@@ -750,6 +751,13 @@ async def cleanup(
             report.orphans.append(resource)
 
 
+def _sql_id_list(ids: list[str]) -> str:
+    """Quote ids for an IN (...) list. Each must parse as a UUID, so a
+    malformed or hostile id from an API response cannot inject SQL into
+    the operator's script."""
+    return ", ".join(f"'{uuid.UUID(i)}'" for i in ids)
+
+
 def render_orphan_psql(orphans: list[CreatedResource]) -> str:
     """Operator-pasteable psql script for resources we couldn't
     delete via the API. Each section is gated by id IN (...) so
@@ -764,32 +772,32 @@ def render_orphan_psql(orphans: list[CreatedResource]) -> str:
         "BEGIN;",
     ]
     if by_kind.get("episode"):
-        ids = ", ".join(f"'{i}'" for i in by_kind["episode"])
+        ids = _sql_id_list(by_kind["episode"])
         lines.append(
-            f"DELETE FROM episode_members WHERE episode_id IN ({ids});"
+            f"DELETE FROM episode_members WHERE episode_id IN ({ids});"  # noqa: S608 - ids pass through _sql_id_list (UUID-checked)
         )
-        lines.append(f"DELETE FROM episodes WHERE id IN ({ids});")
+        lines.append(f"DELETE FROM episodes WHERE id IN ({ids});")  # noqa: S608 - ids pass through _sql_id_list (UUID-checked)
     if by_kind.get("topic"):
-        ids = ", ".join(f"'{i}'" for i in by_kind["topic"])
+        ids = _sql_id_list(by_kind["topic"])
         lines.append(
-            f"DELETE FROM topic_briefs WHERE topic_id IN ({ids});"
+            f"DELETE FROM topic_briefs WHERE topic_id IN ({ids});"  # noqa: S608 - ids pass through _sql_id_list (UUID-checked)
         )
         lines.append(
-            f"DELETE FROM brief_messages WHERE topic_id IN ({ids});"
+            f"DELETE FROM brief_messages WHERE topic_id IN ({ids});"  # noqa: S608 - ids pass through _sql_id_list (UUID-checked)
         )
-        lines.append(f"DELETE FROM topics WHERE id IN ({ids});")
+        lines.append(f"DELETE FROM topics WHERE id IN ({ids});")  # noqa: S608 - ids pass through _sql_id_list (UUID-checked)
     if by_kind.get("source"):
-        ids = ", ".join(f"'{i}'" for i in by_kind["source"])
+        ids = _sql_id_list(by_kind["source"])
         lines.append(
-            f"DELETE FROM extracted_facts WHERE evidence_anchor_ids && ARRAY("
+            f"DELETE FROM extracted_facts WHERE evidence_anchor_ids && ARRAY("  # noqa: S608 - ids pass through _sql_id_list (UUID-checked)
             f"SELECT id FROM evidence_anchors WHERE source_document_id IN ({ids})"
             ");"
         )
         lines.append(
-            f"DELETE FROM evidence_anchors WHERE source_document_id IN ({ids});"
+            f"DELETE FROM evidence_anchors WHERE source_document_id IN ({ids});"  # noqa: S608 - ids pass through _sql_id_list (UUID-checked)
         )
         lines.append(
-            f"DELETE FROM source_documents WHERE id IN ({ids});"
+            f"DELETE FROM source_documents WHERE id IN ({ids});"  # noqa: S608 - ids pass through _sql_id_list (UUID-checked)
         )
     lines.append("COMMIT;")
     return "\n".join(lines)
@@ -873,7 +881,7 @@ async def amain(args: argparse.Namespace) -> int:
             sess, args.base_url, args.admin_email, args.admin_password,
         )
         report = RunReport(
-            started_at=datetime.now(timezone.utc).isoformat(),
+            started_at=datetime.now(UTC).isoformat(),
             base_url=args.base_url,
             record_a=rec_a, record_b=rec_b,
         )
@@ -891,10 +899,10 @@ async def amain(args: argparse.Namespace) -> int:
 
         await cleanup(sess, report, rec_a, rec_b)
 
-        report.finished_at = datetime.now(timezone.utc).isoformat()
+        report.finished_at = datetime.now(UTC).isoformat()
         report.overall_passed = all(p.passed for p in report.probes)
 
-        utc_tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        utc_tag = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         out_dir = ORPHAN_REPORT_DIR
         out_dir.mkdir(parents=True, exist_ok=True)
         report_path = out_dir / f"slice1_verify_{utc_tag}.json"
