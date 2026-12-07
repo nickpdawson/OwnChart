@@ -1511,3 +1511,130 @@ async def test_member_of_both_records_cannot_cross_ids_between_them(
                  "/api/sensemaking/jobs/{job_id}", "/api/exports/{export_id}"):
         r = await client.get(_fill(path, as_d.a.ids), headers=d.headers(world.a.record))
         assert r.status_code == 200, (path, r.status_code, r.text[:200])
+
+
+# ---------------------------------------------------------------------------
+# 8. Episode Intelligence planner (ownchart#98): every fact, source and
+# Event query is limited to the record the run is for. Both records hold
+# the same-day "left knee arthroscopy" facts, the same keywords and here
+# the same Event alias; record A also holds a later major procedure (what
+# an unscoped "most recent" fallback would pick) and an Event and a
+# clinical note that B created on A.
+
+EI_SHARED_ALIAS = "shared visit"
+
+
+async def _seed_ei_overlap(scratch: Scratch, world: World) -> None:
+    a_user, b_user = world.actors["a"].user_id, world.actors["b"].user_id
+    async with scratch.sessions() as s:
+        event.listen(s.sync_session, "before_flush", _stamp_timestamps)
+        for user_id, rec in ((a_user, world.a), (b_user, world.b)):
+            s.add(Episode(
+                user_id=user_id, person_record_id=rec.record,
+                title=f"{rec.marker} shared visit event", aliases=[EI_SHARED_ALIAS],
+                date_start=EVENT_DAY, primary_fact_id=uuid.UUID(rec.ids["fact_id"]),
+            ))
+        # B's own Event and note filed on record A (as if B were a member
+        # of A): same user, wrong record.
+        s.add(Episode(
+            user_id=b_user, person_record_id=world.a.record,
+            title=f"{ALPHA_MARK} b's event on a", aliases=[EI_SHARED_ALIAS, "b on a"],
+            date_start=EVENT_DAY, primary_fact_id=uuid.UUID(world.a.ids["fact_id"]),
+        ))
+        s.add(SourceDocument(
+            owner_user_id=b_user, person_record_id=world.a.record,
+            source_type="clinical_note", original_filename=f"{ALPHA_MARK} note.rtf",
+            source_label=f"{ALPHA_MARK} anesthesia note", storage_uri="/nonexistent/n.rtf",
+            hash=secrets.token_hex(32), mime_type="text/rtf", acquired_at=EVENT_DAY,
+            raw_metadata={"plaintext_excerpt": f"{ALPHA_MARK} anesthesiologist"},
+        ))
+        s.add(ExtractedFact(
+            person_record_id=world.a.record, fact_type="procedure",
+            label=f"{ALPHA_MARK} hip arthroscopy", date_start=EVENT_DAY + timedelta(days=9),
+            extraction_method="fhir_r4", evidence_anchor_ids=[], significance="major_procedure",
+            review_state="needs_review",
+        ))
+        s.add(ExtractedFact(
+            person_record_id=world.a.record, fact_type="observation",
+            label="Resting heart rate: 55 count/min", date_start=EVENT_DAY + timedelta(days=2),
+            extraction_method="native_healthkit", evidence_anchor_ids=[],
+            significance="minor", review_state="needs_review",
+        ))
+        await s.commit()
+
+
+async def test_ei_planner_reads_only_the_runs_record(
+    scratch: Scratch, client: httpx.AsyncClient, model_tap: ModelTap
+) -> None:
+    from ownchart.canonical.episode_intelligence import plan_episode_intelligence
+
+    world = await _seed(scratch)
+    await _seed_ei_overlap(scratch, world)
+    b_user = world.actors["b"].user_id
+    async with scratch.sessions() as s:
+        b_fact_ids = {str(i) for i in (await s.execute(
+            text("SELECT id FROM extracted_facts WHERE person_record_id = :r"),
+            {"r": world.b.record},
+        )).scalars().all()}
+    assert b_fact_ids
+
+    now = EVENT_DAY + timedelta(days=12)
+    modes: dict[str, dict[str, Any]] = {
+        "fact_id": {"fact_id": uuid.UUID(world.b.ids["fact_id"])},
+        "episode_id": {"episode_id": uuid.UUID(world.b.ids["episode_id"])},
+        "alias": {"natural_language": f"how did my {EI_SHARED_ALIAS} go"},
+        "keyword": {"natural_language": "tell me about my arthroscopy"},
+        "absolute_date": {"natural_language": "what happened on June 1 2024"},
+        "relative_window": {"natural_language": "my surgery 12 days ago"},
+        "fallback": {"natural_language": "hello there"},
+    }
+    failures: list[str] = []
+    for mode, kw in modes.items():
+        async with scratch.sessions() as s:
+            payload = await plan_episode_intelligence(
+                s, person_record_id=world.b.record, user_id=b_user, now=now, **kw,
+            )
+        if payload is None:
+            failures.append(f"{mode}: no plan for record B")
+            continue
+        dumped = json.dumps(payload, default=str)
+        if ALPHA_MARK in dumped:
+            failures.append(f"{mode}: record A in B's plan: {dumped[:300]}")
+        if BRAVO_MARK not in dumped:
+            failures.append(f"{mode}: B's own evidence missing")
+        stray = {m for m in re.findall(r'"fact_id": "([0-9a-f-]{36})"', dumped)} - b_fact_ids
+        if stray:
+            failures.append(f"{mode}: facts from outside record B: {stray}")
+        counts = [w["wearable_fact_count"] for w in payload["body_response"]["windows"]]
+        if any(counts):
+            failures.append(f"{mode}: record A wearables counted for B: {counts}")
+
+    # Record A's ids, handed straight to the planner for record B.
+    for kw in ({"fact_id": uuid.UUID(world.a.ids["fact_id"])},
+               {"episode_id": uuid.UUID(world.a.ids["episode_id"])},
+               {"natural_language": "what about b on a"}):
+        async with scratch.sessions() as s:
+            payload = await plan_episode_intelligence(
+                s, person_record_id=world.b.record, user_id=b_user, now=now, **kw,
+            )
+        if payload is not None and ALPHA_MARK in json.dumps(payload, default=str):
+            failures.append(f"{kw}: record A reached B's plan")
+        if payload is not None and "fact_id" in kw:
+            failures.append(f"{kw}: record A fact anchored a record B plan")
+        if payload is not None and "episode_id" in kw:
+            failures.append(f"{kw}: record A Event anchored a record B plan")
+
+    # The route, end to end: B's question on B's record reaches the model
+    # with B's evidence and none of A's.
+    sent = len(model_tap.requests)
+    r = await client.post(
+        "/api/episodes/intelligence",
+        json={"natural_language": f"how did my {EI_SHARED_ALIAS} go"},
+        headers=world.actors["b"].headers(world.b.record),
+    )
+    if r.status_code >= 500 or ALPHA_MARK in r.text:
+        failures.append(f"route: {r.status_code} {r.text[:300]}")
+    if len(model_tap.requests) != sent + 1:
+        failures.append(f"route made {len(model_tap.requests) - sent} model calls")
+    failures += [f"record A text sent to a model: {x}" for x in model_tap.leaked(ALPHA_MARK)]
+    assert not failures, "\n".join(failures)

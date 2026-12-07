@@ -305,6 +305,7 @@ async def run_intelligence_route(
             question=body.question,
             prefilled_conversation_id=seeded_conv_id,
             person_record_id=ctx.active_record_id,
+            demo_session_id=stamp.get("demo_session_id"),
         )
         if seeded_conv_id is not None and out.get("conversation_id") is None:
             await _mark_seeded_conversation_failed(db, seeded_conv_id)
@@ -1441,6 +1442,9 @@ async def refresh_episode_intelligence_route(
             user_id=user.id,
             natural_language=ep.display_title or ep.title,
             person_record_id=ctx.active_record_id,
+            demo_session_id=(
+                get_demo_session_id(request) if get_settings().demo_mode else None
+            ),
         )
 
     db.add(AuditEvent(

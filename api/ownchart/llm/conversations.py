@@ -281,7 +281,9 @@ async def _gather_evidence(
             # M02 perimeter: don't run the planner against an anchor
             # fact that lives on another record. Resolve + scope-check
             # the anchor first; a fact-scoped chat against a sibling
-            # record's anchor must produce zero context.
+            # record's anchor must produce zero context. With no record
+            # the planner would have nothing to scope by (ownchart#98),
+            # so it does not run at all.
             if anchor_uuid is not None and person_record_id is not None:
                 anchor_check = (await db.execute(
                     select(ExtractedFact.id)
@@ -290,9 +292,9 @@ async def _gather_evidence(
                 )).scalar_one_or_none()
                 if anchor_check is None:
                     anchor_uuid = None
-            if anchor_uuid is not None:
+            if anchor_uuid is not None and person_record_id is not None:
                 planner = await plan_episode_intelligence(
-                    db, fact_id=anchor_uuid,
+                    db, person_record_id=person_record_id, fact_id=anchor_uuid,
                 )
                 if planner is not None:
                     fact_id_strs: list[str] = []
