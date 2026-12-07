@@ -111,7 +111,7 @@ export function BucketCard({ bucket }: { bucket: TimelineBucket }) {
   return (
     <li
       id={`year-${year}`}
-      className="rounded-xl border border-muted/15 bg-surface scroll-mt-24"
+      className="rounded-xl border border-muted/15 bg-surface"
     >
       <button
         type="button"

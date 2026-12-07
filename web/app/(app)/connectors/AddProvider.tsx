@@ -214,10 +214,15 @@ export function AddProvider() {
     setModmedUrl("");
   }
 
-  function TabButton({ id, label }: { id: Mode; label: string }) {
+  // Called as a function, not rendered as <TabButton/>: a component
+  // declared inside render is a new type each render, so React remounted
+  // every button on click and keyboard focus fell to <body>.
+  function tabButton(id: Mode, label: string) {
     return (
       <button
+        key={id}
         type="button"
+        aria-pressed={mode === id}
         onClick={() => {
           setMode(id);
           setError(null);
@@ -233,18 +238,23 @@ export function AddProvider() {
 
   return (
     <div className="mt-3 rounded-xl border border-muted/15 bg-surface p-4">
-      <div className="flex flex-wrap gap-1 border-b border-muted/10">
-        <TabButton id="search" label="Search Epic directory" />
-        <TabButton id="athena" label="athenahealth" />
-        <TabButton id="modmed" label="ModMed / EMA" />
-        <TabButton id="cerner" label="Cerner / Oracle Health" />
-        <TabButton id="manual" label="Paste FHIR URL" />
+      <div
+        role="group"
+        aria-label="Connection method"
+        className="flex flex-wrap gap-1 border-b border-muted/10"
+      >
+        {tabButton("search", "Search Epic directory")}
+        {tabButton("athena", "athenahealth")}
+        {tabButton("modmed", "ModMed / EMA")}
+        {tabButton("cerner", "Cerner / Oracle Health")}
+        {tabButton("manual", "Paste FHIR URL")}
       </div>
 
       {mode === "search" && (
         <div className="pt-4">
           <form onSubmit={search} className="flex flex-wrap gap-2">
             <select
+              aria-label="EHR vendor"
               value={vendor}
               onChange={(e) => setVendor(e.target.value)}
               className="rounded-md border border-muted/30 bg-bg px-3 py-2 text-sm"
@@ -256,6 +266,7 @@ export function AddProvider() {
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder='Hospital or system name (e.g. "Stanford")'
+              aria-label="Hospital or health system name"
               className="flex-1 min-w-[12rem] rounded-md border border-muted/30 bg-bg px-3 py-2 text-sm"
             />
             <button

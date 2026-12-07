@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { ActiveRecord, Membership } from "@/lib/api";
 
 // Beta 1 Section B — Multi-tenant UI. The switcher anchors the
@@ -41,6 +41,9 @@ export function RecordSwitcher({ active, memberships }: Props) {
   const [switching, setSwitching] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  // Two switchers can be mounted at once (sidebar + open mobile drawer).
+  const listId = useId();
 
   // Close on outside click.
   useEffect(() => {
@@ -54,20 +57,27 @@ export function RecordSwitcher({ active, memberships }: Props) {
     return () => document.removeEventListener("mousedown", handle);
   }, [open]);
 
-  // Close on Escape.
+  // Escape closes and puts focus back on the trigger; otherwise focus
+  // would sit on a record button that just unmounted.
   useEffect(() => {
     if (!open) return;
+    // Capture phase + stopPropagation: inside the mobile drawer, Escape
+    // closes this list first and leaves the drawer open.
     const handle = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key !== "Escape") return;
+      e.stopPropagation();
+      setOpen(false);
+      triggerRef.current?.focus();
     };
-    document.addEventListener("keydown", handle);
-    return () => document.removeEventListener("keydown", handle);
+    document.addEventListener("keydown", handle, true);
+    return () => document.removeEventListener("keydown", handle, true);
   }, [open]);
 
   async function switchTo(personRecordId: string) {
     if (switching) return;
     if (active && active.id === personRecordId) {
       setOpen(false);
+      triggerRef.current?.focus();
       return;
     }
     setSwitching(personRecordId);
@@ -100,6 +110,7 @@ export function RecordSwitcher({ active, memberships }: Props) {
         throw new Error(msg);
       }
       setOpen(false);
+      triggerRef.current?.focus();
       // Reload server components so the new cookie's active record
       // takes effect everywhere (timeline, dossier, ask, etc.).
       router.refresh();
@@ -125,12 +136,26 @@ export function RecordSwitcher({ active, memberships }: Props) {
   const onlyOne = memberships.length === 1;
 
   return (
-    <div ref={containerRef} className="relative mt-6">
+    <div
+      ref={containerRef}
+      className="relative mt-6"
+      onBlur={(e) => {
+        // relatedTarget is null when a click lands on something that
+        // takes no focus (Safari buttons included); the mousedown
+        // handler above covers outside clicks, so only close here when
+        // focus has moved to a real element outside the switcher.
+        const next = e.relatedTarget as Node | null;
+        if (open && next && !containerRef.current?.contains(next)) {
+          setOpen(false);
+        }
+      }}
+    >
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => !onlyOne && setOpen((p) => !p)}
-        aria-haspopup={onlyOne ? undefined : "listbox"}
         aria-expanded={onlyOne ? undefined : open}
+        aria-controls={onlyOne ? undefined : listId}
         disabled={onlyOne}
         className={
           "flex w-full items-center justify-between gap-2 rounded-md border border-muted/15 bg-bg px-3 py-2 text-left text-sm transition-colors " +
@@ -172,7 +197,8 @@ export function RecordSwitcher({ active, memberships }: Props) {
 
       {open && !onlyOne && (
         <div
-          role="listbox"
+          id={listId}
+          role="group"
           aria-label="Switch active record"
           className="absolute left-0 right-0 top-full z-50 mt-1 max-h-80 overflow-y-auto rounded-md border border-muted/15 bg-surface py-1 shadow-lg"
         >
@@ -183,12 +209,11 @@ export function RecordSwitcher({ active, memberships }: Props) {
               <button
                 key={m.person_record_id}
                 type="button"
-                role="option"
-                aria-selected={isActive}
+                aria-current={isActive ? "true" : undefined}
                 disabled={isSwitching}
                 onClick={() => switchTo(m.person_record_id)}
                 className={
-                  "flex w-full items-start justify-between gap-3 px-3 py-2 text-left text-sm transition-colors " +
+                  "flex w-full items-start justify-between gap-3 px-3 py-2 text-left text-sm transition-colors focus-visible:outline-offset-[-2px] " +
                   (isActive
                     ? "bg-bg font-medium text-ink"
                     : "text-ink hover:bg-bg")

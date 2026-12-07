@@ -423,6 +423,7 @@ function Control({
     return (
       <select
         disabled={disabled}
+        aria-label={setting.label}
         value={String(value ?? "")}
         onChange={(e) => onChange(e.target.value)}
         className="rounded-md border border-muted/30 bg-surface px-2 py-1 text-sm disabled:opacity-50"
@@ -440,6 +441,7 @@ function Control({
       <input
         type="number"
         disabled={disabled}
+        aria-label={setting.label}
         defaultValue={Number(value ?? 0)}
         onBlur={(e) => {
           const v = Number(e.target.value);
@@ -453,6 +455,7 @@ function Control({
     <input
       type="text"
       disabled={disabled}
+      aria-label={setting.label}
       defaultValue={String(value ?? "")}
       onBlur={(e) => onChange(e.target.value)}
       className="w-48 rounded-md border border-muted/30 bg-surface px-2 py-1 text-sm disabled:opacity-50"

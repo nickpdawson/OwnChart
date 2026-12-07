@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   Invitation,
   InvitationCreated,
@@ -137,7 +137,27 @@ export function InvitePanel({
     }
   }
 
+  // Keyboard focus follows the panel: into the link field when the
+  // invite is created (it has to be copied now), into the form when it
+  // opens, and back to "New invite" when either closes. Without this the
+  // focused button unmounts and focus drops to the top of the page.
+  const newInviteRef = useRef<HTMLButtonElement | null>(null);
+  const linkRef = useRef<HTMLInputElement | null>(null);
+  const emailRef = useRef<HTMLInputElement | null>(null);
+  const returnFocus = useRef(false);
+  useEffect(() => {
+    if (createdInvite) {
+      linkRef.current?.focus();
+    } else if (open) {
+      emailRef.current?.focus();
+    } else if (returnFocus.current) {
+      returnFocus.current = false;
+      newInviteRef.current?.focus();
+    }
+  }, [createdInvite, open]);
+
   function closeCreatedDialog() {
+    returnFocus.current = true;
     setCreatedInvite(null);
     setOpen(false);
     router.refresh();
@@ -189,6 +209,7 @@ export function InvitePanel({
         </div>
         {!open && !createdInvite && (
           <button
+            ref={newInviteRef}
             type="button"
             onClick={() => setOpen(true)}
             className="shrink-0 rounded-md border border-accent/40 bg-accent/10 px-3 py-1.5 text-sm text-accent hover:bg-accent/20"
@@ -200,24 +221,27 @@ export function InvitePanel({
 
       {createdInvite && (
         <div
-          role="dialog"
-          aria-modal="true"
+          role="region"
+          aria-labelledby="invite-created-title"
           className="mt-4 rounded-md border border-evidence/30 bg-evidence/5 p-4"
         >
-          <p className="text-sm font-medium text-evidence">
+          <p id="invite-created-title" className="text-sm font-medium text-evidence">
             Invite created — copy this link now
           </p>
-          <p className="mt-1 text-xs text-muted">
+          <p id="invite-created-warning" className="mt-1 text-xs text-muted">
             We don&apos;t store the link, only its hash. Once you close
             this, it&apos;s gone. If you lose it, revoke and re-issue.
           </p>
           <div className="mt-3 flex items-center gap-2">
             <input
+              ref={linkRef}
               type="text"
               readOnly
+              aria-label="Invite link"
+              aria-describedby="invite-created-warning"
               value={createdInvite.invite_url}
               onFocus={(e) => e.currentTarget.select()}
-              className="flex-1 rounded-md border border-muted/30 bg-bg/40 px-3 py-2 font-mono text-xs text-ink"
+              className="min-w-0 flex-1 rounded-md border border-muted/30 bg-bg/40 px-3 py-2 font-mono text-xs text-ink"
             />
             <button
               type="button"
@@ -252,6 +276,7 @@ export function InvitePanel({
               Email
             </label>
             <input
+              ref={emailRef}
               id="invite-email"
               type="email"
               value={email}
@@ -410,6 +435,7 @@ export function InvitePanel({
             <button
               type="button"
               onClick={() => {
+                returnFocus.current = true;
                 setOpen(false);
                 setError(null);
               }}

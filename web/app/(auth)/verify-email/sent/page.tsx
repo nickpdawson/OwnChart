@@ -6,7 +6,7 @@ import Link from "next/link";
 
 export default function VerifyEmailSentPage() {
   return (
-    <main className="mx-auto flex min-h-screen max-w-sm flex-col justify-center px-6">
+    <main id="main-content" tabIndex={-1} className="mx-auto flex min-h-screen max-w-sm flex-col justify-center px-6">
       <h1 className="font-serif text-3xl">Check your email</h1>
       <p className="mt-4 text-sm text-muted">
         Your account was created. We&rsquo;ve sent a link to verify your email

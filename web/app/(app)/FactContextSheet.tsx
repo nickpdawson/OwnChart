@@ -182,7 +182,7 @@ export function FactContextSheet() {
     <div
       role="dialog"
       aria-modal="true"
-      aria-labelledby="fact-context-title"
+      aria-labelledby="fact-context-label fact-context-title"
       className="fixed inset-0 z-50 flex"
     >
       {/* Scrim. Click closes. */}
@@ -190,21 +190,22 @@ export function FactContextSheet() {
         type="button"
         aria-label="Close fact context"
         onClick={close}
+        tabIndex={-1}
         className="absolute inset-0 bg-black/40"
       />
       {/* Sidesheet pane. */}
       <aside ref={paneRef} className="relative ml-auto h-full w-full max-w-xl overflow-y-auto bg-bg shadow-2xl">
         <div className="sticky top-0 z-10 flex items-baseline justify-between gap-3 border-b border-muted/15 bg-bg/95 px-6 py-4 backdrop-blur">
-          <p className="text-[10px] uppercase tracking-widest text-muted">
+          <p id="fact-context-label" className="text-[10px] uppercase tracking-widest text-muted">
             Fact context
           </p>
           <button
             ref={closeRef}
             type="button"
             onClick={close}
-            className="rounded-md px-2 py-1 text-sm text-muted hover:bg-muted/10 hover:text-ink"
+            className="min-h-11 rounded-md px-3 py-2 text-sm text-muted hover:bg-muted/10 hover:text-ink"
           >
-            Close ✕
+            Close <span aria-hidden="true">✕</span>
           </button>
         </div>
 

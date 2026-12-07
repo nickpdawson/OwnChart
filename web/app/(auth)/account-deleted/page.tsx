@@ -6,7 +6,7 @@ import Link from "next/link";
 
 export default function AccountDeletedPage() {
   return (
-    <main className="mx-auto flex min-h-screen max-w-sm flex-col justify-center px-6">
+    <main id="main-content" tabIndex={-1} className="mx-auto flex min-h-screen max-w-sm flex-col justify-center px-6">
       <h1 className="font-serif text-3xl">Your account is deleted</h1>
       <p className="mt-4 text-sm text-muted">
         Your account and the data you solely owned have been permanently

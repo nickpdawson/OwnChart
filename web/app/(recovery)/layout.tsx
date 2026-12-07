@@ -17,8 +17,12 @@ export default async function RecoveryLayout({
   const me = await getMe();
   if (!me) redirect("/login");
   return (
-    <div className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center px-6 py-12">
+    <main
+      id="main-content"
+      tabIndex={-1}
+      className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center px-6 py-12"
+    >
       {children}
-    </div>
+    </main>
   );
 }

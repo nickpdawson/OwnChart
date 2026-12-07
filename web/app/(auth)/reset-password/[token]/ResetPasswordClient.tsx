@@ -70,7 +70,7 @@ export function ResetPasswordClient({ token }: { token: string }) {
 
   if (done) {
     return (
-      <main className="mx-auto flex min-h-screen max-w-sm flex-col justify-center px-6">
+      <main id="main-content" tabIndex={-1} className="mx-auto flex min-h-screen max-w-sm flex-col justify-center px-6">
         <h1 className="font-serif text-3xl">Password updated</h1>
         <p className="mt-4 text-sm text-muted">
           Your password has been changed. Any other sessions were signed out.
@@ -88,7 +88,7 @@ export function ResetPasswordClient({ token }: { token: string }) {
 
   if (expired) {
     return (
-      <main className="mx-auto flex min-h-screen max-w-sm flex-col justify-center px-6">
+      <main id="main-content" tabIndex={-1} className="mx-auto flex min-h-screen max-w-sm flex-col justify-center px-6">
         <h1 className="font-serif text-3xl">Link expired</h1>
         <p className="mt-4 text-sm text-muted">
           This password reset link is invalid or has expired. Reset links are
@@ -105,7 +105,7 @@ export function ResetPasswordClient({ token }: { token: string }) {
   }
 
   return (
-    <main className="mx-auto flex min-h-screen max-w-sm flex-col justify-center px-6">
+    <main id="main-content" tabIndex={-1} className="mx-auto flex min-h-screen max-w-sm flex-col justify-center px-6">
       <h1 className="font-serif text-3xl">Choose a new password</h1>
       <p className="mt-2 text-sm text-muted">
         Pick something at least 8 characters long.

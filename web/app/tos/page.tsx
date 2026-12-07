@@ -12,7 +12,7 @@ export const metadata = {
 
 export default function TermsOfServicePage() {
   return (
-    <main className="mx-auto max-w-3xl px-6 py-16">
+    <main id="main-content" tabIndex={-1} className="mx-auto max-w-3xl px-6 py-16">
       <p className="text-sm uppercase tracking-widest text-muted">OwnChart</p>
       <h1 className="mt-2 font-serif text-3xl">Terms of Service</h1>
       <p className="mt-2 text-sm text-muted">Last updated 2026-05-09.</p>

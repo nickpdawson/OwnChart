@@ -11,7 +11,7 @@
 // The pickers (#2, #4) hit /api/episodes?q=... and /api/topics?q=... so the
 // user can search by title, alias, date, and kind (Events only).
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { EpisodeSummary, TopicSummary } from "@/lib/api";
 
 type SavedTarget =
@@ -36,7 +36,24 @@ export function SaveMenu({ conversationId, initialSavedTarget }: Props) {
   const [saved, setSaved] = useState<SavedTarget | null>(initialSavedTarget ?? null);
   const [error, setError] = useState<string | null>(null);
 
+  // Focus follows the panel: the heading when it opens or changes pane,
+  // the "Save / attach" button when it closes. Otherwise the button the
+  // user pressed unmounts and keyboard focus drops to the page top.
+  const headingRef = useRef<HTMLParagraphElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const returnFocus = useRef(false);
+  useEffect(() => {
+    if (open) {
+      headingRef.current?.focus();
+    } else if (returnFocus.current) {
+      returnFocus.current = false;
+      // After a save the trigger is replaced by the "Saved" banner.
+      (triggerRef.current ?? document.getElementById("save-menu-saved"))?.focus();
+    }
+  }, [open, pane]);
+
   function close() {
+    returnFocus.current = true;
     setOpen(false);
     setPane("menu");
     setError(null);
@@ -50,6 +67,7 @@ export function SaveMenu({ conversationId, initialSavedTarget }: Props) {
     return (
       <div className="mt-2">
         <button
+          ref={triggerRef}
           type="button"
           onClick={() => setOpen(true)}
           className="rounded-md border border-accent/40 px-3 py-1.5 text-sm text-accent hover:bg-accent/5"
@@ -61,9 +79,17 @@ export function SaveMenu({ conversationId, initialSavedTarget }: Props) {
   }
 
   return (
-    <section className="rounded-xl border border-accent/30 bg-accent/5 p-4">
-      <div className="flex items-baseline justify-between">
-        <p className="text-xs uppercase tracking-widest text-accent">
+    <section
+      aria-labelledby="save-menu-title"
+      className="rounded-xl border border-accent/30 bg-accent/5 p-4"
+    >
+      <div className="flex items-baseline justify-between gap-3">
+        <p
+          id="save-menu-title"
+          ref={headingRef}
+          tabIndex={-1}
+          className="text-xs uppercase tracking-widest text-accent focus:outline-none"
+        >
           {pane === "menu" && "Save or attach this chat"}
           {pane === "new_event" && "Save as new Event"}
           {pane === "attach_event" && "Attach to existing Event"}
@@ -80,7 +106,7 @@ export function SaveMenu({ conversationId, initialSavedTarget }: Props) {
       </div>
 
       {error && (
-        <p className="mt-3 rounded-md border border-caution/30 bg-caution/10 p-2 text-sm text-caution">
+        <p role="alert" className="mt-3 rounded-md border border-caution/30 bg-caution/10 p-2 text-sm text-caution">
           {error}
         </p>
       )}
@@ -162,7 +188,11 @@ function SavedBanner({ target, onMoreActions }: { target: SavedTarget; onMoreAct
   const label = target.kind === "event" ? "Event" : "Topic";
   const name = target.kind === "event" ? target.title : target.name;
   return (
-    <section className="mt-2 rounded-xl border border-evidence/40 bg-evidence/5 p-3">
+    <section
+      id="save-menu-saved"
+      tabIndex={-1}
+      className="mt-2 rounded-xl border border-evidence/40 bg-evidence/5 p-3"
+    >
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-sm">
         <span className="text-xs uppercase tracking-widest text-evidence">Saved</span>
         <span>
