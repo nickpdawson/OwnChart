@@ -499,3 +499,41 @@ def test_alembic_current_gate(ci: Yaml, tmp_path: Path, current: str, ok: bool) 
         [bash, "-c", script], env=env, capture_output=True, text=True
     )
     assert (result.returncode == 0) is ok, result.stdout + result.stderr
+
+
+# The mypy step under the runner's default `bash -e`, with a stub mypy.
+
+
+@pytest.mark.parametrize(("exit_code", "ok"), [(0, True), (1, True), (2, False)])
+def test_mypy_step_survives_findings_and_fails_on_a_crash(
+    ci: Yaml, tmp_path: Path, exit_code: int, ok: bool
+) -> None:
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash not available")
+    script = _step(ci["jobs"]["api-lint"], "Mypy (head + base)")["run"]
+    workspace = tmp_path / "ws"
+    venv_bin = workspace / "api" / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    runner_temp = tmp_path / "rt"
+    (runner_temp / "lint").mkdir(parents=True)
+    (runner_temp / "base" / "api").mkdir(parents=True)
+    stub = venv_bin / "mypy"
+    stub.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = --version ] && { echo "mypy stub"; exit 0; }\n'
+        'echo "ownchart/a.py:1: error: x  [misc]"\n'
+        f"exit {exit_code}\n"
+    )
+    stub.chmod(0o755)
+    env = {**os.environ, "GITHUB_WORKSPACE": str(workspace), "RUNNER_TEMP": str(runner_temp)}
+    result = subprocess.run(  # noqa: S603 - bash running the ci.yml step under test
+        [bash, "-e", "-c", script],
+        cwd=workspace / "api",
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) is ok, result.stdout + result.stderr
+    if ok:
+        assert (runner_temp / "lint" / "mypy-base.txt").read_text().startswith("ownchart/a.py")

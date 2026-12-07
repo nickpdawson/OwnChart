@@ -248,9 +248,11 @@ jobs:
           set -uo pipefail
           mypy="${GITHUB_WORKSPACE}/api/.venv/bin/mypy"
           "${mypy}" --version
+          # The default shell is `bash -e`; `|| rc=$?` keeps exit 1 from
+          # ending the step before the exit code is read.
           run_mypy() {
-            "${mypy}" ownchart --no-error-summary --show-error-codes > "$1"
-            rc=$?
+            rc=0
+            "${mypy}" ownchart --no-error-summary --show-error-codes > "$1" || rc=$?
             if [ "${rc}" -gt 1 ]; then
               echo "::error::mypy exited ${rc} in $(pwd)"
               cat "$1"
