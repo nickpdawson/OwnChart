@@ -531,7 +531,8 @@ async def test_admin_removal_storm_leaves_an_enabled_admin(
         responses = await _finish(tasks)
 
     _assert_no_server_errors(responses)
-    assert {r.status_code for r in responses} <= {200, 204, 403, 404, 409}, [
+    # 401: an admin disabled while its own delete was queued (ownchart#95).
+    assert {r.status_code for r in responses} <= {200, 204, 401, 403, 404, 409}, [
         (r.status_code, r.text) for r in responses
     ]
     assert await _active_admins(scratch) >= 1
