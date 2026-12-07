@@ -225,8 +225,14 @@ class DemoDeploy(Deploy):
         super().__init__(tmp_path)
         shutil.copy2(INFRA / "deploy-demo.sh", self.repo / "infra" / "deploy-demo.sh")
         (self.repo / "infra" / ".env.demo").write_text("POSTGRES_PASSWORD=demo\n")
-        # deploy-demo.sh rsyncs the whole tree; nothing remote is needed.
-        _write_exec(self.bin / "rsync", "#!/usr/bin/env bash\nexit 0\n")
+        # deploy-demo.sh rsyncs the whole tree; the "remote" only needs the
+        # smoke helper it runs after `up -d`.
+        _write_exec(
+            self.bin / "rsync",
+            "#!/usr/bin/env bash\n"
+            'mkdir -p "$FAKE_REMOTE_DIR/infra"\n'
+            'cp "$FAKE_REPO/infra/post-deploy-smoke.sh" "$FAKE_REMOTE_DIR/infra/"\n',
+        )
         _write_exec(self.bin / "docker", DOCKER_SHIM)
         # The demo script hands data dirs to uid 1000; the test user may not be it.
         _write_exec(self.bin / "chown", "#!/usr/bin/env bash\nexit 0\n")
@@ -242,6 +248,8 @@ class DemoDeploy(Deploy):
                 "OWNCHART_DEMO_HOST": "demo.invalid",
                 "OWNCHART_DEMO_DIR": str(self.remote),
                 "SHIM_LOG_DIR": str(self.logs),
+                "FAKE_REMOTE_DIR": str(self.remote),
+                "FAKE_REPO": str(self.repo),
                 **env,
             },
             capture_output=True,

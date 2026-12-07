@@ -1,9 +1,9 @@
 """infra/deploy.sh takes a verified pg_dump before `compose up` (ownchart#12).
 
 The api container runs `alembic upgrade head` when it starts, so every
-`compose up` is a migration. These tests run the real deploy.sh and
-infra/pre-deploy-backup.sh against shims for ssh, rsync, curl, sleep and
-docker. The ssh shim runs the "remote" command locally inside a temp
+`compose up` is a migration. These tests run the real deploy.sh,
+infra/pre-deploy-backup.sh and infra/post-deploy-smoke.sh against shims for
+ssh, rsync, curl, sleep and docker. The ssh shim runs the "remote" command locally inside a temp
 directory, so the remote half of the deploy is exercised too.
 
 No network, no docker, no real deploy target: the scripts are copied into
@@ -23,6 +23,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEPLOY_SH = REPO_ROOT / "infra" / "deploy.sh"
 BACKUP_SH = REPO_ROOT / "infra" / "pre-deploy-backup.sh"
+SMOKE_SH = REPO_ROOT / "infra" / "post-deploy-smoke.sh"
 
 DB_PASSWORD = "pgSENTINELpw0123456789"  # noqa: S105 - test sentinel
 ANTHROPIC_KEY = "sk-ant-SENTINELkey0123456789"
@@ -49,12 +50,81 @@ shift  # user@host
 exec bash -c "$*"
 """
 
-# rsync shim: the deploy only needs the helper script on the "remote".
+# rsync shim: the deploy only needs the helper scripts on the "remote".
 RSYNC_SHIM = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$SHIM_LOG_DIR/rsync_argv.log"
 mkdir -p "$FAKE_REMOTE_DIR/infra"
-cp "$FAKE_REPO/infra/pre-deploy-backup.sh" "$FAKE_REMOTE_DIR/infra/"
+cp "$FAKE_REPO/infra/pre-deploy-backup.sh" "$FAKE_REPO/infra/post-deploy-smoke.sh" \
+  "$FAKE_REMOTE_DIR/infra/"
 """
+
+# curl shim for the post-deploy smoke. Healthy by default. Per-URL status
+# sequences are comma lists consumed one per call; the last value repeats:
+#   FAKE_READYZ_CODES  default 200       ("000" = connection refused)
+#   FAKE_READYZ_BODY   body for a 200    (default: all components ok)
+#   FAKE_LOGIN_CODES   default 200
+READYZ_OK = (
+    '{"status":"ok","components":{"db":"ok","migrations":"ok",'
+    '"storage":"ok","redis":"ok","worker":"ok"}}'
+)
+READYZ_DEGRADED = (
+    '{"status":"degraded","components":{"db":"ok","migrations":"degraded",'
+    '"storage":"ok","redis":"ok","worker":"ok"}}'
+)
+CURL_SHIM = r"""#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$SHIM_LOG_DIR/curl_argv.log"
+out=/dev/stdout; fmt=""; url=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o|--output) out="$2"; shift 2 ;;
+    -w|--write-out) fmt="$2"; shift 2 ;;
+    -m|--max-time) shift 2 ;;
+    http*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+case "$url" in
+  */readyz) kind=READYZ ;;
+  */login) kind=LOGIN ;;
+  *) exit 0 ;;
+esac
+echo "CURL_${kind} ${url}" >> "$SHIM_LOG_DIR/events.log"
+counter="$SHIM_LOG_DIR/curl_${kind}.count"
+n=$(( $(cat "$counter" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$counter"
+codes_var="FAKE_${kind}_CODES"
+IFS=, read -r -a codes <<< "${!codes_var:-200}"
+idx=$(( n - 1 ))
+(( idx >= ${#codes[@]} )) && idx=$(( ${#codes[@]} - 1 ))
+code="${codes[$idx]}"
+if [[ "$code" == 000 ]]; then
+  [[ -n "$fmt" ]] && printf '000'
+  exit 7
+fi
+# "200stall": headers arrive, then the body times out (curl exit 28).
+if [[ "$code" == *stall ]]; then
+  code="${code%stall}"
+  printf '<html>' > "$out"
+  [[ -n "$fmt" ]] && printf '%s' "$code"
+  exit 28
+fi
+if [[ "$kind" == READYZ ]]; then
+  # Defaults are assigned apart from ${var:-...}: the JSON's braces would
+  # end the expansion early.
+  ok_body='__READYZ_OK__'
+  degraded_body='__READYZ_DEGRADED__'
+  if [[ "$code" == 200 ]]; then
+    body="${FAKE_READYZ_BODY-$ok_body}"
+  else
+    body="${FAKE_READYZ_ERR_BODY-$degraded_body}"
+  fi
+else
+  body="<html>login</html>"
+fi
+printf '%s' "$body" > "$out"
+[[ -n "$fmt" ]] && printf '%s' "$code"
+exit 0
+""".replace("__READYZ_OK__", READYZ_OK).replace("__READYZ_DEGRADED__", READYZ_DEGRADED)
 
 NOOP_SHIM = "#!/usr/bin/env bash\nexit 0\n"
 
@@ -62,6 +132,9 @@ NOOP_SHIM = "#!/usr/bin/env bash\nexit 0\n"
 #   FAKE_PG_CID      container id printed by `ps -a -q postgres` ("" = none)
 #   FAKE_PG_RUNNING  "1" if `ps --status running` should report it
 #   FAKE_DUMP        ok | fail | empty | corrupt | truncated
+#   FAKE_ALEMBIC_HEADS / FAKE_ALEMBIC_CURRENT  stdout of `alembic heads` /
+#                    `alembic current` (printf %b, so \n splits lines)
+#   FAKE_ALEMBIC_FAIL  heads | current: that command exits 1
 DOCKER_SHIM = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$SHIM_LOG_DIR/docker_argv.log"
 [[ "$1" == compose ]] || exit 99
@@ -114,6 +187,18 @@ case "$sub" in
     shift  # service
     all="$*"
     if [[ "$all" == *pg_isready* ]]; then exit 0; fi
+    if [[ "$all" == "alembic heads" || "$all" == "alembic current" ]]; then
+      which="${all#alembic }"
+      echo "ALEMBIC_${which}" >> "$SHIM_LOG_DIR/events.log"
+      echo "INFO  [alembic.runtime.migration] Context impl PostgresqlImpl." >&2
+      [[ "${FAKE_ALEMBIC_FAIL:-}" == "$which" ]] && { echo "connection refused" >&2; exit 1; }
+      if [[ "$which" == heads ]]; then
+        printf '%b\n' "${FAKE_ALEMBIC_HEADS-0057_epic_offline_access_scope (head)}"
+      else
+        printf '%b\n' "${FAKE_ALEMBIC_CURRENT-0057_epic_offline_access_scope (head)}"
+      fi
+      exit 0
+    fi
     if [[ "$all" == *pg_dump* ]]; then
       echo "PG_DUMP" >> "$SHIM_LOG_DIR/events.log"
       case "${FAKE_DUMP:-ok}" in
@@ -157,6 +242,7 @@ class Deploy:
             d.mkdir(parents=True)
         shutil.copy2(DEPLOY_SH, self.repo / "infra" / "deploy.sh")
         shutil.copy2(BACKUP_SH, self.repo / "infra" / "pre-deploy-backup.sh")
+        shutil.copy2(SMOKE_SH, self.repo / "infra" / "post-deploy-smoke.sh")
         (self.repo / "anthropic_dev_key.txt").write_text(ANTHROPIC_KEY + "\n")
         (self.remote / "infra" / ".env").write_text(
             "POSTGRES_USER=ownchart\n"
@@ -169,7 +255,7 @@ class Deploy:
         _write_exec(self.bin / "ssh", SSH_SHIM)
         _write_exec(self.bin / "rsync", RSYNC_SHIM)
         _write_exec(self.bin / "docker", DOCKER_SHIM)
-        _write_exec(self.bin / "curl", NOOP_SHIM)
+        _write_exec(self.bin / "curl", CURL_SHIM)
         _write_exec(self.bin / "sleep", NOOP_SHIM)
 
     @property
