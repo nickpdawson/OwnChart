@@ -14,10 +14,20 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Annotated, Any
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    UploadFile,
+    status,
+)
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import func, select
@@ -43,6 +53,7 @@ from ..models.extracted_fact import ExtractedFact
 from ..models.extraction_job import ExtractionJob
 from ..models.source_document import SourceDocument
 from ..models.user import User
+from ..workers.pdf_render_job import enqueue_pdf_render, render_pdf_source
 
 router = APIRouter()
 log = get_logger("ownchart.routes.sources")
@@ -92,6 +103,10 @@ class SourceDetail(SourceSummary):
     vision_status: str | None = None
     vision_structured_fact_count: int | None = None
     vision_relevance_score: int | None = None
+    # PDF page render + OCR lifecycle (#21): pending | rendering |
+    # completed | failed. None for non-PDF sources and for PDFs rendered
+    # before rendering moved to the worker.
+    pdf_render_status: str | None = None
 
 
 def _to_summary(s: SourceDocument) -> SourceSummary:
@@ -214,6 +229,7 @@ async def get_source(
         vision_status=vision_status,
         vision_structured_fact_count=vision_sf,
         vision_relevance_score=vision_relev,
+        pdf_render_status=rm.get(pdf.RENDER_STATUS_KEY),
     )
 
 
@@ -665,11 +681,21 @@ async def upload_voice(
 @router.post("/pdf", status_code=status.HTTP_201_CREATED)
 async def upload_pdf(
     request: Request,
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     source_label: str | None = Form(default=None),
     ctx: AuthContext = Depends(require_role("caregiver")),
     db: AsyncSession = Depends(get_session),
+    upload_audit: Annotated[dict[str, str] | None, Depends(upload_audit_dep)] = None,
 ) -> SourceDetail:
+    """Store a PDF and return 201 as soon as the source is persisted.
+
+    Page render + OCR used to run here, on the event loop, and a large
+    scan stalled the whole api for minutes (#21). They now run in the
+    `render_pdf_source` worker job. The response carries
+    `pdf_render_status = "pending"`; page_renders, anchors, OCR text and
+    the pdf → fax_pdf refinement appear when the job finishes.
+    """
     # M02 perimeter (Batch 2c).
     user = ctx.user
     if file.content_type and file.content_type not in {"application/pdf", "application/x-pdf"}:
@@ -697,7 +723,7 @@ async def upload_pdf(
         id=src_id,
         owner_user_id=user.id,
         person_record_id=ctx.active_record_id,
-        source_type="pdf",  # process_pdf_source flips to fax_pdf if appropriate
+        source_type="pdf",  # the render job flips to fax_pdf if image-only
         original_filename=file.filename,
         storage_uri=blob.storage_uri,
         hash=f"sha256:{blob.sha256}",
@@ -705,26 +731,43 @@ async def upload_pdf(
         acquired_at=datetime.now(timezone.utc),
         source_system="patient_upload",
         source_label=source_label,
-        raw_metadata={
-            "deduplicated": blob.already_existed,
-            "size_bytes": blob.size_bytes,
-        },
+        raw_metadata=stamp_raw_metadata(
+            {
+                "deduplicated": blob.already_existed,
+                "size_bytes": blob.size_bytes,
+                pdf.RENDER_STATUS_KEY: pdf.RENDER_PENDING,
+            },
+            upload_audit,
+        ),
     )
     db.add(src)
-    await db.flush()
-
-    # Render pages, create per-page anchors, run Tesseract OCR if no text layer.
-    pdf_stats = await pdf.process_pdf_source(db, src, raw, refine_source_type=True)
-
     await db.commit()
     await db.refresh(src)
+
+    # The row is committed before the job is queued, so the worker always
+    # finds it. If Redis is down, render in this process after the
+    # response is sent; the job keeps render + OCR in a thread either way.
+    # A source that still ends up stranded is requeued at worker startup.
+    queued = True
+    try:
+        await enqueue_pdf_render(str(src.id))
+    except Exception as e:  # noqa: BLE001
+        queued = False
+        log.warning(
+            "pdf_render_enqueue_failed",
+            source_id=str(src.id),
+            error_type=type(e).__name__,
+        )
+        background_tasks.add_task(render_pdf_source, {}, str(src.id))
 
     log.info(
         "pdf_uploaded",
         source_id=str(src.id),
-        page_count=pdf_stats["page_count"],
-        any_text=pdf_stats["any_page_has_text"],
-        ocr_ran=pdf_stats["ocr_ran"],
+        size_bytes=blob.size_bytes,
+        deduplicated=blob.already_existed,
+        render_queued=queued,
+        client_batch_id=(upload_audit or {}).get("client_batch_id"),
+        client_item_id=(upload_audit or {}).get("client_item_id"),
     )
     return SourceDetail(
         **_to_summary(src).model_dump(),
@@ -735,6 +778,7 @@ async def upload_pdf(
         raw_metadata=src.raw_metadata,
         exif_metadata=src.exif_metadata,
         has_gps=False,
+        pdf_render_status=(src.raw_metadata or {}).get(pdf.RENDER_STATUS_KEY),
     )
 
 
@@ -1351,6 +1395,20 @@ async def extract_facts_from_source(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Vision extraction supports pdf/fax_pdf sources, got {src.source_type}",
+        )
+    # Vision reads the page renders. Before the render job finishes there
+    # are none, and a job queued now would "complete" with zero pages.
+    # Plain-string details: the web button interpolates `detail` as text.
+    render_status = (src.raw_metadata or {}).get(pdf.RENDER_STATUS_KEY)
+    if render_status in pdf.RENDER_IN_FLIGHT:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This PDF's pages are still being prepared. Try again in a minute.",
+        )
+    if render_status == pdf.RENDER_FAILED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="OwnChart couldn't read the pages of this PDF. Upload it again to retry.",
         )
 
     # If an in-flight job already exists, return it instead of erroring.

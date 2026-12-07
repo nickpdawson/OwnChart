@@ -210,6 +210,11 @@ async def extract_pages_task(ctx: dict[str, Any], job_id: str) -> dict[str, Any]
 
 
 from .auto_export_job import process_auto_export_push  # noqa: E402
+from .pdf_render_job import (  # noqa: E402
+    reenqueue_stranded_pdf_renders,
+    render_pdf_source,
+    sweep_stale_pdf_renders_cron,
+)
 
 
 async def _reenqueue_stranded_jobs(ctx: dict[str, Any]) -> None:
@@ -258,6 +263,19 @@ async def _reenqueue_stranded_jobs(ctx: dict[str, Any]) -> None:
                     job_id=str(job.id),
                     error=f"{type(e).__name__}: {e}",
                 )
+
+
+async def _on_startup(ctx: dict[str, Any]) -> None:
+    """Recover work a previous worker left half done: vision jobs, then
+    PDF renders (#21). One failing must not skip the other."""
+    try:
+        await _reenqueue_stranded_jobs(ctx)
+    except Exception as e:  # noqa: BLE001
+        log.warning("orphan_recovery_crashed", error_type=type(e).__name__)
+    try:
+        await reenqueue_stranded_pdf_renders(ctx)
+    except Exception as e:  # noqa: BLE001
+        log.warning("pdf_render_recovery_crashed", error_type=type(e).__name__)
 
 
 async def process_personal_photo(ctx: dict[str, Any], source_id: str) -> dict[str, Any]:
@@ -537,6 +555,7 @@ class WorkerSettings:
         process_auto_export_push,
         process_personal_photo,
         sync_google_calendar_source,
+        render_pdf_source,
     ]
     # HIGH-6: run the export purge at the top of every hour. `cron` with
     # only `minute` set fires once per hour (arq matches any hour/day).
@@ -549,8 +568,11 @@ class WorkerSettings:
         # fields ⇒ fires at second 0 of every minute) + immediately at
         # startup so /readyz sees a live worker as soon as it boots.
         cron(worker_heartbeat_cron, run_at_startup=True),
+        # #21: requeue PDF renders whose enqueue was lost or whose api-side
+        # fallback died, without waiting for a worker restart.
+        cron(sweep_stale_pdf_renders_cron, minute={5, 20, 35, 50}, run_at_startup=False),
     ]
-    on_startup = _reenqueue_stranded_jobs
+    on_startup = _on_startup
     max_jobs = 2  # one extraction is plenty heavy; cap concurrency
     # Default Arq job_timeout is 300s, which is comically short for our
     # use case — a 100-page PDF at ~30s/page takes ~50 min. Bump to
