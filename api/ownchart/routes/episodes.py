@@ -33,6 +33,7 @@ from ..core.rate_limit import enforce_demo_ai_budget
 from ..llm.episode_intelligence import run_episode_intelligence
 from ..models.audit_event import AuditEvent
 from ..models.episode import Episode, EpisodeMember
+from ..models.extracted_fact import ExtractedFact
 from ..models.sensemaking_candidate import SensemakingCandidate
 
 router = APIRouter()
@@ -95,6 +96,23 @@ async def run_intelligence_route(
             status.HTTP_400_BAD_REQUEST,
             detail="One of fact_id, episode_id, or natural_language is required.",
         )
+    # ownchart#27: the fact or event must be one this caller can read in
+    # the active record (the rule get_episode_route applies). Without
+    # this, another record's id sent its text to the model and copied
+    # its label into a conversation in this caller's record.
+    if body.fact_id is not None:
+        fact = await db.get(ExtractedFact, body.fact_id)
+        if fact is None or fact.person_record_id != ctx.active_record_id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND)
+    if body.episode_id is not None:
+        ep = await db.get(Episode, body.episode_id)
+        if (
+            ep is None
+            or ep.user_id != user.id
+            or ep.person_record_id != ctx.active_record_id
+            or not _episode_visible_in_demo(ep, request)
+        ):
+            raise HTTPException(status.HTTP_404_NOT_FOUND)
     # G-1: Episode Intelligence is a billed multi-pass LLM call — bound
     # it on the shared public demo (per visitor session + per IP / day).
     # No-op outside demo mode.
