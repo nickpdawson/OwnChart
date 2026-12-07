@@ -194,3 +194,12 @@ IOS_PARITY_2026_*.md
 /Working Docs/
 # Output of the /play creative skill — local-only.
 /play/
+
+# Root-only local state, captures, and review scratch (may contain PHI).
+# Public documentation and site/screenshots/ must remain publishable.
+/.wrangler/
+/screenshots/
+/audit_*.md
+/sol_*.md
+# Syncthing partial-transfer files at repo root are never source artifacts.
+/.syncthing.*.tmp
