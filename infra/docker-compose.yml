@@ -1,9 +1,28 @@
 # OwnChart — Phase 1 stack.
 #
-# Public surface: only port 8800 (web). Postgres and Redis bind to loopback
-# only so a misconfigured firewall can't expose them. The api binds to
-# loopback as well; browsers reach it via the web container's same-origin
-# /api/* rewrite (see web/next.config.mjs).
+# Public surface: only port 8800 (web). The api publishes on loopback only;
+# browsers reach it via the web container's same-origin /api/* rewrite (see
+# web/next.config.mjs). Postgres and Redis publish no host port at all.
+#
+# Networks (sol_20260720 P1-5, ownchart#47):
+#   edge  web, api, worker. Has a route out: api and worker call Anthropic,
+#         EHR FHIR servers, Google and SMTP. web only talks to api:8000.
+#   data  internal (no route out, no published ports): postgres, redis, and
+#         the api/worker/migrate containers that use them. web is not on it.
+# Back up and inspect the database with `docker compose exec postgres ...`
+# (infra/pre-deploy-backup.sh does), not through a host port.
+#
+# Upstream images are pinned to an exact tag plus the multi-arch index
+# digest (linux/amd64 + linux/arm64). Bump both together.
+#
+# Moving an existing install onto these networks: the old postgres container
+# sits on the old default network, and deploy.sh starts postgres with
+# --no-recreate before migrating, so take the stack down once before the
+# first deploy that carries this file: `bash infra/deploy.sh --down` (add
+# `--target <name>` when deploy.env lists more than one target, e.g. levi).
+# Without it the migrate step cannot resolve postgres and the deploy stops
+# with the old stack still serving. A plain `docker compose up -d` needs no
+# extra step: compose recreates postgres because its networks changed.
 #
 # Run from the repo root:
 #   docker compose -f infra/docker-compose.yml --env-file infra/.env up -d --build
@@ -13,8 +32,17 @@ name: ownchart
 
 services:
   postgres:
-    image: pgvector/pgvector:pg16
+    # The plain pg16 tag is bookworm today; name it so a base-OS switch
+    # (glibc collation change) is a deliberate edit, not a pull.
+    image: pgvector/pgvector:0.8.7-pg16-bookworm@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
     restart: unless-stopped
+    # shm_size counts against mem_limit. ~100 backends + parallel workers.
+    mem_limit: 2g
+    pids_limit: 512
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - data
     # Docker's default /dev/shm is 64 MB. Postgres parallel workers
     # allocate dynamic shared memory there and fail with "could not
     # resize shared memory segment ... No space left on device" under
@@ -28,8 +56,6 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-ownchart}
     volumes:
       - ../data/postgres:/var/lib/postgresql/data
-    ports:
-      - "127.0.0.1:8802:5432"
     # TCP, not the socket: on a fresh data dir the image's init server
     # listens on the socket only, and a socket check would let migrate
     # connect over TCP before the real server is up.
@@ -42,11 +68,16 @@ services:
       start_period: 60s
 
   redis:
-    image: redis:7-alpine
+    image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     restart: unless-stopped
     command: ["redis-server", "--save", "", "--appendonly", "no"]
-    ports:
-      - "127.0.0.1:8803:6379"
+    # arq queue only. No maxmemory: evicting queued jobs would lose work.
+    mem_limit: 512m
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -59,6 +90,18 @@ services:
       dockerfile: Dockerfile
     image: ownchart-api
     restart: unless-stopped
+    # Uploads are capped at 50 MB and PDF pages render one at a time under a
+    # pixel cap (ingest/limits.py, ingest/pdf.py), with tesseract as a
+    # subprocess. 4g leaves room for a large scan plus the request load.
+    mem_limit: 4g
+    pids_limit: 512
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - edge
+      - data
     depends_on:
       postgres:
         condition: service_healthy
@@ -146,6 +189,15 @@ services:
       dockerfile: Dockerfile
     image: ownchart-api
     restart: "no"
+    mem_limit: 1g
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Reaches postgres only; needs no route out.
+    networks:
+      - data
     depends_on:
       postgres:
         condition: service_healthy
@@ -166,6 +218,17 @@ services:
       dockerfile: Dockerfile
     image: ownchart-api
     restart: unless-stopped
+    # max_jobs = 2 extractions at once (workers/vision_extract_job.py), each
+    # rendering pages one at a time.
+    mem_limit: 4g
+    pids_limit: 512
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - edge
+      - data
     depends_on:
       postgres:
         condition: service_healthy
@@ -198,6 +261,17 @@ services:
       context: ../web
       dockerfile: Dockerfile
     restart: unless-stopped
+    # Runtime only (node server.js); the Next build runs in `docker build`,
+    # which this limit does not touch.
+    mem_limit: 1g
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Talks to api:8000 only. Not on data: no path to postgres or redis.
+    networks:
+      - edge
     depends_on:
       - api
     environment:
@@ -213,3 +287,8 @@ services:
       # ONLY public port. A reverse proxy (Nginx Proxy Manager, Caddy,
       # Traefik, etc.) should terminate TLS and forward here.
       - "0.0.0.0:8800:3000"
+
+networks:
+  edge: {}
+  data:
+    internal: true

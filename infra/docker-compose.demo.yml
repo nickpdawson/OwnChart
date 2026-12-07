@@ -1,8 +1,18 @@
 # OwnChart — public demo stack (demo.ownchart.me).
 #
-# Parallel deployment: own postgres volume, own redis, isolated
-# network, runs alongside the production stack on the same host.
-# Reverse proxy (NPM) routes demo.ownchart.me → host:9988 (web).
+# Parallel deployment: own postgres volume, own redis, own networks
+# (ownchart-demo_edge / ownchart-demo_data), runs alongside the production
+# stack on the same host. Reverse proxy (NPM) routes demo.ownchart.me →
+# host:9988 (web).
+#
+# Limits, networks and pinned upstream images match infra/docker-compose.yml;
+# see the notes at the top of that file (ownchart#47). Postgres and Redis
+# publish no host port and sit on the internal data network only. Before the
+# first deploy that carries this file, run `bash infra/deploy-demo.sh --down`
+# once: deploy-demo.sh starts postgres with --no-recreate before migrating,
+# so the old container would stay on the old default network, migrate could
+# not resolve postgres, and the deploy would stop with the old stack still
+# serving. A plain `docker compose up -d` needs no extra step.
 #
 # Read-only enforcement is layered:
 #   1. API: OWNCHART_DEMO_MODE=true middleware rejects mutating
@@ -22,8 +32,14 @@ name: ownchart-demo
 
 services:
   postgres:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:0.8.7-pg16-bookworm@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
     restart: unless-stopped
+    mem_limit: 2g
+    pids_limit: 512
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - data
     # See infra/docker-compose.yml: the 64 MB default /dev/shm starves
     # parallel-query workers under load.
     shm_size: 256m
@@ -33,9 +49,6 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-ownchart_demo}
     volumes:
       - ../data-demo/postgres:/var/lib/postgresql/data
-    ports:
-      # Loopback only; distinct port from production stack (8802).
-      - "127.0.0.1:9982:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-ownchart} -d ${POSTGRES_DB:-ownchart_demo}"]
       interval: 5s
@@ -45,11 +58,15 @@ services:
       start_period: 60s
 
   redis:
-    image: redis:7-alpine
+    image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     restart: unless-stopped
     command: ["redis-server", "--save", "", "--appendonly", "no"]
-    ports:
-      - "127.0.0.1:9983:6379"
+    mem_limit: 512m
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -62,6 +79,15 @@ services:
       dockerfile: Dockerfile
     image: ownchart-demo-api
     restart: unless-stopped
+    mem_limit: 4g
+    pids_limit: 512
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - edge
+      - data
     depends_on:
       postgres:
         condition: service_healthy
@@ -137,6 +163,14 @@ services:
       dockerfile: Dockerfile
     image: ownchart-demo-api
     restart: "no"
+    mem_limit: 1g
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - data
     depends_on:
       postgres:
         condition: service_healthy
@@ -153,6 +187,15 @@ services:
       dockerfile: Dockerfile
     image: ownchart-demo-api
     restart: unless-stopped
+    mem_limit: 4g
+    pids_limit: 512
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - edge
+      - data
     depends_on:
       postgres:
         condition: service_healthy
@@ -183,6 +226,14 @@ services:
       context: ../web
       dockerfile: Dockerfile
     restart: unless-stopped
+    mem_limit: 1g
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - edge
     depends_on:
       - api
     environment:
@@ -195,3 +246,8 @@ services:
     ports:
       # Public demo port — NPM forwards demo.ownchart.me here.
       - "0.0.0.0:9988:3000"
+
+networks:
+  edge: {}
+  data:
+    internal: true

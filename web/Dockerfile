@@ -1,5 +1,8 @@
 # OwnChart web container — Next.js 15 standalone build
-FROM node:22-bookworm-slim AS deps
+# All three stages use the same node image, pinned to an exact tag plus the
+# multi-arch index digest (linux/amd64 + linux/arm64), ownchart#47. Bump the
+# tag and digest together in all three FROM lines.
+FROM node:22.23.5-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS deps
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
 # Require package-lock.json explicitly (no glob) and use `npm ci`, which
@@ -8,14 +11,14 @@ ENV NEXT_TELEMETRY_DISABLED=1
 COPY package.json package-lock.json ./
 RUN npm ci
 
-FROM node:22-bookworm-slim AS builder
+FROM node:22.23.5-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS builder
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 RUN npm run build
 
-FROM node:22-bookworm-slim AS runtime
+FROM node:22.23.5-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS runtime
 WORKDIR /app
 
 # Next's standalone server.js listens on $HOSTNAME:$PORT. Docker sets
