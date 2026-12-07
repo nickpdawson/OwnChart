@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     session_max_age_seconds: int = 60 * 60 * 24 * 14
 
     data_dir: Path = Field(default=Path("/data"))
+    # Hard cap on one export job's files, all formats together (#26).
+    # The runner stops before writing past it and marks the job failed.
+    export_max_bytes: int = Field(default=250 * 1024 * 1024, ge=1024 * 1024)
 
     anthropic_api_key: SecretStr | None = Field(default=None)
     anthropic_default_model: str = Field(default="claude-opus-4-7")

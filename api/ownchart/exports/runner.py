@@ -1,42 +1,45 @@
-"""Slice 4 export runner — the build → map → persist pipeline.
+"""Export rendering: snapshot → files on disk, under a hard size cap.
 
-A single async function that takes an ExportJob and runs:
-  1. Build the snapshot (record-scoped, read-only).
-  2. Render mapper output(s) per ``job.requested_format``.
-  3. Write files to ``<data_dir>/exports/<job_id>/<filename>``.
-  4. Create ExportFile rows with byte_size + sha256.
-  5. Transition job to ``completed`` + set ``expires_at``.
+The worker job (``workers/export_job.py``) owns the lifecycle: claim,
+progress, completion, failure, audit. This module owns the bytes:
 
-On failure: job transitions to ``failed`` with error_message; no
-ExportFile rows written. The caller (route layer for the skeleton,
-arq worker in a later wiring) handles the AuditEvent insert — runner
-is pure pipeline.
+  * ``render_export_file`` streams one mapper's output into the run's
+    own staging directory ``<data_dir>/exports/<job_id>/.run-<claim>/``
+    through a ``.part`` file, counting bytes as it goes. Staging is per
+    run, so two runs of one job (a recovered job racing a run that is
+    still alive) never touch each other's files; cleanup removes only the
+    caller's staging directory.
+  * ``publish_run`` moves a finished run's files into the job directory.
+    The worker calls it only while it holds the row lock and its claim.
+  * The cap is checked before each block is written, so an export that
+    would exceed it stops at the first block over the line, never with a
+    full-size file on disk. The partial ``.part`` file is removed on any
+    failure or cancellation. The cap bounds disk; the snapshot and the
+    text mapper's line list are still built in memory first.
 
-The skeleton runs INLINE from the POST handler. Future wiring can
-enqueue this same function via arq without changing the contract;
-the function signature already takes a session + job id, both arq-
-serializable.
+Error strings carry the cap and a class name only. Mapper or filesystem
+messages can echo record text, and ``error_message`` is returned to
+clients.
 """
 
 from __future__ import annotations
 
 import hashlib
 import logging
+import os
+import shutil
+import threading
 import uuid
-from datetime import datetime, timezone
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from .expiry import compute_export_expiry
 from .mappers import (
-    canonical_ownchart_json_mapper,
-    human_readable_txt_mapper,
-    pictal_health_json_mapper,
+    iter_canonical_ownchart_json,
+    iter_human_readable_txt,
+    iter_pictal_health_json,
 )
-from .snapshot import build_export_snapshot
+from .snapshot import ExportSnapshot
 
 log = logging.getLogger("ownchart.exports.runner")
 
@@ -47,105 +50,202 @@ _FILENAME_FOR_TYPE: dict[str, str] = {
     "pictal_json": "pictal_health.json",
 }
 
+# Mapper text is joined into blocks of about this many bytes before the
+# cap check and the write. The cap can be overshot in memory by at most
+# one block; nothing past the cap reaches disk.
+_BLOCK_BYTES = 1024 * 1024
+_MIB = 1024 * 1024
+
+SIZE_LIMIT_CODE = "ExportSizeLimitExceeded"
+
+
+class ExportSizeLimitExceeded(Exception):
+    """The export grew past ``export_max_bytes``. The message is safe to
+    show to the user: it names the cap and nothing from the record."""
+
+    code = SIZE_LIMIT_CODE
+
+    def __init__(self, max_bytes: int) -> None:
+        self.max_bytes = max_bytes
+        super().__init__(
+            f"Export exceeds the maximum allowed size of {max_bytes // _MIB} MB."
+        )
+
+
+class ExportPathError(Exception):
+    """The export directory is not a plain directory (e.g. a symlink)."""
+
+
+class ExportCancelled(Exception):
+    """Raised inside the render thread when the job was cancelled
+    (worker shutdown, job timeout, user delete)."""
+
+
+@dataclass(frozen=True)
+class RenderedFile:
+    file_type: str
+    path: Path
+    byte_size: int
+    sha256: str
+
+
+def file_types_for(requested_format: str) -> list[str]:
+    """Files one job produces. ``all`` is the canonical JSON plus the
+    text packet; Pictal JSON is opt-in only."""
+    if requested_format == "all":
+        return ["ownchart_json", "txt"]
+    if requested_format not in _FILENAME_FOR_TYPE:
+        raise ValueError("unknown requested_format")
+    return [requested_format]
+
 
 def _exports_root(data_dir: Path) -> Path:
     return Path(data_dir) / "exports"
 
 
 def _job_dir(data_dir: Path, job_id: uuid.UUID) -> Path:
-    return _exports_root(data_dir) / str(job_id)
+    # job_id is a UUID, never user text, so the path cannot escape
+    # <data_dir>/exports.
+    return _exports_root(data_dir) / str(uuid.UUID(str(job_id)))
 
 
-async def run_export_job(
-    db: AsyncSession,
+def _text_chunks(file_type: str, snapshot: ExportSnapshot) -> Iterator[str]:
+    if file_type == "ownchart_json":
+        return iter_canonical_ownchart_json(snapshot)
+    if file_type == "txt":
+        return iter_human_readable_txt(snapshot)
+    if file_type == "pictal_json":
+        return iter_pictal_health_json(snapshot)
+    raise ValueError("unknown file_type")
+
+
+def _blocks(pieces: Iterable[str], cancel: threading.Event | None) -> Iterator[bytes]:
+    """Join mapper text into ~1 MiB UTF-8 blocks, checking for
+    cancellation between pieces."""
+    buf: list[str] = []
+    size = 0
+    for piece in pieces:
+        if cancel is not None and cancel.is_set():
+            raise ExportCancelled()
+        buf.append(piece)
+        # len(str) undercounts UTF-8 bytes; the exact count is taken on
+        # the encoded block below, so this only decides when to flush.
+        size += len(piece)
+        if size >= _BLOCK_BYTES:
+            yield "".join(buf).encode("utf-8")
+            buf.clear()
+            size = 0
+    if buf:
+        yield "".join(buf).encode("utf-8")
+
+
+def write_capped(
+    final_path: Path,
+    blocks: Iterable[bytes],
     *,
-    job_id: uuid.UUID,
-    data_dir: Path,
-    now: datetime | None = None,
-) -> None:
-    """Execute one export job end-to-end. Mutates the job row to
-    reflect lifecycle (running → completed / failed) and writes
-    ExportFile rows on success.
+    budget: int,
+    max_bytes: int,
+    cancel: threading.Event | None = None,
+) -> tuple[int, str]:
+    """Write ``blocks`` to ``final_path`` through a ``.part`` file.
 
-    Idempotent on retry: if the job is already ``completed`` or
-    ``failed``, returns without re-running. Re-issuing a failed
-    job requires explicit status reset (out of scope for Slice 4).
+    ``budget`` is what is left of ``max_bytes`` for this file. Raises
+    ``ExportSizeLimitExceeded`` before writing the first block that
+    would cross it. The ``.part`` file is opened with O_EXCL|O_NOFOLLOW
+    (a planted file or symlink is refused, not followed) and removed on
+    any exception. Returns (byte_size, sha256 hex).
     """
-    from ..models.export_file import ExportFile
-    from ..models.export_job import ExportJob
-
-    job = (await db.execute(
-        select(ExportJob).where(ExportJob.id == job_id)
-    )).scalar_one()
-
-    if job.status in ("completed", "failed"):
-        log.info("export_run_skipped_terminal status=%s job=%s",
-                 job.status, job_id)
-        return
-
-    now_dt = now or datetime.now(timezone.utc)
-    job.status = "running"
-    job.started_at = now_dt
-    await db.flush()
-
+    part = final_path.with_name(final_path.name + ".part")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(part, flags, 0o600)
+    total = 0
+    digest = hashlib.sha256()
     try:
-        snapshot = await build_export_snapshot(
-            db,
-            person_record_id=job.person_record_id,
-            now=now_dt,
-            filters=job.filters,
-        )
-
-        out_dir = _job_dir(data_dir, job.id)
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-        types_to_render: list[str]
-        if job.requested_format == "all":
-            types_to_render = ["ownchart_json", "txt"]
-        else:
-            types_to_render = [job.requested_format]
-
-        for file_type in types_to_render:
-            if file_type == "ownchart_json":
-                payload = canonical_ownchart_json_mapper(snapshot)
-            elif file_type == "txt":
-                payload = human_readable_txt_mapper(snapshot)
-            elif file_type == "pictal_json":
-                payload = pictal_health_json_mapper(snapshot)
-            else:
-                raise ValueError(f"unknown file_type {file_type!r}")
-
-            filename = _FILENAME_FOR_TYPE[file_type]
-            file_path = out_dir / filename
-            file_path.write_bytes(payload)
-
-            db.add(ExportFile(
-                id=uuid.uuid4(),
-                export_job_id=job.id,
-                person_record_id=job.person_record_id,
-                file_type=file_type,
-                storage_uri=f"file://{file_path}",
-                byte_size=len(payload),
-                sha256=hashlib.sha256(payload).hexdigest(),
-            ))
-
-        completion = datetime.now(timezone.utc) if now is None else now
-        job.status = "completed"
-        job.completed_at = completion
-        job.expires_at = compute_export_expiry(completed_at=completion)
-        await db.flush()
-    except Exception as exc:  # noqa: BLE001
-        failed_at = datetime.now(timezone.utc) if now is None else now
-        job.status = "failed"
-        job.failed_at = failed_at
-        # Keep the message bounded — never leak unbounded PHI text.
-        job.error_message = f"{type(exc).__name__}: {exc}"[:512]
-        await db.flush()
-        log.warning(
-            "export_run_failed job=%s exc_type=%s",
-            job_id, type(exc).__name__, exc_info=True,
-        )
+        with os.fdopen(fd, "wb") as fh:
+            for block in blocks:
+                if cancel is not None and cancel.is_set():
+                    raise ExportCancelled()
+                if total + len(block) > budget:
+                    raise ExportSizeLimitExceeded(max_bytes)
+                total += len(block)
+                digest.update(block)
+                fh.write(block)
+        os.replace(part, final_path)
+    except BaseException:
+        try:
+            part.unlink()
+        except FileNotFoundError:
+            pass
         raise
+    return total, digest.hexdigest()
+
+
+_RUN_PREFIX = ".run-"
+
+
+def _run_dir(data_dir: Path, job_id: uuid.UUID, claim: str) -> Path:
+    if not claim.isalnum():
+        raise ExportPathError()
+    return _job_dir(data_dir, job_id) / f"{_RUN_PREFIX}{claim}"
+
+
+def prepare_run_dir(*, data_dir: Path, job_id: uuid.UUID, claim: str) -> Path:
+    """Create an empty staging directory for one run. Other runs'
+    staging directories are left alone."""
+    job_dir = _job_dir(data_dir, job_id)
+    job_dir.mkdir(parents=True, exist_ok=True)
+    if job_dir.is_symlink() or not job_dir.is_dir():
+        raise ExportPathError()
+    run_dir = _run_dir(data_dir, job_id, claim)
+    discard_run_dir(data_dir=data_dir, job_id=job_id, claim=claim)
+    run_dir.mkdir(mode=0o700)
+    return run_dir
+
+
+def discard_run_dir(*, data_dir: Path, job_id: uuid.UUID, claim: str) -> None:
+    """Remove one run's staging directory. Tolerates it being gone."""
+    run_dir = _run_dir(data_dir, job_id, claim)
+    if run_dir.is_symlink():
+        run_dir.unlink(missing_ok=True)
+        return
+    shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def publish_run(
+    *, data_dir: Path, job_id: uuid.UUID, claim: str, files: list[RenderedFile],
+) -> list[RenderedFile]:
+    """Move a run's files into the job directory and drop its staging
+    directory. Returns the files at their published paths."""
+    job_dir = _job_dir(data_dir, job_id)
+    out: list[RenderedFile] = []
+    for f in files:
+        final = job_dir / _FILENAME_FOR_TYPE[f.file_type]
+        os.replace(f.path, final)
+        out.append(RenderedFile(f.file_type, final, f.byte_size, f.sha256))
+    discard_run_dir(data_dir=data_dir, job_id=job_id, claim=claim)
+    return out
+
+
+def render_export_file(
+    snapshot: ExportSnapshot,
+    *,
+    file_type: str,
+    out_dir: Path,
+    budget: int,
+    max_bytes: int,
+    cancel: threading.Event | None = None,
+) -> RenderedFile:
+    """Render one file type into ``out_dir`` within ``budget`` bytes.
+    Blocking; run it with ``asyncio.to_thread``."""
+    final_path = out_dir / _FILENAME_FOR_TYPE[file_type]
+    size, sha = write_capped(
+        final_path,
+        _blocks(_text_chunks(file_type, snapshot), cancel),
+        budget=budget,
+        max_bytes=max_bytes,
+        cancel=cancel,
+    )
+    return RenderedFile(file_type=file_type, path=final_path, byte_size=size, sha256=sha)
 
 
 def resolve_file_path_for_download(
@@ -161,35 +261,50 @@ def delete_job_files_on_disk(
     *, data_dir: Path, job_id: uuid.UUID,
 ) -> int:
     """Remove an export job's on-disk directory and every file
-    inside. Returns the number of files unlinked. Used by both the
-    DELETE /api/exports/{id} soft-delete (which still leaves the
-    DB row around with deleted_at set) and the 72h hard-delete
-    worker (which then deletes the DB row).
+    inside, including ``.part`` files from an interrupted run. Returns
+    the number of files unlinked. Used by DELETE /api/exports/{id},
+    the worker's failure and cancellation paths, and the 72h purge.
 
-    Tolerant: missing files / directory are not errors. The function
-    is called from teardown paths where partial state can exist.
+    Tolerant: missing files / directory are not errors. Symlinks are
+    unlinked, never followed. Runs' staging directories are removed too.
     """
     job_dir = _job_dir(data_dir, job_id)
+    if job_dir.is_symlink():
+        job_dir.unlink(missing_ok=True)
+        return 0
     if not job_dir.exists():
         return 0
     unlinked = 0
     for p in job_dir.iterdir():
-        if p.is_file():
+        if p.is_file() or p.is_symlink():
             try:
                 p.unlink()
                 unlinked += 1
             except FileNotFoundError:
                 pass
+        elif p.is_dir() and p.name.startswith(_RUN_PREFIX):
+            unlinked += sum(1 for c in p.iterdir() if c.is_file())
+            shutil.rmtree(p, ignore_errors=True)
     try:
         job_dir.rmdir()
     except OSError:
-        # Non-empty (e.g. partial run); leave it for the purge worker.
+        # Non-empty (an unexpected subdirectory); leave it for the purge.
         pass
     return unlinked
 
 
 __all__ = [
+    "SIZE_LIMIT_CODE",
+    "ExportCancelled",
+    "ExportPathError",
+    "ExportSizeLimitExceeded",
+    "RenderedFile",
     "delete_job_files_on_disk",
+    "discard_run_dir",
+    "file_types_for",
+    "prepare_run_dir",
+    "publish_run",
+    "render_export_file",
     "resolve_file_path_for_download",
-    "run_export_job",
+    "write_capped",
 ]
