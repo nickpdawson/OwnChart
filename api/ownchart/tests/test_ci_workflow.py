@@ -236,7 +236,16 @@ def test_alembic_check_uses_the_compose_postgres_image(ci: Yaml) -> None:
     assert job["permissions"] == {"contents": "read"}
     service = job["services"]["postgres"]
     compose = yaml.safe_load(COMPOSE_PATH.read_text())
-    assert service["image"] == compose["services"]["postgres"]["image"] == "pgvector/pgvector:pg16"
+    # Compose pins `pgvector/pgvector:<x.y.z>-pg16-bookworm@sha256:...`
+    # (ownchart#47). CI may name the same image by the same pin or by its
+    # floating `pg16` tag; either way the repository and Postgres major match.
+    compose_image = compose["services"]["postgres"]["image"]
+    ci_image = service["image"]
+    compose_repo, _, compose_tag = compose_image.split("@")[0].rpartition(":")
+    ci_repo, _, ci_tag = ci_image.split("@")[0].rpartition(":")
+    assert ci_repo == compose_repo == "pgvector/pgvector"
+    assert "pg16" in compose_tag.split("-")
+    assert ci_image == compose_image or "pg16" in ci_tag.split("-")
     options = service["options"]
     assert "--health-cmd" in options and "pg_isready" in options
     assert "--health-retries" in options

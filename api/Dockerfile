@@ -1,7 +1,13 @@
 # OwnChart API container
 # Multi-stage with uv for fast, deterministic builds.
+#
+# Base images are pinned to an exact tag plus the multi-arch index digest
+# (linux/amd64 + linux/arm64), ownchart#47. Bump tag and digest together.
+# Astral stopped publishing versioned python3.12-bookworm-slim uv images
+# after 0.9.30; the floating python3.12-bookworm-slim tag still points at
+# that same digest, so this pin matches what the build already used.
 
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS builder
+FROM ghcr.io/astral-sh/uv:0.9.30-python3.12-bookworm-slim@sha256:e5b65587bce7de595f299855d7385fe7fca39b8a74baa261ba1b7147afa78e58 AS builder
 
 WORKDIR /app
 
@@ -31,7 +37,7 @@ COPY alembic ./alembic
 RUN uv sync --frozen --no-dev
 
 # --- runtime stage -----------------------------------------------------------
-FROM python:3.12-slim-bookworm AS runtime
+FROM python:3.12.16-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS runtime
 
 # Tesseract + poppler are intentionally NOT installed here.
 # The worker image (later) will install them; the API stays lean.

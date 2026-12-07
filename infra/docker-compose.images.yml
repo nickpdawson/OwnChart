@@ -49,9 +49,8 @@
 # above, unchanged. Setting a `@sha256:…` ref overrides the tag for that image.
 #
 # `worker` and `migrate` share the api image (same Dockerfile, different
-# command), so all three point at ownchart-api. Postgres and Redis run
-# published upstream images in the base file (see the TODO at the bottom to
-# digest-pin those too).
+# command), so all three point at ownchart-api. Postgres and Redis keep the
+# upstream images the base file pins by tag and multi-arch digest.
 
 name: ownchart
 
@@ -68,17 +67,3 @@ services:
 
   web:
     image: ghcr.io/nickpdawson/ownchart-web${OWNCHART_WEB_REF:-:${OWNCHART_IMAGE_TAG:-latest}}
-
-# ── TODO (operator): digest-pin the third-party base images ───────────────────
-# Postgres (pgvector) and Redis are pinned by tag in infra/docker-compose.yml
-# (`pgvector/pgvector:pg16`, `redis:7-alpine`). Tags are mutable; pin them to
-# immutable digests for reproducible prod deploys. Resolve current digests with:
-#
-#   docker buildx imagetools inspect pgvector/pgvector:pg16 --format '{{.Manifest.Digest}}'
-#   docker buildx imagetools inspect redis:7-alpine        --format '{{.Manifest.Digest}}'
-#
-# then either edit the two `image:` lines in infra/docker-compose.yml to
-# `pgvector/pgvector:pg16@sha256:…` / `redis:7-alpine@sha256:…`, or add matching
-# `postgres:` / `redis:` service stanzas to THIS override file with the pinned
-# refs. (Left unpinned here rather than hard-coding a digest that couldn't be
-# resolved offline at authoring time — no network in the build env.)
