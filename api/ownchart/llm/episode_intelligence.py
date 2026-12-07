@@ -81,7 +81,8 @@ async def run_episode_intelligence(
     natural_language: str | None = None,
     question: str | None = None,
     prefilled_conversation_id: uuid.UUID | None = None,
-    person_record_id: uuid.UUID | None = None,
+    person_record_id: uuid.UUID | None,
+    demo_session_id: str | None = None,
 ) -> dict[str, Any]:
     """Returns a dict with the persisted job_id / conversation_id /
     candidate_id and the rendered structured output. Caller (the
@@ -100,6 +101,12 @@ async def run_episode_intelligence(
     Messages, Candidate, and AuditEvent rows. When prefilled, we
     inherit it from the seeded Conversation so the background path
     can't drift from what the route set.
+
+    ownchart#98: the planner reads only `person_record_id`. With no
+    record (none passed and none on the seeded conversation) the run is
+    refused rather than reading every record. `demo_session_id` limits
+    which demo Events can anchor the run; a seeded conversation's own
+    stamp wins over the kwarg.
     """
     now = datetime.now(timezone.utc)
     privacy_mode = await setting_effective(db, user, "ai.privacy_mode")
@@ -138,13 +145,48 @@ async def run_episode_intelligence(
                 "error": job.error, "candidate": None,
                 "conversation_id": None}
 
+    # Load the seeded conversation before planning: its record and demo
+    # stamp decide what the planner may read.
+    conv: Conversation | None = None
+    if prefilled_conversation_id is not None:
+        conv = await db.get(Conversation, prefilled_conversation_id)
+        if conv is None or conv.user_id != user.id:
+            job.status = "failed"
+            job.error = "prefilled_conversation_id missing or not owned by user"
+            job.completed_at = datetime.now(timezone.utc)
+            await db.commit()
+            return {"job_id": str(job.id), "status": "failed",
+                    "error": job.error, "candidate": None,
+                    "conversation_id": None}
+        # M02 perimeter: prefer the conversation's record over the
+        # caller's kwarg. The seeded conversation is the source of
+        # truth for the background path; if a caller passed a
+        # different person_record_id, we drift back to the seed.
+        if conv.person_record_id is not None:
+            person_record_id = conv.person_record_id
+            job.person_record_id = person_record_id
+        conv_sid = (conv.scope or {}).get("demo_session_id")
+        if isinstance(conv_sid, str) and conv_sid:
+            demo_session_id = conv_sid
+
+    if person_record_id is None:
+        job.status = "refused"
+        job.error = "no active person record"
+        job.completed_at = now
+        await db.commit()
+        return {"job_id": str(job.id), "status": "refused",
+                "error": "No active record selected.",
+                "candidate": None, "conversation_id": None}
+
     try:
         planner_payload = await plan_episode_intelligence(
             db,
+            person_record_id=person_record_id,
+            user_id=user.id,
+            demo_session_id=demo_session_id,
             fact_id=fact_id,
             episode_id=episode_id,
             natural_language=natural_language,
-            user_id=user.id,
             now=now,
         )
     except Exception as e:  # noqa: BLE001
@@ -186,23 +228,7 @@ async def run_episode_intelligence(
 
     # Conversation handling — either reuse the one the route seeded
     # (async path) or create one now (sync path).
-    if prefilled_conversation_id is not None:
-        conv = await db.get(Conversation, prefilled_conversation_id)
-        if conv is None or conv.user_id != user.id:
-            job.status = "failed"
-            job.error = "prefilled_conversation_id missing or not owned by user"
-            job.completed_at = datetime.now(timezone.utc)
-            await db.commit()
-            return {"job_id": str(job.id), "status": "failed",
-                    "error": job.error, "candidate": None,
-                    "conversation_id": None}
-        # M02 perimeter: prefer the conversation's record over the
-        # caller's kwarg. The seeded conversation is the source of
-        # truth for the background path; if a caller passed a
-        # different person_record_id, we drift back to the seed.
-        if conv.person_record_id is not None:
-            person_record_id = conv.person_record_id
-            job.person_record_id = person_record_id
+    if conv is not None:
         # Stamp the resolved anchor on the conv so the UI can navigate
         # to the Event later from this conversation.
         scope = dict(conv.scope or {})
@@ -571,6 +597,7 @@ async def run_episode_intelligence_in_background(
     user_id: uuid.UUID,
     natural_language: str,
     person_record_id: uuid.UUID | None = None,
+    demo_session_id: str | None = None,
 ) -> None:
     """Background task entry point. Opens its own SessionLocal —
     callers (FastAPI BackgroundTasks) run this after the response
@@ -583,7 +610,7 @@ async def run_episode_intelligence_in_background(
     M02 perimeter (Batch 5): the route passes the active record's
     id explicitly. `run_episode_intelligence` will overwrite it
     from the seeded conversation's person_record_id if they differ,
-    so the seed is authoritative.
+    so the seed is authoritative, and refuses when neither has one.
     """
     from ..core.db import SessionLocal  # local import: avoid cycles
     from ..models.user import User as _User
@@ -600,6 +627,7 @@ async def run_episode_intelligence_in_background(
                 question=natural_language,
                 prefilled_conversation_id=conversation_id,
                 person_record_id=person_record_id,
+                demo_session_id=demo_session_id,
             )
         except Exception as e:  # noqa: BLE001
             log.warning(
