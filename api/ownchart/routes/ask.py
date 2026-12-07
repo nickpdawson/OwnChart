@@ -13,6 +13,7 @@ rejected if it contains nothing else.
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 import re
 
@@ -29,6 +30,11 @@ from ..core.demo_session import apply_demo_session_scope
 from ..core.logger import get_logger
 from ..core.rate_limit import enforce_demo_ai_budget
 from ..llm import call_with_tool, get_registry
+from ..llm.retrieval_coverage import (
+    build_retrieval_coverage,
+    format_coverage_block,
+    has_more_matches,
+)
 from ..models.conversation import Conversation, ConversationCitation, ConversationMessage
 from ..retrieval.calendar_life_context import (
     fetch_calendar_life_context,
@@ -38,6 +44,10 @@ from ..retrieval.topics import search_facts
 
 router = APIRouter()
 log = get_logger("ownchart.routes.ask")
+
+# Facts handed to the model per Ask. Retrieval coverage reports the cap
+# as reached when a question returns this many (ownchart#23).
+ASK_RETRIEVAL_LIMIT = 40
 
 
 _SELF_HARM_PATTERNS = [
@@ -79,6 +89,10 @@ class AskResponse(BaseModel):
     model_run_id: str | None
     safety_response: str | None
     error: str | None
+    # ownchart#23: what this question could and could not see (scope,
+    # facts shown vs cap, imported counts, unprocessed sources). Additive;
+    # older clients ignore it.
+    retrieval_coverage: dict[str, Any] | None = None
     # Persisted Conversation so the user can "Save as Dossier" /
     # "Continue in chat" from the Ask page. None when the answer was
     # blocked (e.g., self-harm guard).
@@ -155,11 +169,27 @@ async def ask(
     # asking about a parent's record could surface facts from their
     # own record (or vice versa).
     facts = await search_facts(
-        db, body.question, limit=40,
+        db, body.question, limit=ASK_RETRIEVAL_LIMIT,
         user_id=user.id,
         person_record_id=ctx.active_record_id,
     )
     retrieved_ids: set[str] = {str(f.id) for f in facts}
+    more_matches = False
+    if len(facts) < ASK_RETRIEVAL_LIMIT:
+        more_matches = await has_more_matches(
+            db, body.question, shown={f.id for f in facts}, limit=ASK_RETRIEVAL_LIMIT,
+            user_id=user.id, person_record_id=ctx.active_record_id,
+            search=search_facts,
+        )
+    coverage = await build_retrieval_coverage(
+        db,
+        person_record_id=ctx.active_record_id,
+        scope_type="whole_record",
+        facts_retrieved=len(facts),
+        retrieval_limit=ASK_RETRIEVAL_LIMIT,
+        more_matches=more_matches,
+        question=body.question,
+    )
 
     # FU-CAL-ASK-INTEGRATION — append projected calendar life-context
     # to the prompt block. The projector enforces the two-elevation
@@ -197,6 +227,10 @@ async def ask(
         calendar_block_chars=len(calendar_block),
         context_block_chars=len(context_block),
         calendar_block_present=len(calendar_block) > 0,
+        coverage_completeness=coverage.completeness,
+        coverage_facts_total=coverage.facts_total_in_record,
+        coverage_pending_sources=coverage.unextracted_or_pending_sources,
+        coverage_retrieval_capped=coverage.retrieval_capped,
     )
     prompt = get_registry().get("ask_query")
     result = await call_with_tool(
@@ -204,6 +238,7 @@ async def ask(
         user_vars={
             "question": body.question,
             "context_block": context_block,
+            "coverage_block": format_coverage_block(coverage),
         },
         purpose="ask_query",
         person_record_id=ctx.active_record_id,
@@ -285,6 +320,7 @@ async def ask(
                     "accepted": len(citations_filtered),
                     "dropped": max(len(citations_in) - len(citations_filtered), 0),
                 },
+                "retrieval_coverage": coverage.as_dict(),
             },
         )
         db.add(assistant_msg)
@@ -316,5 +352,6 @@ async def ask(
         model_run_id=str(result.model_run_id),
         safety_response=out.get("safety_response"),
         error=result.error,
+        retrieval_coverage=coverage.as_dict(),
         conversation_id=conv_id_out,
     )
