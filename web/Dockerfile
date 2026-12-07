@@ -38,7 +38,7 @@ RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack 
 
 # node:22 base image already has user `node` at uid 1000.
 # We reuse it so files written into the bind-mounted /data are owned by
-# administrator on the Maverick host (also uid 1000) — no chown dance needed.
+# the deploy user on the host (also uid 1000) — no chown dance needed.
 USER node
 
 COPY --from=builder --chown=node:node /app/.next/standalone ./

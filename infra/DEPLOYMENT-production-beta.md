@@ -50,23 +50,22 @@ loopback; the browser reaches the API through the web container's same-origin
 **SSH:** `administrator@levi.prod.dzsec.net` (from a machine on the DZsec
 network). Passwordless sudo + Docker group.
 
-> ⚠️ **Reachability:** as of standup, the Montana↔Lapland tunnel routes the DMZ
-> (`yllas`) but **not the PROD/DEV subnets**, so `levi`/`ruka` are **not yet
-> directly SSH-reachable from Montana** — `deploy.sh` (which SSHes from your
-> workstation) will time out until `10.55.20.0/24`+`10.55.26.0/24` are added to
-> the site-to-site VPN routing (infra task, tracked). Interim: deploy by running
-> the compose commands **on levi directly** (reach it via the Proxmox host:
-> `ssh root@lapland.os.dzsec.net` → `pct exec 201 -- …`), or from a host that can
-> route to `10.55.20.10`.
+> **Reachability:** since 2026-09-16 the Montana↔Lapland tunnel routes the
+> PROD and DEV subnets (`10.55.20.0/24`, `10.55.26.0/24`), so `deploy.sh` can
+> SSH to `levi` from a workstation on the DZsec network or the road-warrior VPN.
+> If the tunnel is down, `deploy.sh` times out; fall back to running the compose
+> commands **on levi directly** (via the Proxmox host:
+> `ssh root@lapland.os.dzsec.net` → `pct exec 201 -- …`).
 
 ---
 
-## 3. The stack (compose project `ownchart`, 5 services)
+## 3. The stack (compose project `ownchart`, 5 services + one-shot `migrate`)
 
 | Service | Image | Port | Role |
 |---|---|---|---|
 | `web` | built from `web/Dockerfile` (Next.js) | **`0.0.0.0:8800`→3000** | Public UI; proxies `/api/*` to `api` |
-| `api` | built from `api/Dockerfile` (FastAPI/uvicorn) | `127.0.0.1:8801`→8000 | REST API; **runs `alembic upgrade head` on start** |
+| `api` | built from `api/Dockerfile` (FastAPI/uvicorn) | `127.0.0.1:8801`→8000 | REST API. Does **not** migrate on start |
+| `migrate` | same image as `api` | — | One-shot `alembic upgrade head`, then exits. `api` and `worker` start only after it succeeds |
 | `worker` | same image as `api` | — | `arq` background worker (Claude vision extraction over PDFs, etc.) |
 | `postgres` | `pgvector/pgvector:pg16` | `127.0.0.1:8802`→5432 | Primary DB (pgvector for embeddings) |
 | `redis` | `redis:7-alpine` | `127.0.0.1:8803`→6379 | Queue / cache |
@@ -81,31 +80,66 @@ Compose files (`infra/`): `docker-compose.yml` (base, builds from source),
 
 ### 4a. Current method — source build via `infra/deploy.sh`
 
-The repo ships `infra/deploy.sh`: it rsyncs the tree to the host and runs
-`docker compose up -d --build`. To point it at **levi**, set `infra/deploy.env`
-(gitignored):
+The repo ships `infra/deploy.sh`. It ships one committed git ref
+(`git archive` of `--ref`, default `HEAD`; it refuses a dirty working tree),
+rsyncs it to the host, then on the host:
+
+1. builds the images (skipped with `--no-build`);
+2. takes a verified `pg_dump` (`infra/pre-deploy-backup.sh`) into
+   `data/backups/pre-deploy-<UTC stamp>.dump`, keeping the newest 14
+   (`OWNCHART_BACKUP_KEEP`);
+3. runs `alembic upgrade head` in the one-shot `migrate` container;
+4. `docker compose up -d` rolls out api/worker/web and writes `DEPLOYED.json`
+   (SHA, ref, target, time) plus a line in `DEPLOY_HISTORY.jsonl`;
+5. runs the post-deploy smoke checks (`/readyz`, alembic current == head,
+   web `/login` 200).
+
+A failure in steps 1–3 stops the deploy with the old containers still
+serving. A failure in 4–5 leaves the new containers in place; the
+pre-deploy dump is the restore point (§6).
+
+**levi is a named target.** Give it its own block in `infra/deploy.env`
+(gitignored; template `infra/deploy.env.example`). Do not repoint the legacy
+`OWNCHART_DEPLOY_*` block at levi: with `--target levi`, deploy.sh reads only
+`OWNCHART_LEVI_*` and never falls back to another block, so a typo cannot ship
+to the wrong host.
 
 ```sh
-OWNCHART_DEPLOY_USER=administrator
-OWNCHART_DEPLOY_HOST=levi.prod.dzsec.net      # 10.55.20.10
-OWNCHART_DEPLOY_DIR=/home/administrator/ownchart
-OWNCHART_PUBLIC_BASE_URL=https://app.ownchart.me
-OWNCHART_SMTP_PASSWORD=<mailcow app password>  # keep as-is
+OWNCHART_LEVI_USER=administrator
+OWNCHART_LEVI_HOST=levi.prod.dzsec.net      # 10.55.20.10
+OWNCHART_LEVI_DIR=/home/administrator/ownchart
+OWNCHART_LEVI_PUBLIC_BASE_URL=https://app.ownchart.me
+OWNCHART_LEVI_SMTP_PASSWORD=<mailcow app password>  # optional; unset keeps the host's value
 ```
+
+Keep `OWNCHART_DEFAULT_TARGET=personal` so a bare `bash infra/deploy.sh`
+never lands on levi. (With no default and levi as the only block, a bare
+deploy goes to levi.) The resolved target is printed
+before anything runs.
 
 Provide the Anthropic key in `Working Docs/anthropic_dev_key.txt` (deploy.sh
-reads it and refreshes the remote key each run). Then:
+reads it and refreshes the remote key each run; the same file goes to every
+target). Then:
 
 ```sh
-bash infra/deploy.sh              # rsync + build + up
-bash infra/deploy.sh --no-build   # rsync only
-bash infra/deploy.sh --logs       # tail remote logs
-bash infra/deploy.sh --down       # stop stack (data preserved)
+bash infra/deploy.sh --target levi --ref v0.x.y-beta   # full deploy of a release tag
+bash infra/deploy.sh --target levi --ref v0.x.y-beta --dry-run   # show what rsync would change, then stop
+bash infra/deploy.sh --target levi --ref v0.x.y-beta --no-build  # rsync + backup + migrate + up, no image rebuild
+bash infra/deploy.sh --target levi --logs              # tail remote logs
+bash infra/deploy.sh --target levi --down              # stop stack (data preserved)
 ```
 
+`--no-build` still backs up, migrates and restarts; it only reuses the images
+already on the host, so the running api/worker/web/migrate code can be older
+than the ref you shipped. Use it when only files outside the images changed
+(compose files, deploy scripts); the `DEPLOYED.json` record then says
+`images_built: false`.
+
 `deploy.sh` **preserves the remote `infra/.env` on subsequent runs** — the
-Postgres password, session secret, and token DEK stay stable (see §5). It only
-refreshes the Anthropic key + SMTP password.
+Postgres password, session secret, and token DEK stay stable (see §5). On each
+run it refreshes the Anthropic key when the key file is present, writes the SMTP password only when
+`OWNCHART_LEVI_SMTP_PASSWORD` is set, and adds `OWNCHART_TOKEN_DEK` /
+`OWNCHART_AUTO_EXPORT_TOKEN` only if they are missing.
 
 ### 4b. Recommended — prebuilt images (for CI/CD)
 
@@ -143,7 +177,7 @@ pushes on any `v*` tag, but only after a **fail-closed pipeline**:
     oci://ghcr.io/nickpdawson/ownchart-api@sha256:<digest> \
     --repo nickpdawson/ownchart
 
-  # pin + deploy (api + worker share the api image; refs default to the tag flow when unset)
+  # pin + deploy (api, worker and migrate share the api image; refs default to the tag flow when unset)
   export OWNCHART_API_REF="@sha256:<api-digest>"
   export OWNCHART_WEB_REF="@sha256:<web-digest>"
   docker compose -f infra/docker-compose.yml -f infra/docker-compose.images.yml \
@@ -197,10 +231,64 @@ push-to-tag deploys with no on-host build. **Recommended next step.**
 ## 6. Database & migrations
 
 - Postgres 16 + pgvector; data bind-mounted at `.../data/postgres`.
-- `api` runs `alembic upgrade head` on every start (idempotent). Current head at standup: **`0053`**.
+- Migrations run only in the one-shot `migrate` service: `deploy.sh` runs it
+  after the pre-deploy backup, and a plain `docker compose up -d` runs it before
+  `api`/`worker` start. Restarting `api` never changes the schema. Repo head as
+  of 2026-12-06: **`0057`** (check the live one with
+  `docker compose -f infra/docker-compose.yml --env-file infra/.env run --rm -T --no-deps migrate alembic current`).
 - App file data under `.../data/{evidence,renders,exports,backups,model_runs,directories}`.
 - Migrations are **forward-only** — coordinate any schema-breaking change with the deploy; there's no auto-downgrade.
-- **Backups are NOT yet configured** (see §8). This is the top gap for a prod-beta.
+- Every `deploy.sh` run writes a verified pre-deploy dump to
+  `data/backups/pre-deploy-<UTC stamp>.dump` (custom format) and keeps the
+  newest 14. These live on the same disk as the database. **Nightly off-host
+  backups are still NOT configured** (see §9). This is the top gap for a
+  prod-beta.
+
+### Restoring a pre-deploy dump
+
+Use this when a migration or release broke the data and you need the database
+as it was just before that deploy. Run on levi from `/home/administrator/ownchart`,
+in bash (`bash -l` first if your login shell is zsh). It replaces the whole
+database; anything written since the dump is lost.
+
+**Pick the dump by schema, not by age.** If a failed deploy was re-run, the
+newest dumps were taken after the first run had already migrated, so they hold
+the new schema. Restoring one of those and redeploying the old tag fails at
+`migrate` with the app already stopped. Check each candidate's revision and use
+the newest dump whose revision equals the previous release's head
+(`git ls-tree --name-only <previous tag> api/alembic/versions/ | tail -n 1` on
+your workstation; the revision is that file name without `.py`).
+
+```bash
+dc() { docker compose -f infra/docker-compose.yml --env-file infra/.env "$@"; }
+
+# 0. list recent dumps with the alembic revision each one holds
+for f in $(ls -1 data/backups/pre-deploy-*.dump | tail -n 5); do
+  printf '%s  ' "$f"
+  dc exec -T postgres pg_restore -f - --data-only -t alembic_version < "$f" | grep -E '^[0-9]{4}_' || echo '(no alembic_version)'
+done
+DUMP=data/backups/pre-deploy-<UTC stamp>.dump        # the one at the previous release's head
+
+# 1. stop everything that talks to the database or its job queue
+dc stop web worker api
+
+# 2. recreate the database empty and restore into it
+dc exec -T postgres sh -c 'dropdb -U "$POSTGRES_USER" --if-exists --force "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
+dc exec -T postgres sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --single-transaction --exit-on-error' < "$DUMP"
+```
+
+3. Redeploy the release that matches the restored schema from your
+   workstation: `bash infra/deploy.sh --target levi --ref <previous tag>`.
+   Its migrate step is a no-op at that schema, and it takes a fresh dump of
+   the restored database first. Starting the newer images against the older
+   schema instead would make `migrate` upgrade it again.
+
+Redis (arq job queue, rate-limit counters) is not restored. Jobs queued after
+the dump was taken can refer to rows the restore removed; read
+`dc logs worker` after step 3.
+
+`infra/.env` (`POSTGRES_PASSWORD`, `OWNCHART_TOKEN_DEK`) must be the one that
+was in place when the dump was taken; the dump does not contain it.
 
 ---
 
@@ -236,22 +324,26 @@ docker compose -f infra/docker-compose.yml --env-file infra/.env logs -f --tail=
 docker compose -f infra/docker-compose.yml --env-file infra/.env restart api    # or web|worker
 
 # redeploy (from your workstation)
-bash infra/deploy.sh
+bash infra/deploy.sh --target levi --ref <tag>
 
 # stop (keeps data)
-bash infra/deploy.sh --down
+bash infra/deploy.sh --target levi --down
 ```
 
-**Rollback:** redeploy the previous git ref (source build) or previous
-`OWNCHART_IMAGE_TAG` (images). Because migrations are forward-only, a rollback
-that crosses a schema change needs a matching DB plan — don't roll back blindly
-across a migration.
+**Rollback:** redeploy the previous ref (`bash infra/deploy.sh --target levi
+--ref <previous tag>`) or the previous `OWNCHART_IMAGE_TAG` (images). Because
+migrations are forward-only, a rollback that crosses a schema change needs the
+database restored first (§6, "Restoring a pre-deploy dump"). An older image
+cannot run against a newer schema: through `deploy.sh` the `migrate` step fails
+on the unknown revision and the deploy stops with the current containers still
+serving; through a plain `docker compose up -d` api/worker stay down.
 
 ---
 
 ## 9. Open items / recommendations (ranked)
 
-1. **Backups (do first).** Nightly `pg_dump` of the OwnChart DB + a copy of the
+1. **Backups (do first).** Pre-deploy dumps exist (§6) but stay on levi's own
+   disk. Add a nightly `pg_dump` of the OwnChart DB + a copy of the
    `data/` file tree, pushed **off-host** (object storage or a Montana target —
    note the site's NFS to Montana is deliberately not used, it's too slow). A
    prod-beta should not run backup-less. Also snapshot/keep `OWNCHART_TOKEN_DEK`.
@@ -278,7 +370,8 @@ across a migration.
 | Staging host (ruka) | `10.55.26.25` · `ruka.dev.dzsec.net` |
 | Public web port on levi | `8800` (→ container 3000) |
 | Compose project | `ownchart` (`docker compose -f infra/docker-compose.yml --env-file infra/.env …`) |
-| DB | Postgres 16 + pgvector; data at `data/postgres`; alembic head `0053` |
-| Deploy tool | `infra/deploy.sh` (source build); `docker-compose.images.yml` (GHCR, currently private) |
+| DB | Postgres 16 + pgvector; data at `data/postgres`; repo alembic head `0057` (2026-12-06) |
+| Pre-deploy dumps | `data/backups/pre-deploy-<UTC stamp>.dump`, newest 14 kept |
+| Deploy tool | `bash infra/deploy.sh --target levi --ref <tag>` (source build); `docker-compose.images.yml` (GHCR, currently private) |
 | Ingress | Cloudflare (proxied) → WAN `65.21.16.177:443` → pfSense → NPM → `levi:8800` |
 | TLS | LE cert on NPM via CF dns-01, auto-renew |

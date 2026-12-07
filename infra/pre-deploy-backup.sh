@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Runs ON THE DEPLOY HOST, called by infra/deploy.sh after rsync and before
-# `docker compose up`. The api container runs `alembic upgrade head` when it
-# starts, so this dump is the restore point for every migration.
+# Runs ON THE DEPLOY HOST, called by infra/deploy.sh after rsync and the
+# image build, and before the one-shot `migrate` service runs
+# `alembic upgrade head` (the api container no longer migrates on start).
+# This dump is the restore point for every migration; see "Restoring a
+# pre-deploy dump" in infra/DEPLOYMENT-production-beta.md.
 #
 # Usage: bash infra/pre-deploy-backup.sh <deploy-dir> [keep-count]
 #
