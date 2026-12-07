@@ -3,11 +3,17 @@
 #
 # Usage:
 #   bash infra/deploy.sh                  # full deploy
-#   bash infra/deploy.sh --no-build       # rsync only
+#   bash infra/deploy.sh --no-build       # rsync + up without rebuilding images
 #   bash infra/deploy.sh --logs           # tail remote logs
 #   bash infra/deploy.sh --down           # stop remote stack (does NOT delete data)
 #
-# This script never prints secrets and never commits .env to git.
+# Every path that runs `compose up` (full and --no-build) first takes a
+# verified pg_dump of the existing database (infra/pre-deploy-backup.sh),
+# because the api container runs `alembic upgrade head` on start. If that
+# backup fails, the deploy stops before any container is touched.
+#
+# This script never prints secrets and never commits .env to git. Secret
+# values reach the remote over ssh stdin, never in ssh argv.
 
 set -euo pipefail
 
@@ -24,6 +30,8 @@ fi
 REMOTE_USER="${OWNCHART_DEPLOY_USER:-}"
 REMOTE_HOST="${OWNCHART_DEPLOY_HOST:-}"
 REMOTE_DIR="${OWNCHART_DEPLOY_DIR:-/home/${REMOTE_USER}/ownchart}"
+REMOTE_DIR_Q="$(printf '%q' "$REMOTE_DIR")"
+BACKUP_KEEP="${OWNCHART_BACKUP_KEEP:-14}"
 
 if [[ -z "$REMOTE_USER" || -z "$REMOTE_HOST" ]]; then
   echo "Set OWNCHART_DEPLOY_USER and OWNCHART_DEPLOY_HOST" >&2
@@ -31,7 +39,45 @@ if [[ -z "$REMOTE_USER" || -z "$REMOTE_HOST" ]]; then
   exit 1
 fi
 
+# The remote commands escape this path with %q, but rsync's remote-path
+# handling and %q's treatment of a leading ~ differ between versions.
+case "$REMOTE_DIR" in
+  *[[:space:]]*|[!/]*|'')
+    echo "OWNCHART_DEPLOY_DIR must be an absolute path without spaces (got '${REMOTE_DIR}')" >&2
+    exit 1
+    ;;
+esac
+
+case "$BACKUP_KEEP" in
+  ''|*[!0-9]*|0*)
+    echo "OWNCHART_BACKUP_KEEP must be a positive integer (got '${BACKUP_KEEP}')" >&2
+    exit 1
+    ;;
+esac
+
 cd "$REPO_ROOT"
+
+# Random [A-Za-z0-9_-] string of length $1. `head` closing the pipe kills
+# `tr` with SIGPIPE, which pipefail would turn into a failed deploy, so
+# pipefail is off inside the substitution and the length is checked instead.
+rand_token() {
+  local out
+  out="$(set +o pipefail; LC_ALL=C tr -dc 'A-Za-z0-9_-' </dev/urandom | head -c "$1")"
+  [[ ${#out} -eq $1 ]] || { echo "❌ could not generate a random token" >&2; exit 1; }
+  printf '%s' "$out"
+}
+
+# Replace or add KEY=value in the remote infra/.env. The value goes over
+# ssh stdin so it never appears in argv or the remote process table. grep
+# exits 1 when it selects no lines, which is fine; 2 means it could not
+# read .env, and then the file is left alone instead of being replaced by
+# a one-line copy.
+remote_env_upsert() {
+  local key="$1" value="$2"
+  printf '%s=%s\n' "$key" "$value" | ssh "${REMOTE_USER}@${REMOTE_HOST}" \
+    "umask 077 && cd ${REMOTE_DIR_Q} && { grep -v '^${key}=' infra/.env > infra/.env.upsert; [ \$? -le 1 ]; } && cat >> infra/.env.upsert && mv infra/.env.upsert infra/.env || { rm -f infra/.env.upsert; exit 1; }" \
+    || { echo "❌ could not update ${key} in remote infra/.env; it was left as it was" >&2; exit 1; }
+}
 
 # --- preflight -------------------------------------------------------------
 if ! ssh -o ConnectTimeout=5 -o BatchMode=yes "${REMOTE_USER}@${REMOTE_HOST}" true 2>/dev/null; then
@@ -62,12 +108,12 @@ fi
 case "${1:-}" in
   --logs)
     ssh "${REMOTE_USER}@${REMOTE_HOST}" \
-      "cd ${REMOTE_DIR} && docker compose -f infra/docker-compose.yml --env-file infra/.env logs -f --tail=200"
+      "cd ${REMOTE_DIR_Q} && docker compose -f infra/docker-compose.yml --env-file infra/.env logs -f --tail=200"
     exit 0
     ;;
   --down)
     ssh "${REMOTE_USER}@${REMOTE_HOST}" \
-      "cd ${REMOTE_DIR} && docker compose -f infra/docker-compose.yml --env-file infra/.env down"
+      "cd ${REMOTE_DIR_Q} && docker compose -f infra/docker-compose.yml --env-file infra/.env down"
     exit 0
     ;;
 esac
@@ -76,7 +122,7 @@ esac
 echo "→ rsync repo to ${REMOTE_HOST}:${REMOTE_DIR}"
 # Pre-create data subdirs as administrator (matches container UID 1000) so
 # the bind mount inherits admin ownership instead of root from the docker daemon.
-ssh "${REMOTE_USER}@${REMOTE_HOST}" "mkdir -p ${REMOTE_DIR}/data/evidence ${REMOTE_DIR}/data/renders ${REMOTE_DIR}/data/exports ${REMOTE_DIR}/data/backups ${REMOTE_DIR}/data/model_runs ${REMOTE_DIR}/data/directories"
+ssh "${REMOTE_USER}@${REMOTE_HOST}" "mkdir -p ${REMOTE_DIR_Q}/data/evidence ${REMOTE_DIR_Q}/data/renders ${REMOTE_DIR_Q}/data/exports ${REMOTE_DIR_Q}/data/backups ${REMOTE_DIR_Q}/data/model_runs ${REMOTE_DIR_Q}/data/directories"
 
 rsync -az --delete \
   --exclude '.git/' \
@@ -107,7 +153,7 @@ echo "→ checking remote infra/.env"
 
 # Disable -e for this lookup so an absent file doesn't abort.
 set +e
-remote_env_exists=$(ssh "${REMOTE_USER}@${REMOTE_HOST}" "test -f ${REMOTE_DIR}/infra/.env && echo yes || echo no")
+remote_env_exists=$(ssh "${REMOTE_USER}@${REMOTE_HOST}" "test -f ${REMOTE_DIR_Q}/infra/.env && echo yes || echo no")
 ssh_rc=$?
 set -e
 if [[ $ssh_rc -ne 0 ]]; then
@@ -118,49 +164,43 @@ fi
 if [[ "$remote_env_exists" == "yes" ]]; then
   if [[ -n "$ANTHROPIC_KEY_VAL" ]]; then
     echo "→ remote infra/.env exists — refreshing ANTHROPIC_API_KEY (preserving Postgres + session + token DEK)"
-    ssh "${REMOTE_USER}@${REMOTE_HOST}" \
-      "umask 077 && sed -i.bak -E 's|^ANTHROPIC_API_KEY=.*|ANTHROPIC_API_KEY=${ANTHROPIC_KEY_VAL}|' ${REMOTE_DIR}/infra/.env && rm -f ${REMOTE_DIR}/infra/.env.bak"
+    remote_env_upsert ANTHROPIC_API_KEY "$ANTHROPIC_KEY_VAL"
   else
     echo "→ remote infra/.env exists — local key file absent, leaving ANTHROPIC_API_KEY as-is"
   fi
 
   # Backfill OWNCHART_TOKEN_DEK if absent (older deployments). Generate
   # ONLY when missing — losing the DEK invalidates encrypted tokens.
-  has_dek=$(ssh "${REMOTE_USER}@${REMOTE_HOST}" "grep -c '^OWNCHART_TOKEN_DEK=' ${REMOTE_DIR}/infra/.env || true")
+  has_dek=$(ssh "${REMOTE_USER}@${REMOTE_HOST}" "grep -c '^OWNCHART_TOKEN_DEK=' ${REMOTE_DIR_Q}/infra/.env || true")
   if [[ "$has_dek" == "0" ]]; then
     echo "→ adding OWNCHART_TOKEN_DEK to existing .env (one-time)"
     NEW_DEK="$(LC_ALL=C dd if=/dev/urandom bs=32 count=1 2>/dev/null | base64 | tr -d '\n')"
-    ssh "${REMOTE_USER}@${REMOTE_HOST}" \
-      "umask 077 && printf 'OWNCHART_TOKEN_DEK=%s\n' '${NEW_DEK}' >> ${REMOTE_DIR}/infra/.env"
+    remote_env_upsert OWNCHART_TOKEN_DEK "$NEW_DEK"
   fi
 
   # Backfill OWNCHART_AUTO_EXPORT_TOKEN if absent. This is the bearer
   # the Health Auto Export iOS app sends. Generate once and persist;
   # rotating it requires reconfiguring the iOS app, so we don't churn.
-  has_aet=$(ssh "${REMOTE_USER}@${REMOTE_HOST}" "grep -c '^OWNCHART_AUTO_EXPORT_TOKEN=' ${REMOTE_DIR}/infra/.env || true")
+  has_aet=$(ssh "${REMOTE_USER}@${REMOTE_HOST}" "grep -c '^OWNCHART_AUTO_EXPORT_TOKEN=' ${REMOTE_DIR_Q}/infra/.env || true")
   if [[ "$has_aet" == "0" ]]; then
     echo "→ adding OWNCHART_AUTO_EXPORT_TOKEN to existing .env (one-time)"
-    NEW_AET="$(LC_ALL=C tr -dc 'A-Za-z0-9_-' </dev/urandom | head -c 48)"
-    ssh "${REMOTE_USER}@${REMOTE_HOST}" \
-      "umask 077 && printf 'OWNCHART_AUTO_EXPORT_TOKEN=%s\n' '${NEW_AET}' >> ${REMOTE_DIR}/infra/.env"
+    NEW_AET="$(rand_token 48)"
+    remote_env_upsert OWNCHART_AUTO_EXPORT_TOKEN "$NEW_AET"
   fi
 
-  # Upsert OWNCHART_SMTP_PASSWORD from infra/deploy.env (piped via stdin so
-  # the secret never lands in the ssh argv / remote process table).
+  # Upsert OWNCHART_SMTP_PASSWORD from infra/deploy.env.
   if [[ -n "${OWNCHART_SMTP_PASSWORD:-}" ]]; then
     echo "→ upserting OWNCHART_SMTP_PASSWORD in remote .env"
-    printf 'OWNCHART_SMTP_PASSWORD=%s\n' "$OWNCHART_SMTP_PASSWORD" \
-      | ssh "${REMOTE_USER}@${REMOTE_HOST}" \
-        "umask 077 && cd ${REMOTE_DIR} && grep -v '^OWNCHART_SMTP_PASSWORD=' infra/.env > infra/.env.smtptmp 2>/dev/null; cat >> infra/.env.smtptmp && mv infra/.env.smtptmp infra/.env"
+    remote_env_upsert OWNCHART_SMTP_PASSWORD "$OWNCHART_SMTP_PASSWORD"
   fi
 else
   echo "→ writing fresh remote infra/.env"
-  PG_PASSWORD="$(LC_ALL=C tr -dc 'A-Za-z0-9_-' </dev/urandom | head -c 32)"
-  SESSION_SECRET_VAL="$(LC_ALL=C tr -dc 'A-Za-z0-9_-' </dev/urandom | head -c 64)"
+  PG_PASSWORD="$(rand_token 32)"
+  SESSION_SECRET_VAL="$(rand_token 64)"
   TOKEN_DEK="$(LC_ALL=C dd if=/dev/urandom bs=32 count=1 2>/dev/null | base64 | tr -d '\n')"
-  AUTO_EXPORT_TOKEN="$(LC_ALL=C tr -dc 'A-Za-z0-9_-' </dev/urandom | head -c 48)"
+  AUTO_EXPORT_TOKEN="$(rand_token 48)"
   ssh "${REMOTE_USER}@${REMOTE_HOST}" \
-    "umask 077 && cat > ${REMOTE_DIR}/infra/.env" <<EOF
+    "umask 077 && cat > ${REMOTE_DIR_Q}/infra/.env" <<EOF
 POSTGRES_USER=ownchart
 POSTGRES_PASSWORD=${PG_PASSWORD}
 POSTGRES_DB=ownchart
@@ -190,6 +230,17 @@ OWNCHART_SMTP_PASSWORD=${OWNCHART_SMTP_PASSWORD:-}
 EOF
 fi
 
+# --- pre-deploy backup ------------------------------------------------------
+# Both `up -d` variants below restart the api, which runs alembic upgrade.
+# Back up first; on any failure stop here, before a container is touched.
+echo "→ pre-deploy Postgres backup (keeping ${BACKUP_KEEP})"
+if ! ssh "${REMOTE_USER}@${REMOTE_HOST}" \
+    "bash ${REMOTE_DIR_Q}/infra/pre-deploy-backup.sh ${REMOTE_DIR_Q} ${BACKUP_KEEP}"; then
+  echo "❌ Pre-deploy backup failed. Deploy aborted; api/worker/web were not restarted and no migration ran." >&2
+  echo "   Fix the backup (disk space, postgres health) and rerun. See the messages above." >&2
+  exit 1
+fi
+
 # --- compose up -------------------------------------------------------------
 if [[ "${1:-}" == "--no-build" ]]; then
   COMPOSE_CMD="docker compose -f infra/docker-compose.yml --env-file infra/.env up -d"
@@ -198,7 +249,7 @@ else
 fi
 
 echo "→ remote: ${COMPOSE_CMD}"
-ssh "${REMOTE_USER}@${REMOTE_HOST}" "cd ${REMOTE_DIR} && ${COMPOSE_CMD}"
+ssh "${REMOTE_USER}@${REMOTE_HOST}" "cd ${REMOTE_DIR_Q} && ${COMPOSE_CMD}"
 
 echo "→ smoke check"
 sleep 3
