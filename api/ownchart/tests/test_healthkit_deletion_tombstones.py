@@ -287,7 +287,8 @@ async def test_tombstone_stamp_names_reason_identifier_and_actor() -> None:
     stamps = [v for v in params.values() if isinstance(v, dict) and "reason" in v]
     assert len(stamps) == 1
     stamp = stamps[0]
-    assert set(stamp) == {"reason", "at", "identifier", "by_user_id"}  # + previous_review_state, set in SQL
+    # previous_review_state is added in SQL from the row itself.
+    assert set(stamp) == {"reason", "at", "identifier", "by_user_id"}
     assert stamp["reason"] == "healthkit_deletion"
     assert stamp["identifier"] == HR and stamp["by_user_id"] == str(USER)
 
