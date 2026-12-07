@@ -1,33 +1,30 @@
 import Link from "next/link";
 import { DemoTour } from "./DemoTour";
 import { InsightCard } from "./InsightCard";
+import { LifeOverview } from "./LifeOverview";
 import { AiConsentNotice } from "../AiConsentNotice";
 import {
   getDashboardStats,
-  getDiscover,
   getHomeAiPartner,
+  getHomeEvents,
   getInstanceInfo,
   getMe,
-  getNotableEvents,
-  getTimeline,
-  type DiscoverItem,
   type HomeAiPartner,
-  type NotableEvent,
+  type HomeDateStatus,
+  type HomeEvent,
+  type HomeEventsResponse,
+  type HomeNoticing,
   type SignalStrength,
-  type TimelineBucket,
+  type StreamFreshness,
 } from "@/lib/api";
 
 export const dynamic = "force-dynamic";
 
-// Per docs/06 §50: home should not lead with raw-source telemetry
-// ("Auto Export push 2026-05-09 18:42 UTC"). The three modules below
-// are docs/06 §54/§67/§80 — Life Overview, What's Worth Noticing,
-// Continue Researching — kept lightweight by deliberate V1 design
-// (no charts, no zoom controls, no LLM).
-
-function fmtNum(n: number): string {
-  return n.toLocaleString();
-}
+// Per docs/06 §50: home should not lead with raw-source telemetry.
+// Sections: headline, insight, Continue exploring, saved events,
+// Recently added / Scheduled (one card per real event, ownchart#25),
+// Where your data comes from (per-stream freshness), Life overview
+// (loaded in the browser), What's worth noticing, Questions to ask.
 
 const STRENGTH_BADGE: Record<SignalStrength, string> = {
   strong: "bg-accent/15 text-accent",
@@ -41,57 +38,56 @@ const STRENGTH_LABEL: Record<SignalStrength, string> = {
   needs_review: "Needs a look",
 };
 
-// Race-promise helper: rejects after `ms` so a slow upstream doesn't
-// block the entire dashboard SSR. The year-grain timeline aggregation
-// is the main offender — it can take 20s+ on a record with 200k+
-// HK observations. Nick's RC ask: dashboard < 2s server-side, so we
-// give the timeline call 2.5s before falling back to the
-// "Try the Timeline tab directly" message in LifeOverview.
-function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
-    p.then(
-      (v) => { clearTimeout(t); resolve(v); },
-      (e) => { clearTimeout(t); reject(e); },
-    );
+// Shown next to an event's date. "occurred" carries no qualifier: the
+// source gave an occurrence date and the date is shown as-is.
+const DATE_STATUS_LABEL: Record<HomeDateStatus, string | null> = {
+  scheduled: "Scheduled",
+  occurred: null,
+  patient_set: "Date you set",
+  approximate: "Approximate date",
+  uncertain: "Date uncertain",
+};
+
+function fmtDate(iso: string, month: "long" | "short" = "short"): string {
+  return new Date(iso).toLocaleDateString(undefined, {
+    year: "numeric",
+    month,
+    day: "numeric",
   });
+}
+
+function typeWord(e: HomeEvent): string {
+  return (e.fact_types[0] ?? "event").replace(/_/g, " ");
+}
+
+function sourceNames(e: HomeEvent): string[] {
+  return e.sources.map((s) => s.source_label ?? "a source without a linked file");
 }
 
 export default async function DashboardPage() {
   // Fetch home modules in parallel. A failure on any one shouldn't
   // blank the whole home — render what we can, surface the error
-  // inline.
-  const [statsR, timelineR, discoverR, meR, notableR, partnerR, instanceR] =
-    await Promise.allSettled([
-      getDashboardStats(),
-      withTimeout(getTimeline({ grain: "year" }), 2500, "timeline"),
-      getDiscover(3),
-      getMe(),
-      getNotableEvents(6),
-      getHomeAiPartner(),
-      getInstanceInfo(),
-    ]);
+  // inline. The year strip loads in the browser (LifeOverview).
+  const [statsR, eventsR, meR, partnerR, instanceR] = await Promise.allSettled([
+    getDashboardStats(),
+    getHomeEvents(6),
+    getMe(),
+    getHomeAiPartner(),
+    getInstanceInfo(),
+  ]);
 
   const stats = statsR.status === "fulfilled" ? statsR.value : null;
-  const timeline = timelineR.status === "fulfilled" ? timelineR.value : null;
-  const discover = discoverR.status === "fulfilled" ? discoverR.value : null;
+  const events: HomeEventsResponse | null =
+    eventsR.status === "fulfilled" ? eventsR.value : null;
   const me = meR.status === "fulfilled" ? meR.value : null;
-  const notable = notableR.status === "fulfilled" ? notableR.value : [];
   const partner: HomeAiPartner | null =
     partnerR.status === "fulfilled" ? partnerR.value : null;
   const recentEpisodes = partner?.recent_episodes ?? [];
   const isDemo =
     instanceR.status === "fulfilled" && !!instanceR.value?.demo_mode;
-
-  // Personalized greeting is intentionally simple — the prior
-  // regex-based first-name guess produced bad output for emails
-  // whose local-part isn't a real first name. A proper fix is a
-  // User.display_name column the user sets in settings; until then,
-  // drop the name and let the corpus sentence below do the
-  // personalization work ("Your record spans 30 years...").
-  // Touch `me` so the unused-var lint stays quiet; keeps the fetch
-  // wired for a future display_name lookup.
-  void me;
+  const headline = events?.headline ?? null;
+  const recent = events?.recent ?? [];
+  const upcoming = events?.upcoming ?? [];
 
   const isEmpty =
     stats !== null &&
@@ -126,17 +122,10 @@ export default async function DashboardPage() {
     );
   }
 
-  // Home lead is anchored on the top significance-ranked event (Q
-  // 2026-05-11): the R1 year-bucket narratives are not yet good enough
-  // to drive the headline. Use them only as a quiet "data assembled"
-  // footer when no major events exist.
-  const recentBuckets = timeline?.buckets ?? [];
-  const topNotable = notable[0] ?? null;
-
   // Suggested questions are deterministic and shaped by what data
   // exists — we never invent a topic the user doesn't have.
   const suggestedQuestions = buildSuggestedQuestions({
-    notable,
+    headline,
     topicNames: (stats?.topics ?? []).map((t) => t.name),
   });
 
@@ -144,35 +133,7 @@ export default async function DashboardPage() {
     <div className="max-w-4xl">
       <p className="text-sm uppercase tracking-widest text-muted">Home</p>
       <h1 className="mt-2 font-serif text-3xl">Your living record</h1>
-      {topNotable ? (
-        <p className="mt-3 max-w-2xl font-serif text-lg leading-relaxed text-muted">
-          The most recent major{" "}
-          {topNotable.fact_type.replace(/_/g, " ")} on your record is{" "}
-          <a
-            href={`?fact=${encodeURIComponent(topNotable.id)}`}
-            className="text-ink underline-offset-4 hover:underline"
-          >
-            {topNotable.display_label ?? topNotable.label}
-          </a>{" "}
-          on{" "}
-          {new Date(topNotable.date_start).toLocaleDateString(undefined, {
-            year: "numeric",
-            month: "long",
-            day: "numeric",
-          })}
-          .
-        </p>
-      ) : recentBuckets.length > 0 ? (
-        <p className="mt-3 max-w-2xl font-serif text-lg italic leading-relaxed text-muted">
-          Data assembled, but no major events surfaced yet. Mark a fact
-          as a major event from its Fact Context sheet — Home will lead
-          with whatever you promote.
-        </p>
-      ) : (
-        <p className="mt-3 max-w-2xl font-serif text-lg italic leading-relaxed text-muted">
-          Once you ingest a source, your record will appear here.
-        </p>
-      )}
+      <Headline events={events} isDemo={isDemo} />
 
       <DemoTour demoMode={isDemo} />
 
@@ -218,7 +179,7 @@ export default async function DashboardPage() {
         </section>
       )}
 
-      {/* --- Saved episodes ---------------------------------------------- */}
+      {/* --- Saved events ------------------------------------------------ */}
       {recentEpisodes.length > 0 && (
         <section className="mt-10">
           <div className="flex items-baseline justify-between gap-3">
@@ -236,26 +197,22 @@ export default async function DashboardPage() {
           </p>
           <ul className="mt-3 grid gap-2 sm:grid-cols-2">
             {recentEpisodes.map((e) => {
-              const when = e.date_start
-                ? new Date(e.date_start).toLocaleDateString(undefined, {
-                    year: "numeric",
-                    month: "short",
-                    day: "numeric",
-                  })
-                : null;
+              const kinds = (e.kinds?.length ? e.kinds : [e.kind]).map((k) =>
+                k.replace(/_/g, " "),
+              );
               return (
                 <li key={e.id}>
-                  <Link
-                    href={`/episode/${e.id}` as never}
+                  <a
+                    href={`/episode/${e.id}`}
                     className="block rounded-xl border border-accent/30 bg-accent/5 p-4 hover:border-accent/60"
                   >
                     <div className="flex flex-wrap items-baseline gap-x-2">
                       <span className="text-[10px] uppercase tracking-widest text-accent">
-                        {e.kind.replace(/_/g, " ")}
+                        {kinds.join(" · ")}
                       </span>
-                      {when && (
+                      {e.date_start && (
                         <span className="font-mono text-xs tabular-nums text-muted">
-                          {when}
+                          {fmtDate(e.date_start)}
                         </span>
                       )}
                     </div>
@@ -267,7 +224,12 @@ export default async function DashboardPage() {
                         {e.summary}
                       </p>
                     )}
-                  </Link>
+                    {e.duplicate_ids?.length > 0 && (
+                      <p className="mt-1 text-xs text-muted">
+                        Saved {e.duplicate_ids.length + 1} times; shown once.
+                      </p>
+                    )}
+                  </a>
                 </li>
               );
             })}
@@ -275,11 +237,27 @@ export default async function DashboardPage() {
         </section>
       )}
 
-      {/* --- Newly assembled --------------------------------------------- */}
-      {notable.length > 0 && (
-        <section className="mt-10">
+      {/* --- Scheduled ---------------------------------------------------- */}
+      {upcoming.length > 0 && (
+        <section className="mt-10" aria-labelledby="home-scheduled">
+          <h2 id="home-scheduled" className="font-serif text-xl">
+            Scheduled
+          </h2>
+          <p className="mt-1 text-sm text-muted">
+            Dated in the future in your records. A scheduled date is a plan,
+            not a record that it happened.
+          </p>
+          <EventCards events={upcoming} />
+        </section>
+      )}
+
+      {/* --- Recently added ---------------------------------------------- */}
+      {recent.length > 0 && (
+        <section className="mt-10" aria-labelledby="home-recent">
           <div className="flex items-baseline justify-between gap-3">
-            <h2 className="font-serif text-xl">Newly assembled</h2>
+            <h2 id="home-recent" className="font-serif text-xl">
+              Recently added
+            </h2>
             <Link
               href="/timeline"
               className="text-sm text-muted underline-offset-4 hover:underline"
@@ -288,10 +266,25 @@ export default async function DashboardPage() {
             </Link>
           </div>
           <p className="mt-1 text-sm text-muted">
-            Recent dated clinical events OwnChart has connected to your
-            record. Tap to jump to that year on the timeline.
+            The newest dated clinical events in your record. When several
+            sources describe the same event, it appears once with each
+            source listed.
           </p>
-          <NotableMoments events={notable} />
+          <EventCards events={recent} />
+        </section>
+      )}
+
+      {/* --- Where your data comes from ---------------------------------- */}
+      {events && events.freshness.length > 0 && (
+        <section className="mt-10" aria-labelledby="home-freshness">
+          <h2 id="home-freshness" className="font-serif text-xl">
+            Where your data comes from
+          </h2>
+          <p className="mt-1 text-sm text-muted">
+            Each source of data on its own. A pause in one does not mean
+            the others stopped.
+          </p>
+          <FreshnessList streams={events.freshness} />
         </section>
       )}
 
@@ -306,7 +299,7 @@ export default async function DashboardPage() {
             Open timeline →
           </Link>
         </div>
-        <LifeOverview timeline={timeline} />
+        <LifeOverview />
       </section>
 
       {/* --- What's worth noticing --------------------------------------- */}
@@ -320,7 +313,7 @@ export default async function DashboardPage() {
             Open Discover →
           </Link>
         </div>
-        <WorthNoticing items={discover?.items ?? []} />
+        <WorthNoticing items={events?.worth_noticing ?? null} />
       </section>
 
       {/* --- Questions to ask -------------------------------------------- */}
@@ -355,147 +348,126 @@ export default async function DashboardPage() {
           </ul>
         </section>
       )}
-
     </div>
   );
 }
 
-// Suggested questions are deterministic — we only suggest things the
-// user's record can actually answer with citations. Per docs/04
-// research-partner voice + product/design team 2026-05-10: never
-// invent a topic the user doesn't have.
-function buildSuggestedQuestions({
-  notable,
-  topicNames,
+// The headline names the newest past event whose date the source gave
+// (or the patient set). Never a routine vaccination unless the patient
+// marked it, never a scheduled date, never a significance-ranked older
+// encounter (ownchart#25). Neutral wording: "latest dated", not "most
+// recent major".
+function Headline({
+  events,
+  isDemo,
 }: {
-  notable: NotableEvent[];
-  topicNames: string[];
-}): string[] {
-  const out: string[] = [];
-  // 1. Most-recent dated clinical event → "What happened around X?"
-  const lead = notable[0];
-  if (lead) {
-    const d = new Date(lead.date_start);
-    const mo = d.toLocaleDateString(undefined, { month: "long", year: "numeric" });
-    out.push(`What happened around my ${mo} ${lead.fact_type}?`);
-  }
-  // 2. Top dossier — "Tell me the story of X."
-  const topic = topicNames[0];
-  if (topic) {
-    out.push(`Tell me the story of my ${topic.toLowerCase()}.`);
-  }
-  // 3. Always useful, never wrong.
-  out.push("What medications am I currently taking?");
-  out.push("What needs my review right now?");
-  return out.slice(0, 4);
-}
-
-function LifeOverview({ timeline }: { timeline: Awaited<ReturnType<typeof getTimeline>> | null }) {
-  if (!timeline) {
+  events: HomeEventsResponse | null;
+  isDemo: boolean;
+}) {
+  if (!events) {
     return (
-      <p className="mt-3 text-sm text-caution">
-        Couldn&apos;t load the timeline preview. Try the Timeline tab directly.
+      <p className="mt-3 max-w-2xl text-sm text-caution" role="alert">
+        Couldn&apos;t load your recent events.{" "}
+        <a href="/dashboard" className="underline underline-offset-4">
+          Reload Home
+        </a>{" "}
+        or{" "}
+        <Link href="/timeline" className="underline underline-offset-4">
+          open the timeline
+        </Link>
+        .
       </p>
     );
   }
-  if (timeline.buckets.length === 0) {
+  const h = events.headline;
+  if (h) {
     return (
-      <p className="mt-3 text-sm text-muted">
-        No dated events yet. As facts get dates attached, the year strip below
-        will fill in.
+      <div className="mt-3 max-w-2xl">
+        <p className="font-serif text-lg leading-relaxed text-muted">
+          Latest dated event on your record:{" "}
+          <a
+            href={`?fact=${encodeURIComponent(h.fact_id)}`}
+            className="text-ink underline-offset-4 hover:underline"
+          >
+            {h.label}
+          </a>
+          , {fmtDate(h.date_start, "long")}.
+        </p>
+        <p className="mt-1 text-sm text-muted">
+          {typeWord(h)} · from {sourceNames(h).join(", ")}
+          {h.added_at ? ` · added ${fmtDate(h.added_at)}` : ""}
+        </p>
+      </div>
+    );
+  }
+  if (events.recent.length > 0 || events.upcoming.length > 0) {
+    // The shared demo is read-only, so it cannot offer the marking step.
+    if (isDemo) {
+      return (
+        <p className="mt-3 max-w-2xl font-serif text-lg italic leading-relaxed text-muted">
+          Nothing leads Home in this sample record. On your own instance you
+          choose which event Home leads with.
+        </p>
+      );
+    }
+    return (
+      <p className="mt-3 max-w-2xl font-serif text-lg italic leading-relaxed text-muted">
+        Nothing leads Home yet. Mark a fact as a major event from its Fact
+        Context sheet and Home will lead with what you choose.
       </p>
     );
   }
-
-  // Show the strip oldest → newest left-to-right (reading order). On
-  // narrow viewports it scrolls horizontally; the buckets stay
-  // uniform-width so the lane indicators line up across the strip.
-  const buckets = timeline.buckets;
-
-  let totalClinical = 0;
-  let totalWearable = 0;
-  let totalSources = 0;
-  for (const b of buckets) {
-    totalClinical += b.clinical.event_count;
-    totalWearable += b.wearable.fact_count;
-    totalSources += b.source.document_count;
-  }
-
   return (
-    <>
-      <p className="mt-2 text-sm text-muted">
-        <span className="text-ink tabular-nums">{fmtNum(buckets.length)}</span>{" "}
-        year{buckets.length === 1 ? "" : "s"} ·{" "}
-        <span className="text-ink tabular-nums">{fmtNum(totalClinical)}</span>{" "}
-        clinical ·{" "}
-        <span className="text-ink tabular-nums">{fmtNum(totalWearable)}</span>{" "}
-        wearable ·{" "}
-        <span className="text-ink tabular-nums">{fmtNum(totalSources)}</span>{" "}
-        sources.
-      </p>
-      <div className="mt-4 -mx-1 overflow-x-auto pb-2">
-        <ul className="flex min-w-full gap-1 px-1">
-          {buckets.map((b) => (
-            <YearCell key={b.start} bucket={b} />
-          ))}
-        </ul>
-      </div>
-      {/* Lane legend — fixes UXUI-proposal §H1: color-only had no
-          meaning before. Three small squares match the LaneBar palette
-          so the strip's bars are decodable at a glance. */}
-      <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted">
-        <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block h-2 w-2 rounded-sm bg-ink" /> clinical
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block h-2 w-2 rounded-sm bg-evidence" /> wearable
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="inline-block h-2 w-2 rounded-sm bg-accent" /> sources
-        </span>
-        <span className="ml-auto text-muted/70">
-          Tap a year to open it on the timeline.
-        </span>
-      </div>
-    </>
+    <p className="mt-3 max-w-2xl font-serif text-lg italic leading-relaxed text-muted">
+      No dated clinical events yet. Once a source with dated events
+      arrives, the newest one will appear here.
+    </p>
   );
 }
 
-function NotableMoments({ events }: { events: NotableEvent[] }) {
+function EventCards({ events }: { events: HomeEvent[] }) {
   return (
     <ul className="mt-3 grid gap-2 sm:grid-cols-2">
       {events.map((e) => {
-        const d = new Date(e.date_start);
-        const display = d.toLocaleDateString(undefined, {
-          year: "numeric",
-          month: "short",
-          day: "numeric",
-        });
+        const status = DATE_STATUS_LABEL[e.date_status];
+        const names = sourceNames(e);
         return (
-          <li key={e.id}>
-            {/* docs/07 R3: clicking a moment opens the fact-context
-                sidesheet via ?fact= rather than jumping to the
-                /timeline year anchor. The sheet's actions include
-                navigation to source / dossier / ask, so the user
-                doesn't lose this view to learn more. */}
+          <li key={e.key}>
+            {/* docs/07 R3: opens the fact-context sidesheet via ?fact=. */}
             <a
-              href={`?fact=${encodeURIComponent(e.id)}`}
+              href={`?fact=${encodeURIComponent(e.fact_id)}`}
               className="block rounded-xl border border-muted/15 bg-surface p-4 hover:border-accent/40"
             >
               <div className="flex flex-wrap items-baseline gap-x-2">
                 <span className="text-[10px] uppercase tracking-widest text-muted">
-                  {e.fact_type.replace(/_/g, " ")}
+                  {e.fact_types.map((t) => t.replace(/_/g, " ")).join(" · ")}
                 </span>
                 <span className="font-mono text-xs tabular-nums text-muted">
-                  {display}
+                  {fmtDate(e.date_start)}
                 </span>
+                {status && (
+                  <span className="rounded-md bg-muted/10 px-1.5 py-0.5 text-[10px] text-muted">
+                    {status}
+                  </span>
+                )}
               </div>
-              <p className="mt-1 font-serif text-base text-ink">{e.display_label ?? e.label}</p>
-              {e.source_label && (
+              <p className="mt-1 font-serif text-base text-ink">{e.label}</p>
+              {e.other_labels.length > 0 && (
                 <p className="mt-1 text-xs text-muted">
-                  from {e.source_label}
+                  Also recorded as: {e.other_labels.join("; ")}
                 </p>
               )}
+              <p className="mt-1 text-xs text-muted">
+                {names.length > 1
+                  ? `In ${names.length} sources: ${e.sources
+                      .map(
+                        (s, i) =>
+                          `${names[i]} (${s.record_count} record${s.record_count === 1 ? "" : "s"})`,
+                      )
+                      .join(", ")}`
+                  : `From ${names[0] ?? "an unlinked source"}`}
+                {e.added_at ? ` · added ${fmtDate(e.added_at)}` : ""}
+              </p>
             </a>
           </li>
         );
@@ -504,81 +476,90 @@ function NotableMoments({ events }: { events: NotableEvent[] }) {
   );
 }
 
-function YearCell({ bucket }: { bucket: TimelineBucket }) {
-  const year = new Date(bucket.start).getUTCFullYear();
-  // Lane intensity: square-rooted so a year with 30k wearable readings
-  // doesn't render the same dot weight as a year with 1 — but a year
-  // with 1 still looks distinguishable from 0. Capped to keep the
-  // visual range bounded.
-  const intensity = (n: number, cap: number) =>
-    n === 0 ? 0 : Math.min(1, Math.sqrt(n) / Math.sqrt(cap));
-  const cIn = intensity(bucket.clinical.event_count, 50);
-  const wIn = intensity(bucket.wearable.fact_count, 50_000);
-  const sIn = intensity(bucket.source.document_count, 30);
-  const total =
-    bucket.clinical.event_count +
-    bucket.wearable.fact_count +
-    bucket.source.document_count;
-
+function FreshnessList({ streams }: { streams: StreamFreshness[] }) {
   return (
-    <li className="min-w-[3.25rem] flex-1">
-      <a
-        href={`/timeline#year-${year}`}
-        className="block rounded-md border border-muted/15 bg-surface p-2 text-center hover:border-accent/40"
-        title={
-          `${year}\n` +
-          `${fmtNum(bucket.clinical.event_count)} clinical events\n` +
-          `${fmtNum(bucket.wearable.fact_count)} wearable readings\n` +
-          `${fmtNum(bucket.source.document_count)} source documents`
-        }
-      >
-        <span className="block font-mono text-xs tabular-nums text-muted">
-          {String(year).slice(-2)}
-        </span>
-        <span className="mt-1 flex items-end justify-center gap-0.5">
-          <LaneBar intensity={cIn} colorClass="bg-ink" />
-          <LaneBar intensity={wIn} colorClass="bg-evidence" />
-          <LaneBar intensity={sIn} colorClass="bg-accent" />
-        </span>
-        <span
-          className={
-            "mt-1 block text-[10px] tabular-nums " +
-            (total > 0 ? "text-muted" : "text-muted/40")
+    <ul className="mt-3 space-y-2 text-sm">
+      {streams.map((s) => {
+        const range =
+          s.first_date && s.last_date
+            ? `items dated ${fmtDate(s.first_date)} to ${fmtDate(s.last_date)}`
+            : null;
+        let sync: string;
+        if (s.kind === "connector") {
+          sync = s.last_successful_sync_at
+            ? `last successful sync ${fmtDate(s.last_successful_sync_at)}`
+            : "no successful sync yet";
+          if (s.status && s.status !== "connected") {
+            sync += ` · connection ${s.status}`;
           }
-        >
-          {total > 0 ? fmtNum(total) : "—"}
-        </span>
-      </a>
-    </li>
+        } else {
+          sync = s.last_received_at
+            ? `last received ${fmtDate(s.last_received_at)}`
+            : "nothing received yet";
+        }
+        return (
+          <li
+            key={`${s.kind}:${s.name}`}
+            className="rounded-lg border border-muted/15 bg-surface px-3 py-2"
+          >
+            <span className="font-medium text-ink">{s.name}</span>
+            <span className="text-muted">
+              {" — "}
+              {[range, `${s.item_count.toLocaleString()} items`, sync]
+                .filter(Boolean)
+                .join(" · ")}
+            </span>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
-function LaneBar({
-  intensity,
-  colorClass,
+// Suggested questions are deterministic — we only suggest things the
+// user's record can actually answer with citations. Per docs/04
+// research-partner voice + product/design team 2026-05-10: never
+// invent a topic the user doesn't have.
+function buildSuggestedQuestions({
+  headline,
+  topicNames,
 }: {
-  intensity: number;
-  colorClass: string;
-}) {
-  // Vertical bar 14px max. Intensity 0 still renders a faint baseline
-  // so the three lanes are visually consistent across cells.
-  const heightPx = Math.max(2, Math.round(intensity * 14));
-  const opacity = intensity === 0 ? 0.15 : 0.4 + intensity * 0.6;
-  return (
-    <span
-      aria-hidden="true"
-      className={`inline-block w-1 rounded-sm ${colorClass}`}
-      style={{ height: `${heightPx}px`, opacity }}
-    />
-  );
+  headline: HomeEvent | null;
+  topicNames: string[];
+}): string[] {
+  const out: string[] = [];
+  if (headline) {
+    const mo = new Date(headline.date_start).toLocaleDateString(undefined, {
+      month: "long",
+      year: "numeric",
+    });
+    out.push(`What happened around my ${mo} ${typeWord(headline)}?`);
+  }
+  const topic = topicNames[0];
+  if (topic) {
+    out.push(`Tell me the story of my ${topic.toLowerCase()}.`);
+  }
+  out.push("What medications am I currently taking?");
+  out.push("What needs my review right now?");
+  return out.slice(0, 4);
 }
 
-function WorthNoticing({ items }: { items: DiscoverItem[] }) {
+function WorthNoticing({ items }: { items: HomeNoticing[] | null }) {
+  if (items === null) {
+    return (
+      <p className="mt-3 text-sm text-caution" role="alert">
+        Couldn&apos;t load these observations.{" "}
+        <Link href="/discover" className="underline underline-offset-4">
+          Open Discover
+        </Link>{" "}
+        to see them.
+      </p>
+    );
+  }
   if (items.length === 0) {
     return (
       <p className="mt-3 text-sm text-muted">
-        Nothing surfaced yet. Discovery items appear once there&apos;s enough
-        history to find dense periods, gaps, or review backlogs.
+        No dense periods, gaps or review backlogs stand out right now.
       </p>
     );
   }

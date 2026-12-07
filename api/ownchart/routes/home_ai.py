@@ -22,15 +22,19 @@ the travel/HRV/anesthesia angles.
 
 from __future__ import annotations
 
+import re
 import uuid
-from datetime import datetime, timedelta, timezone
-from typing import Any
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta, timezone
+from typing import Annotated, Any, Literal
 
 from fastapi import (
     APIRouter,
     BackgroundTasks,
     Depends,
     HTTPException,
+    Query,
     Request,
     status,
 )
@@ -38,6 +42,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import case, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..canonical.significance import MAJOR
 from ..core.auth_context import AuthContext, get_auth_context, require_role
 from ..core.config import get_settings
 from ..core.db import get_session
@@ -57,6 +62,10 @@ from ..models.sensemaking_candidate import SensemakingCandidate
 from ..models.source_document import SourceDocument
 from ..models.topic import Topic
 from ..models.user import User
+from ..models.user_assertion import UserAssertion
+from ..retrieval.effective import EffectiveFact, effective_facts
+from .discover import DiscoverItem, get_discover
+from .timeline import WEARABLE_METHODS, _anchor_sources, _first_anchor, _is_bad_label
 
 router = APIRouter()
 log = get_logger("ownchart.routes.home_ai")
@@ -93,6 +102,12 @@ class RecentEpisode(BaseModel):
     kind: str
     date_start: datetime | None
     summary: str | None
+    # Every kind the same saved event was filed under. More than one
+    # entry means two saved rows described one event (ownchart#25); Home
+    # shows one card and names both kinds instead of two cards.
+    kinds: list[str] = Field(default_factory=list)
+    # Ids of the other saved rows folded into this card.
+    duplicate_ids: list[str] = Field(default_factory=list)
 
 
 class HomeInsight(BaseModel):
@@ -301,8 +316,13 @@ async def get_home_ai_partner(
     ep_stmt = (
         select(Episode)
         .where(Episode.person_record_id == ctx.active_record_id)
+        # A merged Event is a soft-deleted duplicate of its target; the
+        # Events list already hides it (routes/episodes.py). Home showed
+        # both, so one saved event appeared twice (ownchart#25).
+        .where(_not_merged_clause(demo))
         .order_by(Episode.date_start.desc().nullslast(), Episode.created_at.desc())
-        .limit(6)
+        # Over-fetch so folding same-event rows still leaves six cards.
+        .limit(_EPISODE_FETCH)
     )
     if demo:
         # Seeded episodes (created_by imported/llm/heuristic) stay
@@ -318,18 +338,7 @@ async def get_home_ai_partner(
         else:
             ep_stmt = ep_stmt.where(text("episodes.created_by != 'user'"))
     eps = list((await db.execute(ep_stmt)).scalars().all())
-    out.recent_episodes = [
-        RecentEpisode(
-            id=str(e.id),
-            # Prefer the user's display_title (Named Events) over the
-            # planner-derived title. Falls back when not set.
-            title=e.display_title or e.title,
-            kind=e.kind,
-            date_start=e.date_start,
-            summary=e.summary,
-        )
-        for e in eps
-    ]
+    out.recent_episodes = consolidate_episodes(eps)[:_EPISODE_SHOWN]
 
     # ---------------------------------------------------------------
     # Make Sense targets — Q-D1 expanded set
@@ -674,6 +683,9 @@ async def _build_home_insight(
         .join(ProviderConnector,
               ProviderConnector.id == ProviderConnection.connector_id)
         .where(ProviderConnection.user_id == user.id)
+        # A caregiver's own EHR sync is not news about the record they
+        # are looking at.
+        .where(ProviderConnection.person_record_id == person_record_id)
         .where(ProviderConnection.last_synced_at.isnot(None))
         .where(ProviderConnection.last_synced_at >= cutoff_7)
         .order_by(ProviderConnection.last_synced_at.desc())
@@ -724,8 +736,13 @@ async def _build_home_insight(
             counts.items(), key=lambda kv: -kv[1])[:5]) if counts else "no counts"
         return f"  - {when} | {name} ({vendor or 'unknown'}): {top_counts}"
 
+    # Per-stream date ranges and last syncs (ownchart#25). The prompt must
+    # name one of these whenever it says anything about freshness or gaps.
+    streams = await load_stream_freshness(db, person_record_id)
+
     user_vars = {
         "today": now.date().isoformat(),
+        "stream_freshness": format_freshness_lines(streams),
         "trigger_mode": "manual refresh" if force_refresh else "daily auto",
         "trigger_hint": (
             "The patient just clicked 'Make sense of what changed' — focus "
@@ -765,6 +782,16 @@ async def _build_home_insight(
     if out.get("refuse") or not out.get("body"):
         _INSIGHT_CACHE[key] = None
         return None
+    body = str(out.get("body", "")).strip()
+    # Only stream names count: a dossier name does not say which stream
+    # stopped. A sentence about a dossier with no new facts has no data
+    # word and is not checked.
+    if unsourced_freshness_claim(body, stream_aliases(streams)):
+        # A gap in one stream said as if it were the whole record. Show
+        # nothing rather than a claim the patient cannot trace.
+        log.warning("home_insight_unsourced_freshness_dropped")
+        _INSIGHT_CACHE[key] = None
+        return None
 
     # Only ids the model was actually shown (audit item 7): the prompt
     # listed recent_major + recent_all[:20], nothing else.
@@ -774,7 +801,7 @@ async def _build_home_insight(
     if dropped:
         log.warning("home_insight_related_ids_dropped", dropped=dropped)
     insight = HomeInsight(
-        body=str(out.get("body", "")).strip(),
+        body=body,
         question=(str(out["question"]).strip() if out.get("question") else None),
         related_fact_ids=related,
         generated_at=now,
@@ -825,3 +852,763 @@ async def refresh_home_insight(
             ),
         )
     return insight
+
+
+# ---------------------------------------------------------------------------
+# Home events, data freshness and worth-noticing (ownchart#25)
+#
+# The 10 November browser audit found Home showing one event several
+# times: one surgery imported from three sources became three "connected
+# event" cards with different counts, a future procedure filled five
+# "newly assembled" rows, and a merged saved event appeared twice. It
+# also found the headline naming an older encounter (notable-events ranks
+# by significance, not date) or a seasonal flu shot as the "most recent
+# major procedure", and an insight calling the whole record quiet because
+# one wearable stream had stopped. Everything below exists to keep one
+# event on one card, keep each source's version inside that card, and
+# make every freshness statement name its stream.
+# ---------------------------------------------------------------------------
+
+_EPISODE_FETCH = 18
+_EPISODE_SHOWN = 6
+
+# Raw rows scanned for Home events. Duplicates collapse, so this needs
+# headroom over the number of cards shown.
+_EVENT_SCAN = 300
+_UPCOMING_SHOWN = 3
+_NOTICING_SHOWN = 3
+
+_HIDDEN_STATES = ("deferred", "rejected", "source_only")
+
+# Home lists only events whose date is an occurrence date the source gave
+# or one the patient set. Visit-proximate, issue-date and import-date
+# facts stay off Home (Section C; models/extracted_fact.py) and remain on
+# the Timeline, where their date provenance is shown.
+_HOME_DATE_PROVENANCE = ("explicit", "user_canonical")
+
+DateStatus = Literal["scheduled", "occurred", "patient_set", "approximate", "uncertain"]
+
+# Lower = stronger evidence that the date is when the event happened.
+_STATUS_RANK: dict[str, int] = {
+    "patient_set": 0,
+    "occurred": 1,
+    "approximate": 2,
+    "uncertain": 3,
+}
+
+# Seasonal and routine shots. They stay in the event list but never
+# headline Home unless the patient marked one as significant themselves.
+_ROUTINE_VACCINE_RE = re.compile(
+    r"\b(vaccin\w*|immuni[sz]\w*|flu shot|booster|tdap|shingrix)\b",
+    re.IGNORECASE,
+)
+
+_WEARABLE_NAMES: dict[str, str] = {
+    "native_healthkit": "Apple Health (iPhone app)",
+    "health_auto_export": "Health Auto Export",
+}
+
+# Source types that arrive through a stream already listed on its own
+# (wearables, EHR connectors). Everything else is a file the patient added.
+_STREAMED_SOURCE_TYPES = ("auto_export", "native_healthkit", "fhir_bundle", "fhir")
+
+
+def _utc(dt: datetime) -> datetime:
+    return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+def _norm_text(value: str) -> str:
+    """Case- and punctuation-insensitive form used as an identity key."""
+    return " ".join(re.sub(r"[^0-9a-z]+", " ", value.lower()).split())
+
+
+def _day_key(dt: datetime | None) -> str:
+    return _utc(dt).date().isoformat() if dt is not None else "undated"
+
+
+def _not_merged_clause(demo: bool) -> Any:
+    """Hide merged Events, as the Events list does.
+
+    On the shared demo account a visitor can merge a seeded Event (the
+    merge route checks only the shared user id), which would hide it from
+    every visitor's Home. In demo mode seeded Events therefore stay
+    visible whatever their merge state; only a visitor's own saved rows
+    are hidden when merged.
+    """
+    if demo:
+        return (Episode.merged_into_id.is_(None)) | (Episode.created_by != "user")
+    return Episode.merged_into_id.is_(None)
+
+
+class _Groups:
+    """Groups items that share any identity key (union-find).
+
+    One item can carry several keys (a primary-fact id, a title+day, a
+    clinical code+day). An item matching two existing groups joins them.
+    Groups come out in the order their first member was added, and
+    members keep insertion order, so callers keep their own sort.
+    """
+
+    def __init__(self) -> None:
+        self._items: list[Any] = []
+        self._parent: list[int] = []
+        self._owner: dict[str, int] = {}
+
+    def _find(self, i: int) -> int:
+        while self._parent[i] != i:
+            self._parent[i] = self._parent[self._parent[i]]
+            i = self._parent[i]
+        return i
+
+    def add(self, item: Any, keys: Iterable[str]) -> None:
+        i = len(self._items)
+        self._items.append(item)
+        self._parent.append(i)
+        for k in keys:
+            if k in self._owner:
+                a, b = self._find(self._owner[k]), self._find(i)
+                if a != b:
+                    lo, hi = min(a, b), max(a, b)
+                    self._parent[hi] = lo
+            else:
+                self._owner[k] = i
+
+    @property
+    def members(self) -> list[list[Any]]:
+        out: dict[int, list[Any]] = {}
+        for i, item in enumerate(self._items):
+            out.setdefault(self._find(i), []).append(item)
+        return [out[r] for r in sorted(out)]
+
+
+def consolidate_episodes(eps: Sequence[Episode]) -> list[RecentEpisode]:
+    """One card per saved event.
+
+    Two rows are the same event when they share a primary fact, or when
+    their titles match (ignoring case and punctuation) on the same day.
+    The card links to the patient's own saved row when there is one and
+    lists every kind the rows were filed under.
+    """
+    groups = _Groups()
+    for e in eps:
+        title = e.display_title or e.title
+        keys = [f"title:{_norm_text(title)}|{_day_key(e.date_start)}"]
+        if e.primary_fact_id is not None:
+            keys.insert(0, f"fact:{e.primary_fact_id}")
+        groups.add(e, keys)
+
+    out: list[RecentEpisode] = []
+    for members in groups.members:
+        lead = next((m for m in members if m.created_by == "user"), members[0])
+        kinds: list[str] = []
+        for m in [lead, *members]:
+            if m.kind not in kinds:
+                kinds.append(m.kind)
+        out.append(RecentEpisode(
+            id=str(lead.id),
+            title=lead.display_title or lead.title,
+            kind=lead.kind,
+            date_start=lead.date_start,
+            summary=lead.summary,
+            kinds=kinds,
+            duplicate_ids=[str(m.id) for m in members if m is not lead],
+        ))
+    return out
+
+
+@dataclass(frozen=True)
+class EventRow:
+    """One extracted fact, already carrying the patient's corrections."""
+
+    fact_id: uuid.UUID
+    label: str
+    fact_type: str
+    date_start: datetime
+    date_provenance: str | None
+    date_corrected: bool
+    label_corrected: bool
+    added_at: datetime | None
+    equivalence_key: str | None
+    source_id: uuid.UUID | None
+    source_label: str | None
+    patient_marked: bool
+    # Clinical codes ("snomed:80146002") from the source, if any.
+    codes: tuple[str, ...] = ()
+
+
+# Code systems that name a clinical concept. Local or "other" codes are
+# left out: two systems can reuse the same local number for different
+# things.
+_IDENTITY_CODE_SYSTEMS = ("snomed", "icd10", "icd9", "cpt")
+
+# SNOMED codes CCDA attaches to every entry of a section: the section's
+# generic "Problem"/"Finding"/"Diagnosis" code and status codes such as
+# "Active" or "Resolved". They say nothing about which event an entry is.
+_GENERIC_CODES = frozenset({
+    "snomed:55607006",   # Problem
+    "snomed:64572001",   # Disease
+    "snomed:282291009",  # Diagnosis interpretation
+    "snomed:404684003",  # Clinical finding
+    "snomed:55561003",   # Active
+    "snomed:73425007",   # Inactive
+    "snomed:413322009",  # Resolved
+    "snomed:246455001",  # Recurrence
+    # Laterality and severity qualifiers CCDA nests inside an entry.
+    "snomed:24028007",   # Right
+    "snomed:7771000",    # Left
+    "snomed:51440002",   # Bilateral
+    "snomed:24484000",   # Severe
+    "snomed:6736007",    # Moderate
+    "snomed:255604002",  # Mild
+})
+
+
+def event_codes(coded: dict[str, Any] | None) -> tuple[str, ...]:
+    """Clinical codes from a fact's coded_concepts, as "system:code"."""
+    out: list[str] = []
+    for system in _IDENTITY_CODE_SYSTEMS:
+        for entry in (coded or {}).get(system) or []:
+            code = entry.get("code") if isinstance(entry, dict) else entry
+            if isinstance(code, str) and code.strip():
+                key = f"{system}:{code.strip()}"
+                if key not in _GENERIC_CODES:
+                    out.append(key)
+    return tuple(out)
+
+
+def _ambiguous_codes(rows: Sequence[EventRow]) -> set[tuple[str, str]]:
+    """(code, day) pairs one source used for differently worded facts.
+
+    Within one source, two entries that share a code but not a wording
+    are two things (a section-wide code the stoplist does not know). Such
+    a code cannot identify an event. Across sources, the same code with
+    different wording is the case the code key exists for.
+    """
+    labels: dict[tuple[str, str, uuid.UUID | None], set[str]] = {}
+    for r in rows:
+        day = _day_key(r.date_start)
+        for c in r.codes:
+            labels.setdefault((c, day, r.source_id), set()).add(_norm_text(r.label))
+    return {(c, day) for (c, day, _), names in labels.items() if len(names) > 1}
+
+
+class HomeEventSource(BaseModel):
+    source_id: str | None
+    source_label: str | None
+    record_count: int
+
+
+class HomeEvent(BaseModel):
+    key: str
+    # The fact the card opens; the others are listed in fact_ids.
+    fact_id: str
+    fact_ids: list[str]
+    label: str
+    # Other wordings the sources used for the same event.
+    other_labels: list[str] = Field(default_factory=list)
+    fact_types: list[str]
+    date_start: datetime
+    date_status: DateStatus
+    # When OwnChart first received any record of this event.
+    added_at: datetime | None
+    sources: list[HomeEventSource]
+    routine_vaccination: bool = False
+    patient_marked: bool = False
+
+
+class StreamFreshness(BaseModel):
+    """Where one stream of data stands. Every freshness statement on Home
+    is built from these rows, so it names the stream it is about."""
+
+    kind: Literal["wearable", "connector", "uploads"]
+    name: str
+    # Earliest and newest dates the stream's items describe.
+    first_date: datetime | None = None
+    last_date: datetime | None = None
+    item_count: int = 0
+    # Newest item OwnChart received from the stream.
+    last_received_at: datetime | None = None
+    # EHR connectors only: last sync that finished, and the current status.
+    last_successful_sync_at: datetime | None = None
+    status: str | None = None
+
+
+class HomeNoticing(DiscoverItem):
+    # Discover items folded into this one because they describe the same
+    # event from different sources.
+    folded_ids: list[str] = Field(default_factory=list)
+
+
+class HomeEventsResponse(BaseModel):
+    headline: HomeEvent | None = None
+    recent: list[HomeEvent] = Field(default_factory=list)
+    upcoming: list[HomeEvent] = Field(default_factory=list)
+    freshness: list[StreamFreshness] = Field(default_factory=list)
+    worth_noticing: list[HomeNoticing] = Field(default_factory=list)
+
+
+def row_date_status(row: EventRow, now: datetime) -> DateStatus:
+    if _utc(row.date_start) > _utc(now):
+        return "scheduled"
+    if row.date_corrected or row.date_provenance == "user_canonical":
+        return "patient_set"
+    if row.date_provenance == "explicit":
+        return "occurred"
+    if row.date_provenance in ("encounter_proximate", "issued_approximate"):
+        return "approximate"
+    return "uncertain"
+
+
+def is_routine_vaccination(fact_types: Iterable[str], labels: Iterable[str]) -> bool:
+    if any(t == "immunization" for t in fact_types):
+        return True
+    return any(_ROUTINE_VACCINE_RE.search(label) for label in labels)
+
+
+def consolidate_events(rows: Sequence[EventRow], now: datetime) -> list[HomeEvent]:
+    """Collapse rows that describe the same event into one HomeEvent.
+
+    Identity: on the same UTC day, the same wording (ignoring case and
+    punctuation) or the same SNOMED/ICD/CPT code; or a shared
+    cross-source equivalence key. So "Total knee arthroplasty" from one
+    source and "Knee replacement, right" from another merge when both
+    carry the same code. Fact type is not
+    part of the key: an EHR can file one surgery as both a procedure and
+    an encounter. Each source's count and wording stay inside the event.
+    Output is newest first.
+    """
+    groups = _Groups()
+    ambiguous = _ambiguous_codes(rows)
+    for r in sorted(rows, key=lambda r: _utc(r.date_start), reverse=True):
+        day = _day_key(r.date_start)
+        keys = [f"label:{_norm_text(r.label)}|{day}"]
+        keys.extend(f"code:{c}|{day}" for c in r.codes if (c, day) not in ambiguous)
+        if r.equivalence_key:
+            keys.insert(0, f"eq:{r.equivalence_key}")
+        groups.add(r, keys)
+
+    out: list[HomeEvent] = []
+    for members in groups.members:
+        ranked = sorted(
+            members,
+            key=lambda r: (
+                not r.label_corrected,
+                _STATUS_RANK.get(row_date_status(r, now), 9),
+                _utc(r.added_at) if r.added_at else datetime.max.replace(tzinfo=UTC),
+                str(r.fact_id),
+            ),
+        )
+        lead = ranked[0]
+        status = row_date_status(lead, now)
+
+        other_labels: list[str] = []
+        seen = {_norm_text(lead.label)}
+        for r in ranked[1:]:
+            n = _norm_text(r.label)
+            if n not in seen:
+                seen.add(n)
+                other_labels.append(r.label)
+
+        fact_types: list[str] = []
+        for r in ranked:
+            if r.fact_type not in fact_types:
+                fact_types.append(r.fact_type)
+
+        counts: dict[uuid.UUID | None, int] = {}
+        names: dict[uuid.UUID | None, str | None] = {}
+        for r in members:
+            counts[r.source_id] = counts.get(r.source_id, 0) + 1
+            names.setdefault(r.source_id, r.source_label)
+        sources = sorted(
+            (
+                HomeEventSource(
+                    source_id=str(sid) if sid else None,
+                    source_label=names[sid],
+                    record_count=n,
+                )
+                for sid, n in counts.items()
+            ),
+            key=lambda s: (-s.record_count, s.source_label or "￿"),
+        )
+
+        added = [_utc(r.added_at) for r in members if r.added_at is not None]
+        out.append(HomeEvent(
+            key=f"{_norm_text(lead.label)}|{_day_key(lead.date_start)}",
+            fact_id=str(lead.fact_id),
+            fact_ids=[str(r.fact_id) for r in ranked],
+            label=lead.label,
+            other_labels=other_labels,
+            fact_types=fact_types,
+            date_start=lead.date_start,
+            date_status=status,
+            added_at=min(added) if added else None,
+            sources=sources,
+            routine_vaccination=is_routine_vaccination(
+                fact_types, [r.label for r in members],
+            ),
+            patient_marked=any(r.patient_marked for r in members),
+        ))
+    return out
+
+
+def pick_headline(recent: Sequence[HomeEvent]) -> HomeEvent | None:
+    """Newest past event with a trustworthy date.
+
+    Approximate or uncertain dates never lead Home (Section C: the banner
+    is explicit-date only). A routine vaccination leads only when the
+    patient marked it significant.
+    """
+    for e in recent:
+        if e.date_status not in ("occurred", "patient_set"):
+            continue
+        if e.routine_vaccination and not e.patient_marked:
+            continue
+        return e
+    return None
+
+
+def split_events(
+    events: Sequence[HomeEvent], *, limit: int,
+) -> tuple[list[HomeEvent], list[HomeEvent]]:
+    """(past newest first, scheduled soonest first)."""
+    recent = [e for e in events if e.date_status != "scheduled"]
+    upcoming = sorted(
+        (e for e in events if e.date_status == "scheduled"),
+        key=lambda e: _utc(e.date_start),
+    )
+    return recent[:limit], upcoming[:_UPCOMING_SHOWN]
+
+
+def _connected_source_id(item_id: str) -> str | None:
+    # Discover ids are content-derived: connected_episode:{date}:{source_id}
+    parts = item_id.split(":", 2)
+    return parts[2] if len(parts) == 3 and parts[2] != "None" else None
+
+
+def fold_connected_events(
+    items: Sequence[DiscoverItem], source_names: dict[str, str],
+) -> list[HomeNoticing]:
+    """Merge Discover's connected-event cards that share a day.
+
+    Discover builds one connected event per (day, source), so a surgery
+    that three sources documented became three cards with three counts.
+    The first card for a day (Discover's strongest) stays and names every
+    source; the rest fold into it. Other item types pass through.
+    """
+    out: list[HomeNoticing] = []
+    by_day: dict[str, HomeNoticing] = {}
+    day_sources: dict[str, list[str]] = {}
+    for item in items:
+        if item.type != "connected_episode" or item.evidence_window is None:
+            out.append(HomeNoticing(**item.model_dump()))
+            continue
+        day = _utc(item.evidence_window.start).date().isoformat()
+        sid = _connected_source_id(item.id)
+        name = source_names.get(sid or "", "an unnamed source")
+        if day in by_day:
+            by_day[day].folded_ids.append(item.id)
+            if name not in day_sources[day]:
+                day_sources[day].append(name)
+            continue
+        kept = HomeNoticing(**item.model_dump())
+        by_day[day] = kept
+        day_sources[day] = [name]
+        out.append(kept)
+
+    for day, kept in by_day.items():
+        names = day_sources[day]
+        if len(names) < 2:
+            continue
+        kept.why_surfaced = (
+            f"{len(names)} sources recorded parts of this event on {day}: "
+            f"{', '.join(names)}. Each source records different parts, so "
+            "their counts differ. Open the event to compare them."
+        )
+    return out
+
+
+# A freshness check reads one sentence at a time. A sentence makes a data
+# freshness claim when it has freshness wording AND a word about data
+# arriving. "You stopped taking metformin" or "a gap between your two
+# colonoscopies" are about the patient's life, not about a data stream.
+_FRESHNESS_WORDS_RE = re.compile(
+    r"\b(quiet|silent|stale|stopped|paused|gaps?|lapsed?|no new|nothing new|"
+    r"nothing (has )?(come|came) in|hasn'?t (been )?(updated|synced|changed|arrived)|"
+    r"haven'?t (been )?(updated|synced|logged|recorded|arrived)|"
+    r"since (your |the )?last sync)\b",
+    re.IGNORECASE,
+)
+# Words about data arriving. "Record", "reading" and "chart" are left out
+# on purpose: "Your record shows silent reflux" is about the patient.
+_DATA_WORDS_RE = re.compile(
+    r"\b(data|uploads?|sync\w*|imports?\w*|entries|logged|arriv\w*|come in|came in|"
+    r"shown up|showed up)\b",
+    re.IGNORECASE,
+)
+# Phrases that are a stream claim on their own: "no new readings",
+# "records stopped arriving".
+_STREAM_CLAIM_RE = re.compile(
+    r"\b(no new|nothing new|no more)\s+(\w+\s+){0,2}(readings?|records?|data|entries|uploads?)\b"
+    r"|\b(readings?|records?|data|entries|uploads?)\s+(have |has )?"
+    r"(stopped|paused|ceased)\s+(arriving|syncing|coming)\b",
+    re.IGNORECASE,
+)
+# A claim about the whole record rather than one stream. The freshness
+# word has to be what the record IS, not a word later in the sentence.
+_RECORD_WIDE_RE = re.compile(
+    r"\b(your|the)( \w+){0,2} (records?|chart|data|file)('s| has| have| is| are)?"
+    r"( been| gone| gotten| grown| fallen)? (quiet|silent|stale|dormant)\b"
+    r"|\bacross (your|the) (whole |entire )?(record|chart|data)\b"
+    r"|\b(things|everything)('s| has| have)? (been |gone |gotten |grown )?(quiet|silent|dormant)\b",
+    re.IGNORECASE,
+)
+_SENTENCE_RE = re.compile(r"(?<=[.!?…])\s+")
+
+
+def unsourced_freshness_claim(body: str, scope_names: Iterable[str]) -> bool:
+    """True when an insight speaks for the whole record about freshness,
+    or makes a data-freshness claim in a sentence that does not name the
+    stream it is about. Such an insight is dropped."""
+    names = [n.lower() for n in scope_names if n]
+    for sentence in _SENTENCE_RE.split(body):
+        if _RECORD_WIDE_RE.search(sentence):
+            return True
+        claim = _STREAM_CLAIM_RE.search(sentence) or (
+            _FRESHNESS_WORDS_RE.search(sentence) and _DATA_WORDS_RE.search(sentence)
+        )
+        if not claim:
+            continue
+        lowered = sentence.lower()
+        if not any(n in lowered for n in names):
+            return True
+    return False
+
+
+def stream_aliases(streams: Sequence[StreamFreshness]) -> list[str]:
+    """Words that count as naming a stream in generated text."""
+    names: list[str] = []
+    for s in streams:
+        names.append(s.name)
+        if s.kind == "wearable":
+            names.extend(("Apple Health", "HealthKit", "Auto Export"))
+    return names
+
+
+def format_freshness_lines(streams: Sequence[StreamFreshness]) -> str:
+    def d(dt: datetime | None) -> str:
+        return _utc(dt).date().isoformat() if dt else "?"
+
+    lines: list[str] = []
+    for s in streams:
+        parts = [f"  - {s.name} ({s.kind})"]
+        if s.first_date or s.last_date:
+            parts.append(f"items dated {d(s.first_date)} to {d(s.last_date)}")
+        parts.append(f"{s.item_count} items")
+        if s.kind == "connector":
+            parts.append(f"last successful sync {d(s.last_successful_sync_at)}")
+            if s.status and s.status != "connected":
+                parts.append(f"status {s.status}")
+        else:
+            parts.append(f"last received {d(s.last_received_at)}")
+        lines.append(" | ".join(parts))
+    return "\n".join(lines) or "  (no streams yet)"
+
+
+async def load_stream_freshness(
+    db: AsyncSession, person_record_id: uuid.UUID,
+) -> list[StreamFreshness]:
+    """Per-stream date range and last sync for the record. Read-only
+    aggregates; every query is scoped to the record."""
+    from ..models.provider_connection import ProviderConnection
+    from ..models.provider_connector import ProviderConnector
+    from .timeline import _source_event_date_expr
+
+    out: list[StreamFreshness] = []
+
+    wear = (await db.execute(
+        select(
+            ExtractedFact.extraction_method,
+            func.min(ExtractedFact.date_start),
+            func.max(ExtractedFact.date_start),
+            func.count(),
+            func.max(ExtractedFact.created_at),
+        )
+        .where(ExtractedFact.person_record_id == person_record_id)
+        .where(ExtractedFact.extraction_method.in_(WEARABLE_METHODS))
+        .where(ExtractedFact.review_state != "rejected")
+        .group_by(ExtractedFact.extraction_method)
+    )).all()
+    for method, first, last, n, received in wear:
+        out.append(StreamFreshness(
+            kind="wearable",
+            name=_WEARABLE_NAMES.get(method, method),
+            first_date=first, last_date=last, item_count=int(n or 0),
+            last_received_at=received,
+        ))
+
+    conns = (await db.execute(
+        select(ProviderConnection, ProviderConnector.name)
+        .join(ProviderConnector, ProviderConnector.id == ProviderConnection.connector_id)
+        .where(ProviderConnection.person_record_id == person_record_id)
+        .order_by(ProviderConnector.name)
+    )).all()
+    for conn, name in conns:
+        counts = conn.cached_resource_counts or {}
+        out.append(StreamFreshness(
+            kind="connector",
+            name=name,
+            item_count=sum(v for v in counts.values() if isinstance(v, int)),
+            last_successful_sync_at=conn.last_synced_at,
+            status=conn.status,
+        ))
+
+    when = _source_event_date_expr()
+    first_u, last_u, n_u, received_u = (await db.execute(
+        select(
+            func.min(when), func.max(when), func.count(),
+            func.max(SourceDocument.acquired_at),
+        )
+        .where(SourceDocument.person_record_id == person_record_id)
+        .where(SourceDocument.source_type.notin_(_STREAMED_SOURCE_TYPES))
+        # Attachments a connector pulled from an EHR are children of the
+        # bundle; they belong to that connector, not to the patient.
+        .where(SourceDocument.parent_source_document_id.is_(None))
+    )).one()
+    if n_u:
+        out.append(StreamFreshness(
+            kind="uploads",
+            name="Files you added",
+            first_date=first_u, last_date=last_u, item_count=int(n_u),
+            last_received_at=received_u,
+        ))
+    return out
+
+
+async def load_event_rows(
+    db: AsyncSession, person_record_id: uuid.UUID,
+) -> list[EventRow]:
+    """Significant dated clinical facts for the record, with the patient's
+    corrections applied and rejected facts removed."""
+    base = (
+        select(ExtractedFact)
+        .where(ExtractedFact.person_record_id == person_record_id)
+        .where(ExtractedFact.significance.in_(MAJOR))
+        .where(ExtractedFact.review_state.notin_(_HIDDEN_STATES))
+        .where(ExtractedFact.extraction_method.notin_(WEARABLE_METHODS))
+    )
+    newest = (await db.execute(
+        base.where(ExtractedFact.date_start.isnot(None))
+        .where(ExtractedFact.date_provenance.in_(_HOME_DATE_PROVENANCE))
+        .order_by(ExtractedFact.date_start.desc())
+        .limit(_EVENT_SCAN)
+    )).scalars().all()
+    # A correction can move an old fact's date into range, so corrected
+    # facts are read regardless of their extracted date.
+    corrected = (await db.execute(
+        base.where(
+            select(UserAssertion.id)
+            .where(UserAssertion.related_fact_id == ExtractedFact.id)
+            .where(UserAssertion.person_record_id == person_record_id)
+            .where(UserAssertion.assertion_type == "correct")
+            .exists()
+        )
+    )).scalars().all()
+
+    facts: dict[uuid.UUID, ExtractedFact] = {}
+    for f in [*newest, *corrected]:
+        facts.setdefault(f.id, f)
+    effs: list[EffectiveFact] = [
+        ef for ef in await effective_facts(
+            db, list(facts.values()), person_record_id=person_record_id,
+        )
+        if not ef.rejected
+        and ef.date_start is not None
+        and not _is_bad_label(ef.label)
+        and (ef.date_changed or ef.fact.date_provenance in _HOME_DATE_PROVENANCE)
+    ]
+
+    anchors = await _anchor_sources(
+        db,
+        (a for ef in effs if (a := _first_anchor(ef.fact.evidence_anchor_ids)) is not None),
+        person_record_id,
+    )
+    rows: list[EventRow] = []
+    for ef in effs:
+        assert ef.date_start is not None
+        first = _first_anchor(ef.fact.evidence_anchor_ids)
+        src = anchors.get(first) if first is not None else None
+        rows.append(EventRow(
+            fact_id=ef.id,
+            label=ef.display_label,
+            fact_type=ef.fact.fact_type,
+            date_start=ef.date_start,
+            date_provenance=ef.fact.date_provenance,
+            date_corrected=ef.date_changed,
+            label_corrected=ef.label_changed,
+            added_at=ef.fact.created_at,
+            equivalence_key=ef.fact.equivalence_key,
+            source_id=src.source_id if src else None,
+            source_label=src.name if src else None,
+            patient_marked=ef.fact.significance_source == "user",
+            codes=event_codes(ef.fact.coded_concepts),
+        ))
+    return rows
+
+
+async def _source_names(
+    db: AsyncSession, items: Sequence[DiscoverItem], person_record_id: uuid.UUID,
+) -> dict[str, str]:
+    ids: list[uuid.UUID] = []
+    for item in items:
+        if item.type != "connected_episode":
+            continue
+        sid = _connected_source_id(item.id)
+        if sid is None:
+            continue
+        try:
+            ids.append(uuid.UUID(sid))
+        except ValueError:
+            continue
+    if not ids:
+        return {}
+    rows = (await db.execute(
+        select(SourceDocument.id, SourceDocument.source_label, SourceDocument.original_filename)
+        .where(SourceDocument.id.in_(ids))
+        .where(SourceDocument.person_record_id == person_record_id)
+    )).all()
+    return {str(i): (label or fname or "an unnamed source") for i, label, fname in rows}
+
+
+@router.get("/events", response_model=HomeEventsResponse)
+async def get_home_events(
+    ctx: Annotated[AuthContext, Depends(get_auth_context)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+    limit: Annotated[int, Query(ge=1, le=20)] = 6,
+) -> HomeEventsResponse:
+    """Home's event cards, headline, per-stream freshness and the
+    worth-noticing list, with one card per real event.
+
+    Deterministic, no model call, so it renders the same with AI off or
+    consent declined. Scoped to the active record. Facts and sources on
+    the shared demo account are seeded only (demo refuses ingest writes),
+    so nothing here is visitor-writable.
+    """
+    now = datetime.now(UTC)
+    events = consolidate_events(
+        await load_event_rows(db, ctx.active_record_id), now,
+    )
+    recent, upcoming = split_events(events, limit=limit)
+
+    discover = await get_discover(ctx=ctx, db=db, limit=100, include_dismissed=False)
+    names = await _source_names(db, discover.items, ctx.active_record_id)
+    noticing = fold_connected_events(discover.items, names)[:_NOTICING_SHOWN]
+
+    return HomeEventsResponse(
+        # From every past event, not just the cards shown: a run of flu
+        # shots must not push the real headline off the list.
+        headline=pick_headline([e for e in events if e.date_status != "scheduled"]),
+        recent=recent,
+        upcoming=upcoming,
+        freshness=await load_stream_freshness(db, ctx.active_record_id),
+        worth_noticing=noticing,
+    )
