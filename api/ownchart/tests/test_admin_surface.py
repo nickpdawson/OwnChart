@@ -205,7 +205,10 @@ class _QueueSession:
 
     async def get(self, model: Any, pk: uuid.UUID, **kw: Any) -> Any:
         if kw.get("populate_existing"):
-            if kw.get("with_for_update"):
+            if kw.get("with_for_update") is not None:
+                # FOR NO KEY UPDATE; plain FOR UPDATE would also block other
+                # transactions inserting rows that reference this user.
+                assert kw["with_for_update"] == {"key_share": True}
                 self.locked_rereads += 1
             if pk in self._reread:
                 return self._reread[pk]

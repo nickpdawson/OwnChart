@@ -717,7 +717,7 @@ async def _wait_for_row_lock_waiter(
 ) -> None:
     """Poll from a fresh autocommit connection (pg_stat_activity is a
     per-transaction snapshot) until a backend in this database waits on a
-    heavyweight lock."""
+    row: a transaction or tuple lock, not an advisory one."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + WAIT_SECONDS
     async with engine.connect() as raw:
@@ -728,7 +728,8 @@ async def _wait_for_row_lock_waiter(
                     await conn.execute(
                         text(
                             "SELECT count(*) FROM pg_stat_activity "
-                            "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                            "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+                            "AND wait_event IN ('transactionid', 'tuple')"
                         )
                     )
                 ).scalar_one()
@@ -744,6 +745,22 @@ async def _wait_for_row_lock_waiter(
             if loop.time() > deadline:
                 pytest.fail("the request never waited on the target row")
             await asyncio.sleep(0.02)
+
+
+async def _commit_after_row_wait(
+    engine: AsyncEngine, deleter: AsyncConnection, tasks: list[asyncio.Task[httpx.Response]]
+) -> list[httpx.Response]:
+    """Commit the held delete once the request waits on the row. If the wait
+    check fails, cancel the request so it does not outlive the test."""
+    try:
+        await _wait_for_row_lock_waiter(engine, tasks)
+    except BaseException:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    await deleter.commit()
+    return await _finish(tasks)
 
 
 @pytest.mark.parametrize("grant", GRANTS)
@@ -762,9 +779,7 @@ async def test_target_deletion_in_flight_at_reread_is_a_clean_404(
     async with scratch.engine.connect() as deleter:
         await _delete_member_directly(deleter, member)
         tasks = [asyncio.create_task(_admin_op(client, grant, actor=a, target=member)())]
-        await _wait_for_row_lock_waiter(scratch.engine, tasks)
-        await deleter.commit()
-        responses = await _finish(tasks)
+        responses = await _commit_after_row_wait(scratch.engine, deleter, tasks)
 
     _assert_no_server_errors(responses)
     assert (responses[0].status_code, _code(responses[0])) == (404, "user_not_found"), [
@@ -860,9 +875,7 @@ async def test_harness_detects_a_missing_target_row_lock(
     async with scratch.engine.connect() as deleter:
         await _delete_member_directly(deleter, member)
         tasks = [asyncio.create_task(_admin_op(client, "make_admin", actor=a, target=member)())]
-        await _wait_for_row_lock_waiter(scratch.engine, tasks)
-        await deleter.commit()
-        responses = await _finish(tasks)
+        responses = await _commit_after_row_wait(scratch.engine, deleter, tasks)
 
     assert responses[0].status_code == 500, responses[0].text
 
