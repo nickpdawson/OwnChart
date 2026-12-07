@@ -539,10 +539,17 @@ def test_mypy_step_survives_findings_and_fails_on_a_crash(
         assert (runner_temp / "lint" / "mypy-base.txt").read_text().startswith("ownchart/a.py")
 
 
-# --- ownchart#86: live-Postgres advisory-lock race tests -----------------------
+# --- ownchart#86, #24, #27: live-Postgres suites ------------------------------
 
-PG_LOCK_STEP = "Live-Postgres advisory-lock race tests"
+PG_LOCK_STEP = "Live-Postgres tests"
 PG_LOCK_TESTS = "ownchart/tests/test_pg_advisory_locks.py"
+# Every live-Postgres file. Each skips without a database, so a file that is
+# not listed here never runs anywhere.
+PG_LIVE_TESTS = (
+    PG_LOCK_TESTS,
+    "ownchart/tests/test_timeline_corrections_pg.py",
+    "ownchart/tests/test_cross_record_authz_pg.py",
+)
 
 
 def test_pg_lock_races_run_after_the_migration_gates(ci: Yaml) -> None:
@@ -562,14 +569,29 @@ def test_pg_lock_step_enables_the_live_tests_and_fails_on_a_skip(ci: Yaml) -> No
     assert "OWNCHART_SESSION_SECRET" not in step["env"]  # generated per run
     script = step["run"]
     assert "set -euo pipefail" in script
-    assert f"tests={PG_LOCK_TESTS}" in script
-    assert 'pytest "${tests}" --collect-only -q' in script
-    assert 'pytest "${tests}" -v -rs' in script
+    listed = re.search(r"tests=\(\n(.*?)\n\s*\)", script, re.S)
+    assert listed, "the step lists its test files in a bash array"
+    assert tuple(listed.group(1).split()) == PG_LIVE_TESTS
+    assert 'pytest "${tests[@]}" --collect-only -q' in script
+    assert 'pytest "${tests[@]}" -v -rs' in script
     assert "openssl rand -hex 32" in script
     assert "${{" not in script
-    test_file = (API_ROOT / PG_LOCK_TESTS).read_text()
-    assert 'os.environ.get("OWNCHART_LIVE_PG_TESTS") == "1"' in test_file
-    assert 'os.environ.get("OWNCHART_DATABASE_URL", "")' in test_file
+    for name in PG_LIVE_TESTS:
+        test_file = (API_ROOT / name).read_text()
+        assert 'os.environ.get("OWNCHART_LIVE_PG_TESTS") == "1"' in test_file, name
+        assert 'os.environ.get("OWNCHART_DATABASE_URL", "")' in test_file, name
+
+
+def test_every_live_pg_test_file_runs_in_ci() -> None:
+    """A file gated on OWNCHART_LIVE_PG_TESTS that the CI step does not
+    list would skip in every job and never run."""
+    gated = sorted(
+        f"ownchart/tests/{p.name}"
+        for p in (API_ROOT / "ownchart" / "tests").glob("test_*.py")
+        if p.name != Path(__file__).name
+        and 'os.environ.get("OWNCHART_LIVE_PG_TESTS") == "1"' in p.read_text()
+    )
+    assert gated == sorted(PG_LIVE_TESTS)
 
 
 PYTEST_PASSED = (
@@ -585,6 +607,8 @@ PYTEST_PARTLY_SKIPPED = (
     "======================== 14 passed, 1 skipped in 4.00s ========================\n"
 )
 PYTEST_FAILED = "===== 1 failed, 14 passed in 4.00s =====\n"
+PYTEST_SETUP_ERROR = "===== 14 passed, 1 error in 4.00s =====\n"
+PYTEST_COLLECT_ERROR = "===== 1 error in 0.30s =====\n"
 PYTEST_NOTHING = "===== no tests ran in 0.01s =====\n"
 
 
@@ -597,6 +621,9 @@ PYTEST_NOTHING = "===== no tests ran in 0.01s =====\n"
         (PYTEST_SKIPPED, 0, 15, False),
         (PYTEST_PARTLY_SKIPPED, 0, 15, False),
         (PYTEST_FAILED, 1, 15, False),
+        (PYTEST_SETUP_ERROR, 1, 15, False),
+        (PYTEST_SETUP_ERROR, 0, 15, False),  # even if the exit code were 0
+        (PYTEST_COLLECT_ERROR, 2, 0, False),
         (PYTEST_NOTHING, 0, 15, False),
     ],
 )

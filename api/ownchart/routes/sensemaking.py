@@ -29,6 +29,7 @@ from ..llm.sensemaking import SensemakingError, summarize_source
 from ..models.audit_event import AuditEvent
 from ..models.sensemaking_candidate import SensemakingCandidate
 from ..models.sensemaking_job import SensemakingJob
+from ..models.source_document import SourceDocument
 
 router = APIRouter()
 log = get_logger("ownchart.routes.sensemaking")
@@ -205,6 +206,12 @@ async def run_source_sensemake(
     db: AsyncSession = Depends(get_session),
 ) -> JobOut:
     user = ctx.user
+    # ownchart#27: the source must belong to the active record. Without
+    # this, another record's source id sent its text to the model under
+    # this caller's account and filed the job in this caller's record.
+    src = await db.get(SourceDocument, source_id)
+    if src is None or src.person_record_id != ctx.active_record_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="source not found")
     try:
         job = await summarize_source(
             db, user, source_id,
