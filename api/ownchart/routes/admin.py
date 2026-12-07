@@ -85,7 +85,7 @@ async def require_instance_admin(
 
 
 # ---------------------------------------------------------------------------
-# Serialization of admin-count-reducing mutations (P2-1 / P1-11)
+# Serialization of admin mutations (P2-1 / P1-11, ownchart#86, ownchart#93)
 #
 # Concurrent revoke-admin / disable-admin / admin-self-deletion each read the
 # admin count, decide it's safe, then write. Without serialization two of them
@@ -95,6 +95,11 @@ async def require_instance_admin(
 # committed effect. Distinct key from bootstrap's 0x0C0C0C01. Mirrors
 # ``routes/auth.py::_serialize_bootstrap`` — no-op off Postgres (test fakes /
 # SQLite), where there is no real concurrency to guard.
+#
+# Every route that writes ``is_instance_admin`` or ``disabled`` takes the lock,
+# not only the count-reducing ones: make-admin, enable and disable of a
+# non-admin act on the caller's admin status, and a caller revoked or disabled
+# while its request was queued must not still grant admin or flip an account.
 
 _ADMIN_MUTATION_LOCK_KEY = 0x0C0C_0C02
 
@@ -137,12 +142,32 @@ async def _reload_after_lock(
                 "message": "This is an instance-administrator surface.",
             },
         )
-    target = await db.get(User, target_id, populate_existing=True)
+    # FOR NO KEY UPDATE: a non-admin's account deletion does not take the
+    # advisory lock, so it can be in flight right now. The row lock waits for
+    # it; once it commits the row is gone and this returns None (clean 404)
+    # instead of a later UPDATE matching zero rows (StaleDataError, 500). The
+    # NO KEY variant does not block other transactions inserting rows that
+    # reference this user.
+    target = await db.get(
+        User, target_id, populate_existing=True, with_for_update={"key_share": True},
+    )
     if target is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "user_not_found", "message": "User not found."},
         )
+    return target
+
+
+async def _lock_target(
+    db: AsyncSession, admin: User, user_id: uuid.UUID, target: User,
+) -> User:
+    """Take the admin-mutation lock and return the target as it is now.
+
+    ``target`` is the pre-lock read. Off Postgres there is no lock and it is
+    returned as is."""
+    if await serialize_admin_mutation(db):
+        return await _reload_after_lock(db, admin, user_id)
     return target
 
 
@@ -635,14 +660,16 @@ async def _set_disabled(
         # Idempotent — already in the requested state. No stv churn.
         return AdminActionResult(ok=True, id=str(target.id), disabled=disabled)
 
+    # Re-check the caller and the target under the lock (ownchart#93), then
+    # the idempotency again: another request may have flipped it meanwhile.
+    target = await _lock_target(db, admin, user_id, target)
+    if bool(getattr(target, "disabled", False)) == disabled:
+        return AdminActionResult(ok=True, id=str(target.id), disabled=disabled)
+
     if disabled and target.is_instance_admin:
-        # P2-1: disabling an admin reduces the ENABLED-admin count. Serialize
-        # + refuse if this would disable the last enabled admin (a disabled
-        # admin can't log in, so it would lock out instance administration).
-        if await serialize_admin_mutation(db):
-            target = await _reload_after_lock(db, admin, user_id)
-            if target.disabled:
-                return AdminActionResult(ok=True, id=str(target.id), disabled=True)
+        # P2-1: disabling an admin reduces the ENABLED-admin count. Refuse if
+        # this would disable the last enabled admin (a disabled admin can't
+        # log in, so it would lock out instance administration).
         ensure_active_admin_remains(
             target_is_active_admin=target.is_instance_admin,
             active_admin_count=await _active_admin_count(db),
@@ -719,6 +746,11 @@ async def make_admin(
         )
     if target.is_instance_admin:
         return AdminActionResult(ok=True, id=str(target.id), is_instance_admin=True)
+    # ownchart#93: a caller revoked or disabled while this request waited
+    # must not grant admin; a target deleted meanwhile is a 404.
+    target = await _lock_target(db, admin, user_id, target)
+    if target.is_instance_admin:
+        return AdminActionResult(ok=True, id=str(target.id), is_instance_admin=True)
     target.is_instance_admin = True
     db.add(AuditEvent(
         user_id=admin.id,
@@ -753,10 +785,9 @@ async def revoke_admin(
 
     # P2-1: serialize so two concurrent revokes can't both pass the
     # last-admin check and strand the instance with zero admins.
-    if await serialize_admin_mutation(db):
-        target = await _reload_after_lock(db, admin, user_id)
-        if not target.is_instance_admin:
-            return AdminActionResult(ok=True, id=str(target.id), is_instance_admin=False)
+    target = await _lock_target(db, admin, user_id, target)
+    if not target.is_instance_admin:
+        return AdminActionResult(ok=True, id=str(target.id), is_instance_admin=False)
     total_admins = await _admin_count(db)
     ensure_admin_remains(target_is_admin=True, total_admin_count=total_admins)
     # ownchart#86: the total count includes disabled admins, so "B disables A,
