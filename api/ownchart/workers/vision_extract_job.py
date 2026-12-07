@@ -18,7 +18,7 @@ trusts the row already passed the consent gate when the api enqueued).
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,7 @@ from ..core.config import get_settings
 from ..core.db import SessionLocal
 from ..core.logger import get_logger
 from ..extract import vision as vision_extract
+from ..llm.egress import LlmEgressDenied
 from ..models.evidence_anchor import EvidenceAnchor
 from ..models.extracted_fact import ExtractedFact
 from ..models.extraction_job import ExtractionJob
@@ -141,6 +142,7 @@ async def extract_pages_task(ctx: dict[str, Any], job_id: str) -> dict[str, Any]
 
     page_errors: list[dict[str, Any]] = []
     facts_added = 0
+    refused: LlmEgressDenied | None = None
 
     for entry in page_entries:
         page_n = entry["page"]
@@ -162,6 +164,13 @@ async def extract_pages_task(ctx: dict[str, Any], job_id: str) -> dict[str, Any]
                     page_anchor=anchor,
                     patient_context=job.patient_context,
                 )
+            except LlmEgressDenied as e:
+                # Consent withdrawn, AI turned off, account disabled or
+                # membership revoked while the job ran. The gate refused
+                # before anything left the host; every later page would
+                # be refused the same way, so stop here.
+                refused = e
+                break
             except Exception as e:  # noqa: BLE001
                 log.warning(
                     "vision_page_failed",
@@ -189,6 +198,28 @@ async def extract_pages_task(ctx: dict[str, Any], job_id: str) -> dict[str, Any]
                 live.facts_added = facts_added
                 live.page_errors = list(page_errors)
                 await db.commit()
+
+    if refused is not None:
+        log.warning(
+            "vision_job_refused",
+            job_id=job_id,
+            code=refused.code,
+            facts_added=facts_added,
+        )
+        async with SessionLocal() as db:
+            live = await db.get(ExtractionJob, job_uuid)
+            if live is None:
+                return {"status": "missing"}
+            # Facts from pages finished before the refusal were sent
+            # while AI was allowed and stay. The error is the stable
+            # refusal code only, never page text.
+            live.status = "cancelled"
+            live.error = f"ai_refused:{refused.code}"
+            live.completed_at = datetime.now(UTC)
+            live.facts_added = facts_added
+            live.page_errors = list(page_errors)
+            await db.commit()
+        return {"status": "cancelled", "code": refused.code, "facts_added": facts_added}
 
     async with SessionLocal() as db:
         live = await db.get(ExtractionJob, job_uuid)

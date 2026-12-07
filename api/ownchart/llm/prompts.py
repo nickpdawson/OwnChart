@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,35 @@ class PromptError(RuntimeError):
 
 
 SHARED_CONTRACT_TOKEN = "{{shared_contract}}"
+
+# Templates fence untrusted text with `<<<EVIDENCE ...>>>` / `<<<END
+# EVIDENCE>>>` style markers or a bare `---` line before and after. A
+# value that carries the same marker (an uploaded note, an OCR page, an
+# earlier AI answer) could close the fence early and put its own text
+# where instructions go. Values never need these markers, so they are
+# rewritten to look-alikes the model still reads as plain text. Line
+# breaks are normalized and zero-width characters dropped first, and
+# full-width angle brackets and Unicode dashes count, so `\r\n---\r\n`
+# or `<<\u200b<` cannot slip a marker past the rewrite.
+_LINE_BREAK = re.compile("\r\n?|[\u2028\u2029\x85\x0b\x0c]")
+_ZERO_WIDTH = re.compile("[\u00ad\u200b-\u200d\u2060\ufeff]")
+_OPEN = "<\uff1c\ufe64"
+_CLOSE = ">\uff1e\ufe65"
+_DASHES = "\\-\u2010-\u2015\u2212\ufe58\ufe63\uff0d"
+_ANGLE_RUN = re.compile(f"[{_OPEN}]{{3,}}|[{_CLOSE}]{{3,}}")
+_DASH_LINE = re.compile(f"(?m)^([^\\S\\n]*)[{_DASHES}]{{3,}}([^\\S\\n]*)$")
+
+
+def _angle_lookalike(m: re.Match[str]) -> str:
+    run = m.group(0)
+    return ("\u2039" if run[0] in _OPEN else "\u203a") * len(run)
+
+
+def neutralize_fences(value: str) -> str:
+    """Rewrite fence markers inside a value interpolated into a template."""
+    value = _ZERO_WIDTH.sub("", _LINE_BREAK.sub("\n", value))
+    value = _ANGLE_RUN.sub(_angle_lookalike, value)
+    return _DASH_LINE.sub(r"\1- - -\2", value)
 
 
 class Prompt(BaseModel):
@@ -63,8 +93,12 @@ class Prompt(BaseModel):
         return f"{self.id}@{self.version}"
 
     def render(self, **vars: Any) -> str:
+        safe = {
+            k: neutralize_fences(v) if isinstance(v, str) else v
+            for k, v in vars.items()
+        }
         try:
-            return self.user_template.format(**vars)
+            return self.user_template.format(**safe)
         except KeyError as e:
             raise PromptError(
                 f"Prompt {self.version_tag} missing required variable: {e}"

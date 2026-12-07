@@ -125,14 +125,25 @@ def coerce_value(setting: Setting, value: Any) -> Any:
     raise SettingsError(f"{setting.key} has unsupported type: {t}")
 
 
-async def effective(db: AsyncSession, user: User, key: str) -> Any:
-    """Return the effective value of one setting for a user."""
+async def effective(
+    db: AsyncSession, user: User, key: str, *, fresh: bool = False,
+) -> Any:
+    """Return the effective value of one setting for a user.
+
+    `fresh=True` re-reads the row even when this session already holds
+    it. Sessions use expire_on_commit=False, so without it a long-lived
+    session keeps the value it first loaded after another request has
+    changed it.
+    """
     setting = get_registry().get(key)
-    row = (await db.execute(
+    stmt = (
         select(UserSetting)
         .where(UserSetting.user_id == user.id)
         .where(UserSetting.key == key)
-    )).scalar_one_or_none()
+    )
+    if fresh:
+        stmt = stmt.execution_options(populate_existing=True)
+    row = (await db.execute(stmt)).scalar_one_or_none()
     if row is None:
         return setting.default
     return row.value
