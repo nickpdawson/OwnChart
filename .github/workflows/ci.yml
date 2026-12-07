@@ -7,7 +7,7 @@
 #                with its DB/auth dependencies overridden (see
 #                api/ownchart/tests/conftest.py), so no service containers are
 #                declared. If a future test needs a live DB, add
-#                pgvector/pgvector:pg16 + redis:7-alpine as `services:` here and
+#                the pinned postgres (see alembic-check) + redis as `services:` here and
 #                point OWNCHART_DATABASE_URL / OWNCHART_REDIS_URL at them.
 #   web-build  — install strictly from the lockfile (npm ci), then blocking
 #                `npm run lint` (next lint) and `npm run typecheck` (tsc
@@ -21,8 +21,8 @@
 #                (file, rule) count goes up. New debt cannot merge; old debt
 #                can only shrink. When a tool reaches zero, replace its ratchet
 #                with a plain repo-wide blocking run.
-#   alembic-check — against an empty pgvector/pgvector:pg16 service (the
-#                image and major version infra/docker-compose.yml runs): the
+#   alembic-check — against an empty pgvector/pgvector service pinned to the
+#                same tag and digest as infra/docker-compose.yml: the
 #                migration graph has exactly one head, `alembic upgrade head`
 #                runs clean from nothing, and `alembic current` ends on it.
 #                Then the live-Postgres suites run against that migrated
@@ -378,12 +378,13 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    # Same image and major version as infra/docker-compose.yml. A fresh
-    # database every run, so `upgrade head` is proven from nothing. The runner
-    # waits for the health check before the first step.
+    # The exact image ref infra/docker-compose.yml pins (tag + digest);
+    # test_ci_workflow.py fails if the two drift. A fresh database every run,
+    # so `upgrade head` is proven from nothing. The runner waits for the
+    # health check before the first step.
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: pgvector/pgvector:0.8.7-pg16-bookworm@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
         env:
           POSTGRES_USER: ownchart
           POSTGRES_PASSWORD: ownchart-ci

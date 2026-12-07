@@ -7,12 +7,7 @@
 #
 # Limits, networks and pinned upstream images match infra/docker-compose.yml;
 # see the notes at the top of that file (ownchart#47). Postgres and Redis
-# publish no host port and sit on the internal data network only. Before the
-# first deploy that carries this file, run `bash infra/deploy-demo.sh --down`
-# once: deploy-demo.sh starts postgres with --no-recreate before migrating,
-# so the old container would stay on the old default network, migrate could
-# not resolve postgres, and the deploy would stop with the old stack still
-# serving. A plain `docker compose up -d` needs no extra step.
+# publish no host port and sit on the internal data network only.
 #
 # Read-only enforcement is layered:
 #   1. API: OWNCHART_DEMO_MODE=true middleware rejects mutating

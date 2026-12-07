@@ -44,15 +44,17 @@
 # Order on every path that runs `compose up` (full and --no-build):
 #   1. build images (skipped with --no-build)
 #   2. verified pg_dump of the existing database (infra/pre-deploy-backup.sh)
-#   3. `alembic upgrade head` in a one-shot migrate container
+#   3. postgres alone (recreated only if its compose config changed), then
+#      `alembic upgrade head` in a one-shot migrate container
 #   4. `compose up -d` rolls out api/worker/web, then DEPLOYED.json is written
 #   5. post-deploy smoke (infra/post-deploy-smoke.sh): /readyz ready,
 #      alembic current == head, web /login 200, each retried
 # A failure in 1-3 stops the deploy while the old api/worker/web keep
-# running. A failure in 4-5 exits non-zero with the new containers in
-# place; the pre-deploy dump is the restore point. The api container
-# itself never migrates (see the migrate service in
-# infra/docker-compose.yml).
+# running (after a postgres network change in step 3 they keep running but
+# cannot reach the database until a deploy completes). A failure in 4-5
+# exits non-zero with the new containers in place; the pre-deploy dump is
+# the restore point. The api container itself never migrates (see the
+# migrate service in infra/docker-compose.yml).
 #
 # Smoke retry knobs (env or infra/deploy.env): OWNCHART_SMOKE_ATTEMPTS
 # (default 20), OWNCHART_SMOKE_INTERVAL seconds between attempts (default
@@ -584,13 +586,22 @@ if ! ssh "${REMOTE_USER}@${REMOTE_HOST}" \
 fi
 
 # --- migrate -----------------------------------------------------------------
-# Postgres first (alone, and not recreated, so the migration runs against
-# the server that was just backed up), then the one-shot migrate container.
-# The old api/worker/web keep serving until the rollout below.
+# Postgres first, alone, then the one-shot migrate container. The backup
+# above already ran against the old postgres container, so `up` may now
+# recreate it: compose does that only when the service's image, config or
+# networks changed (a digest bump, or the move onto the internal data
+# network in ownchart#47), and leaves an unchanged container running. The
+# data dir is a bind mount, so a recreate keeps the database. The old
+# api/worker/web keep running until the rollout below, but after a network
+# move they cannot reach the new postgres until they are rolled out too.
 echo "→ remote: alembic upgrade head (migrate service)"
 if ! ssh "${REMOTE_USER}@${REMOTE_HOST}" \
-    "${REMOTE_COMPOSE} up -d --no-recreate --wait postgres && ${REMOTE_COMPOSE} run --rm -T --no-deps migrate </dev/null"; then
+    "${REMOTE_COMPOSE} up -d --wait postgres && ${REMOTE_COMPOSE} run --rm -T --no-deps migrate </dev/null"; then
   echo "❌ Migration failed. Deploy aborted; api/worker/web were not rolled out." >&2
+  echo "   postgres may have been recreated with the new compose config; if the old" >&2
+  echo "   containers cannot reach it, fix the cause and rerun the deploy. To go back to" >&2
+  echo "   a ref older than the data network (ownchart#47), run --down first (with the same" >&2
+  echo "   --target), then deploy it." >&2
   echo "   The pre-deploy dump is in data/backups/ on the host if the schema needs restoring." >&2
   exit 1
 fi

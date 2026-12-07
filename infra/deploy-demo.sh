@@ -296,10 +296,15 @@ fi
 echo "build on remote"
 ssh "${REMOTE_USER}@${REMOTE_HOST}" "${DC_REMOTE} build"
 
+# postgres alone first. compose recreates it only when its image, config or
+# networks changed (e.g. the move onto the internal data network,
+# ownchart#47) and keeps the bind-mounted data either way.
 echo "migrate on remote (alembic upgrade head)"
 if ! ssh "${REMOTE_USER}@${REMOTE_HOST}" \
-    "${DC_REMOTE} up -d --no-recreate --wait postgres && ${DC_REMOTE} run --rm -T --no-deps migrate </dev/null"; then
+    "${DC_REMOTE} up -d --wait postgres && ${DC_REMOTE} run --rm -T --no-deps migrate </dev/null"; then
   echo "Migration failed. Demo deploy aborted; api/worker/web were not rolled out." >&2
+  echo "postgres may have been recreated with the new compose config; fix the cause and rerun." >&2
+  echo "To go back to a ref older than the data network (ownchart#47), run --down first." >&2
   exit 1
 fi
 

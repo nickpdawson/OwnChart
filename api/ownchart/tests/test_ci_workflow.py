@@ -237,18 +237,76 @@ def test_alembic_check_uses_the_compose_postgres_image(ci: Yaml) -> None:
     service = job["services"]["postgres"]
     compose = yaml.safe_load(COMPOSE_PATH.read_text())
     # Compose pins `pgvector/pgvector:<x.y.z>-pg16-bookworm@sha256:...`
-    # (ownchart#47). CI may name the same image by the same pin or by its
-    # floating `pg16` tag; either way the repository and Postgres major match.
+    # (ownchart#47). CI runs the exact same ref, digest included, so the
+    # migrations are proven on the image production runs (ownchart#103).
     compose_image = compose["services"]["postgres"]["image"]
     ci_image = service["image"]
-    compose_repo, _, compose_tag = compose_image.split("@")[0].rpartition(":")
-    ci_repo, _, ci_tag = ci_image.split("@")[0].rpartition(":")
-    assert ci_repo == compose_repo == "pgvector/pgvector"
-    assert "pg16" in compose_tag.split("-")
-    assert ci_image == compose_image or "pg16" in ci_tag.split("-")
+    assert ci_image == compose_image
+    assert re.fullmatch(r"pgvector/pgvector:[^@\s]+@sha256:[0-9a-f]{64}", ci_image)
     options = service["options"]
     assert "--health-cmd" in options and "pg_isready" in options
     assert "--health-retries" in options
+
+
+DEPENDABOT_PATH = REPO_ROOT / ".github" / "dependabot.yml"
+
+
+def _dependabot_dirs(ecosystem: str) -> set[str]:
+    config = _load(DEPENDABOT_PATH)
+    assert config["version"] == 2
+    dirs: set[str] = set()
+    for entry in config["updates"]:
+        if entry["package-ecosystem"] != ecosystem:
+            continue
+        # v2 takes either `directory` or `directories`, never both.
+        assert ("directory" in entry) != ("directories" in entry), entry
+        dirs.update(entry.get("directories") or [entry["directory"]])
+        assert entry["schedule"]["interval"] == "weekly"
+        assert entry["commit-message"]["prefix"]
+    return dirs
+
+
+@pytest.mark.parametrize(
+    ("ecosystem", "directories", "files"),
+    [
+        ("docker", {"/api", "/web"}, ["api/Dockerfile", "web/Dockerfile"]),
+        (
+            "docker-compose",
+            {"/infra"},
+            ["infra/docker-compose.yml", "infra/docker-compose.demo.yml"],
+        ),
+        ("pip", {"/api"}, ["api/uv.lock"]),
+        ("npm", {"/web"}, ["web/package-lock.json"]),
+        ("github-actions", {"/"}, [".github/workflows/ci.yml"]),
+    ],
+)
+def test_dependabot_covers_every_pinned_ecosystem(
+    ecosystem: str, directories: set[str], files: list[str]
+) -> None:
+    # The image digests pinned in ownchart#47 only move if Dependabot watches
+    # the Dockerfiles and the compose files (ownchart#103).
+    assert _dependabot_dirs(ecosystem) == directories
+    for name in files:
+        assert (REPO_ROOT / name).is_file(), name
+    if ecosystem == "docker-compose":
+        # dependabot-core docker_compose FILENAME_REGEX: the demo file counts.
+        compose_name = re.compile(r"(docker-)?compose(-[\w]+)?(\.[\w-]+)?\.ya?ml", re.I)
+        for name in files:
+            assert compose_name.fullmatch(Path(name).name), name
+
+
+def test_dependabot_holds_back_image_jumps_ci_cannot_catch() -> None:
+    # ci.yml builds no images, so a python minor or node/redis/pgvector major
+    # bump would pass CI and fail on deploy. Those stay manual.
+    held: dict[str, set[str]] = {}
+    for entry in _load(DEPENDABOT_PATH)["updates"]:
+        for rule in entry.get("ignore", []):
+            held.setdefault(rule["dependency-name"], set()).update(rule["update-types"])
+    major, minor = "version-update:semver-major", "version-update:semver-minor"
+    assert {major, minor} <= held["python"]
+    assert {major, minor} <= held["astral-sh/uv"]
+    for name in ("node", "redis", "pgvector/pgvector"):
+        assert major in held[name], name
 
 
 def test_alembic_check_database_url_matches_the_service(ci: Yaml) -> None:

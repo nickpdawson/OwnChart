@@ -15,15 +15,6 @@
 # Upstream images are pinned to an exact tag plus the multi-arch index
 # digest (linux/amd64 + linux/arm64). Bump both together.
 #
-# Moving an existing install onto these networks: the old postgres container
-# sits on the old default network, and deploy.sh starts postgres with
-# --no-recreate before migrating, so take the stack down once before the
-# first deploy that carries this file: `bash infra/deploy.sh --down` (add
-# `--target <name>` when deploy.env lists more than one target, e.g. levi).
-# Without it the migrate step cannot resolve postgres and the deploy stops
-# with the old stack still serving. A plain `docker compose up -d` needs no
-# extra step: compose recreates postgres because its networks changed.
-#
 # Run from the repo root:
 #   docker compose -f infra/docker-compose.yml --env-file infra/.env up -d --build
 # `up` runs the one-shot migrate service before api and worker start.
