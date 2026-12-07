@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import { errorDetail } from "@/lib/errors";
 
 type Job = {
   job_id: string;
@@ -19,12 +20,28 @@ type Job = {
 const POLL_MS = 2000;
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 
-export function ExtractFactsButton({ sourceId }: { sourceId: string }) {
+export function ExtractFactsButton({
+  sourceId,
+  blockedReason = null,
+}: {
+  sourceId: string;
+  // Set while the PDF's pages are not ready (render in flight or failed).
+  // Mirrors the 409s from POST /extract-facts.
+  blockedReason?: string | null;
+}) {
   const router = useRouter();
+  const reasonId = useId();
+
   const [job, setJob] = useState<Job | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // A 409 message is stale once the refreshed page reports a new render
+  // state; drop it so it does not sit beside the new explanation.
+  useEffect(() => {
+    setError(null);
+  }, [blockedReason]);
 
   // Hydrate any in-flight or recent job for this source on mount.
   useEffect(() => {
@@ -83,7 +100,7 @@ export function ExtractFactsButton({ sourceId }: { sourceId: string }) {
   }, [job, sourceId, router]);
 
   async function startJob() {
-    if (busy) return;
+    if (busy || blockedReason) return;
     if (!confirm("This will send each page image to Claude (consent-gated, paid). Continue?")) return;
     setBusy(true);
     setError(null);
@@ -96,6 +113,20 @@ export function ExtractFactsButton({ sourceId }: { sourceId: string }) {
       });
       if (r.status === 412) {
         setError("Enable global LLM consent first.");
+        return;
+      }
+      if (r.status === 409) {
+        // The page state was stale: the pages are still being prepared or
+        // could not be read. Show the API's plain-text reason and reload
+        // the server page so the Extraction panel matches.
+        let detail = "";
+        try {
+          detail = errorDetail(await r.json());
+        } catch {
+          /* ignore */
+        }
+        setError(detail || "The pages of this PDF are not ready for extraction.");
+        router.refresh();
         return;
       }
       if (!r.ok) {
@@ -117,7 +148,7 @@ export function ExtractFactsButton({ sourceId }: { sourceId: string }) {
   }
 
   const isInFlight = !!job && !TERMINAL.has(job.status);
-  const buttonDisabled = busy || isInFlight;
+  const buttonDisabled = busy || isInFlight || !!blockedReason;
   const buttonLabel = isInFlight
     ? job!.status === "pending"
       ? "Queued…"
@@ -129,12 +160,22 @@ export function ExtractFactsButton({ sourceId }: { sourceId: string }) {
   return (
     <div className="flex flex-col items-end gap-1.5">
       <button
+        type="button"
         onClick={startJob}
-        disabled={buttonDisabled}
-        className="rounded-lg bg-accent px-4 py-2 text-sm text-surface disabled:opacity-50"
+        // aria-disabled (not disabled) while blocked keeps the button
+        // focusable, so keyboard users reach the reason it describes.
+        disabled={busy || isInFlight}
+        aria-disabled={buttonDisabled}
+        aria-describedby={blockedReason && !isInFlight ? reasonId : undefined}
+        className="rounded-lg bg-accent px-4 py-2 text-sm text-surface disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
       >
         {buttonLabel}
       </button>
+      {blockedReason && !isInFlight && (
+        <p id={reasonId} className="max-w-64 text-right text-xs text-muted">
+          {blockedReason}
+        </p>
+      )}
       {error && <p className="text-sm text-caution">{error}</p>}
 
       {job && job.status === "running" && job.total_pages > 0 && (

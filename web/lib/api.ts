@@ -454,6 +454,9 @@ export type SourceDetail = SourceSummary & {
   raw_metadata: Record<string, unknown> | null;
   exif_metadata: Record<string, unknown> | null;
   has_gps: boolean;
+  // PDF page render + OCR lifecycle (#21). null/absent for non-PDF
+  // sources and for PDFs rendered before rendering moved to the worker.
+  pdf_render_status?: "pending" | "rendering" | "completed" | "failed" | null;
 };
 
 export async function getSourceDetail(id: string): Promise<SourceDetail> {

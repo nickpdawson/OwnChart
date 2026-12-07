@@ -12,6 +12,8 @@ import { ContributionLead } from "./ContributionLead";
 import { ExtractFactsButton } from "./ExtractFactsButton";
 import { MakeSenseButton } from "./MakeSenseButton";
 import { PageGallery } from "./PageGallery";
+import { PdfRenderProgress } from "./PdfRenderProgress";
+import { extractBlockedReason, isRenderInFlight } from "./pdfRenderStatus";
 import { ReviewSummary } from "./ReviewSummary";
 import { SetEventDateForm } from "./SetEventDateForm";
 
@@ -57,6 +59,7 @@ export default async function SourceDetailPage({
   const pageRenders = (meta as { page_renders?: { page: number }[] }).page_renders || [];
   const ocr = (meta as { ocr?: { ran?: boolean; total_words?: number; mean_confidence?: number | null } }).ocr;
   const isPdfish = src.source_type === "pdf" || src.source_type === "fax_pdf";
+  const renderStatus = src.pdf_render_status ?? null;
 
   const grouped = new Map<string, typeof facts>();
   for (const c of facts) {
@@ -191,16 +194,27 @@ export default async function SourceDetailPage({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="font-serif text-xl">Extraction</h2>
-              <p className="mt-1 text-sm text-muted">
-                {ocr?.ran
-                  ? `Local OCR ran on upload — ~${ocr.total_words ?? 0} words across ${pageRenders.length} page${pageRenders.length === 1 ? "" : "s"}`
-                  : src.source_type === "pdf"
-                    ? "PDF has a text layer; OCR not needed."
-                    : "OCR has not run yet."}
-                {ocr?.mean_confidence != null ? ` · mean confidence ~${Math.round(ocr.mean_confidence)}%` : ""}
-              </p>
+              {isRenderInFlight(renderStatus) ? (
+                <PdfRenderProgress key={src.id} sourceId={src.id} status={renderStatus} />
+              ) : renderStatus === "failed" ? (
+                <p className="mt-2 rounded-md border border-caution/30 bg-caution/10 px-3 py-2 text-sm text-ink">
+                  Page rendering failed for this PDF. Uploading it again may fix this.
+                </p>
+              ) : (
+                <p className="mt-1 text-sm text-muted">
+                  {ocr?.ran
+                    ? `Local OCR ran on upload — ~${ocr.total_words ?? 0} words across ${pageRenders.length} page${pageRenders.length === 1 ? "" : "s"}`
+                    : src.source_type === "pdf"
+                      ? "PDF has a text layer; OCR not needed."
+                      : "OCR has not run yet."}
+                  {ocr?.mean_confidence != null ? ` · mean confidence ~${Math.round(ocr.mean_confidence)}%` : ""}
+                </p>
+              )}
             </div>
-            <ExtractFactsButton sourceId={src.id} />
+            <ExtractFactsButton
+              sourceId={src.id}
+              blockedReason={extractBlockedReason(renderStatus)}
+            />
           </div>
           <p className="mt-3 text-xs text-muted">
             Vision extraction sends each page image to Claude (consent-gated). Each page produces structured
