@@ -331,14 +331,22 @@ async def _seed(scratch: Scratch, admins: tuple[str, ...]) -> dict[str, Account]
     return accounts
 
 
-Op = Literal["revoke", "disable", "delete"]
+Op = Literal["revoke", "disable", "delete", "make_admin", "enable"]
+
+ADMIN_PATHS: dict[Op, str] = {
+    "revoke": "revoke-admin",
+    "disable": "disable",
+    "make_admin": "make-admin",
+    "enable": "enable",
+}
 
 
 def _admin_op(
     client: httpx.AsyncClient, op: Op, *, actor: Account, target: Account
 ) -> Callable[[], Coroutine[Any, Any, httpx.Response]]:
-    """revoke / disable ``target`` as ``actor``; delete is ``target`` deleting
-    its own account (``actor`` must be the same account)."""
+    """revoke / disable / make_admin / enable ``target`` as ``actor``; delete
+    is ``target`` deleting its own account (``actor`` must be the same
+    account)."""
     if op == "delete":
         assert actor == target, "an account can only delete itself"
         return lambda: client.request(
@@ -347,8 +355,27 @@ def _admin_op(
             json={"current_password": target[2]},
             headers={"cookie": target[1]},
         )
-    path = "revoke-admin" if op == "revoke" else "disable"
+    path = ADMIN_PATHS[op]
     return lambda: client.post(f"/api/admin/users/{target[0]}/{path}", headers={"cookie": actor[1]})
+
+
+async def _set_disabled(scratch: Scratch, account: Account) -> None:
+    async with scratch.sessions() as s:
+        user = await s.get(User, account[0])
+        assert user is not None
+        user.disabled = True
+        await s.commit()
+
+
+async def _member_state(scratch: Scratch, account: Account) -> tuple[bool, bool] | None:
+    """(is_instance_admin, disabled), or None once the row is gone."""
+    async with scratch.sessions() as s:
+        row = (
+            await s.execute(
+                select(User.is_instance_admin, User.disabled).where(User.id == account[0])
+            )
+        ).one_or_none()
+        return None if row is None else (bool(row[0]), bool(row[1]))
 
 
 async def _race_in_order(
@@ -558,6 +585,196 @@ async def test_queued_admin_request_rereads_actor_and_target(
 
 
 # ---------------------------------------------------------------------------
+# Grants and account flips by a caller who lost admin while queued (ownchart#93)
+#
+# make-admin, enable and disable-of-a-non-admin change nothing about the admin
+# count, so before #93 they ran without the lock and acted on the caller's
+# pre-lock admin status. Admins A and B plus an ordinary member: B removes A,
+# A acts on the member. The member is disabled first when A's action is enable,
+# so every action would change it.
+
+GRANTS: tuple[Op, ...] = ("make_admin", "enable", "disable")
+REMOVALS: tuple[Op, ...] = ("revoke", "disable")
+
+
+def _member_after(grant: Op, before: tuple[bool, bool]) -> tuple[bool, bool]:
+    is_admin, disabled = before
+    if grant == "make_admin":
+        return True, disabled
+    return is_admin, grant == "disable"
+
+
+@pytest.mark.parametrize("grant", GRANTS)
+@pytest.mark.parametrize("removal", REMOVALS)
+async def test_caller_removed_while_queued_cannot_grant_or_flip(
+    scratch: Scratch, client: httpx.AsyncClient, removal: Op, grant: Op
+) -> None:
+    acc = await _seed(scratch, ("a", "b"))
+    a, b, member = acc["a"], acc["b"], acc["member"]
+    if grant == "enable":
+        await _set_disabled(scratch, member)
+    before = await _member_state(scratch, member)
+    assert before is not None
+
+    async with LockGate(scratch.engine, ADMIN_KEY) as gate:
+        responses = await _race_in_order(
+            gate,
+            [
+                _admin_op(client, removal, actor=b, target=a),
+                _admin_op(client, grant, actor=a, target=member),
+            ],
+        )
+
+    _assert_no_server_errors(responses)
+    detail = [(r.status_code, r.text) for r in responses]
+    assert responses[0].status_code == 200, detail
+    assert (responses[1].status_code, _code(responses[1])) == (
+        403,
+        "instance_admin_required",
+    ), detail
+    assert await _member_state(scratch, member) == before
+    assert not await _enabled_admin(scratch, a)
+    assert await _enabled_admin(scratch, b)
+
+
+@pytest.mark.parametrize("grant", GRANTS)
+@pytest.mark.parametrize("removal", REMOVALS)
+async def test_grant_queued_before_the_removal_lands(
+    scratch: Scratch, client: httpx.AsyncClient, removal: Op, grant: Op
+) -> None:
+    """The other order: A still holds admin when its request gets the lock."""
+    acc = await _seed(scratch, ("a", "b"))
+    a, b, member = acc["a"], acc["b"], acc["member"]
+    if grant == "enable":
+        await _set_disabled(scratch, member)
+    before = await _member_state(scratch, member)
+    assert before is not None
+
+    async with LockGate(scratch.engine, ADMIN_KEY) as gate:
+        responses = await _race_in_order(
+            gate,
+            [
+                _admin_op(client, grant, actor=a, target=member),
+                _admin_op(client, removal, actor=b, target=a),
+            ],
+        )
+
+    _assert_no_server_errors(responses)
+    assert [r.status_code for r in responses] == [200, 200], [
+        (r.status_code, r.text) for r in responses
+    ]
+    assert await _member_state(scratch, member) == _member_after(grant, before)
+    assert not await _enabled_admin(scratch, a)
+    assert await _enabled_admin(scratch, b)
+
+
+# ---------------------------------------------------------------------------
+# Target deleted while the request waits (ownchart#93)
+#
+# A non-admin's account deletion does not take the admin lock, so it can land
+# at any point. Two windows: committed while the admin request is queued on
+# the lock, and still in flight when the request re-reads the target.
+
+
+async def _delete_member_directly(conn: AsyncConnection, account: Account) -> None:
+    """The last statement of ``delete_user_account``. A disabled account
+    cannot reach DELETE /api/account, and the in-flight case needs the delete
+    held open, so these tests issue it themselves."""
+    await conn.execute(text("DELETE FROM users WHERE id = :id"), {"id": account[0]})
+
+
+@pytest.mark.parametrize("grant", GRANTS)
+async def test_target_deleted_while_queued_is_a_clean_404(
+    scratch: Scratch, client: httpx.AsyncClient, grant: Op
+) -> None:
+    acc = await _seed(scratch, ("a", "b"))
+    a, member = acc["a"], acc["member"]
+    if grant == "enable":
+        await _set_disabled(scratch, member)
+
+    async with LockGate(scratch.engine, ADMIN_KEY) as gate:
+        tasks = [asyncio.create_task(_admin_op(client, grant, actor=a, target=member)())]
+        await gate.wait_for(1, tasks)
+        if grant == "enable":
+            async with scratch.engine.begin() as conn:
+                await _delete_member_directly(conn, member)
+        else:
+            deleted = await _admin_op(client, "delete", actor=member, target=member)()
+            assert deleted.status_code == 204, deleted.text
+        assert await _member_state(scratch, member) is None
+        await gate.release()
+        responses = await _finish(tasks)
+
+    _assert_no_server_errors(responses)
+    assert (responses[0].status_code, _code(responses[0])) == (404, "user_not_found"), [
+        (r.status_code, r.text) for r in responses
+    ]
+    assert await _enabled_admin(scratch, a)
+
+
+async def _wait_for_row_lock_waiter(
+    engine: AsyncEngine, tasks: list[asyncio.Task[httpx.Response]]
+) -> None:
+    """Poll from a fresh autocommit connection (pg_stat_activity is a
+    per-transaction snapshot) until a backend in this database waits on a
+    heavyweight lock."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + WAIT_SECONDS
+    async with engine.connect() as raw:
+        conn = await raw.execution_options(isolation_level="AUTOCOMMIT")
+        while True:
+            waiting = int(
+                (
+                    await conn.execute(
+                        text(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                        )
+                    )
+                ).scalar_one()
+            )
+            if waiting:
+                return
+            finished = [t for t in tasks if t.done()]
+            if finished:
+                detail = [
+                    t.exception() or (t.result().status_code, t.result().text) for t in finished
+                ]
+                pytest.fail(f"the request finished before waiting on the row: {detail}")
+            if loop.time() > deadline:
+                pytest.fail("the request never waited on the target row")
+            await asyncio.sleep(0.02)
+
+
+@pytest.mark.parametrize("grant", GRANTS)
+async def test_target_deletion_in_flight_at_reread_is_a_clean_404(
+    scratch: Scratch, client: httpx.AsyncClient, grant: Op
+) -> None:
+    """The delete has removed the row but not committed when the request
+    re-reads the target under the lock. The re-read takes a row lock, waits
+    for the delete, and finds nothing. Without the row lock it would read the
+    still-visible row and its UPDATE would then match zero rows (500)."""
+    acc = await _seed(scratch, ("a", "b"))
+    a, member = acc["a"], acc["member"]
+    if grant == "enable":
+        await _set_disabled(scratch, member)
+
+    async with scratch.engine.connect() as deleter:
+        await _delete_member_directly(deleter, member)
+        tasks = [asyncio.create_task(_admin_op(client, grant, actor=a, target=member)())]
+        await _wait_for_row_lock_waiter(scratch.engine, tasks)
+        await deleter.commit()
+        responses = await _finish(tasks)
+
+    _assert_no_server_errors(responses)
+    assert (responses[0].status_code, _code(responses[0])) == (404, "user_not_found"), [
+        (r.status_code, r.text) for r in responses
+    ]
+    assert await _member_state(scratch, member) is None
+    assert await _enabled_admin(scratch, a)
+
+
+# ---------------------------------------------------------------------------
 # The harness must be able to fail. With the lock replaced by a stand-in
 # that holds every request at its commit until all of them get there (so
 # every check runs before any write lands), the same races break the
@@ -620,6 +837,34 @@ async def test_harness_detects_a_missing_admin_lock(
         (r.status_code, r.text) for r in responses
     ]
     assert await _active_admins(scratch) == 0
+
+
+async def test_harness_detects_a_missing_target_row_lock(
+    scratch: Scratch, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The in-flight deletion test above must fail without the row lock on
+    the re-read: the request then reads the uncommitted-deleted row, and its
+    UPDATE matches zero rows once the delete commits."""
+
+    async def reread_without_row_lock(
+        db: AsyncSession, admin: User, target_id: uuid.UUID
+    ) -> User:
+        target = await db.get(User, target_id, populate_existing=True)
+        assert target is not None
+        return target
+
+    monkeypatch.setattr(admin_routes, "_reload_after_lock", reread_without_row_lock)
+    acc = await _seed(scratch, ("a", "b"))
+    a, member = acc["a"], acc["member"]
+
+    async with scratch.engine.connect() as deleter:
+        await _delete_member_directly(deleter, member)
+        tasks = [asyncio.create_task(_admin_op(client, "make_admin", actor=a, target=member)())]
+        await _wait_for_row_lock_waiter(scratch.engine, tasks)
+        await deleter.commit()
+        responses = await _finish(tasks)
+
+    assert responses[0].status_code == 500, responses[0].text
 
 
 # ---------------------------------------------------------------------------

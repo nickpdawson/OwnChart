@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import pytest
 
@@ -166,7 +167,7 @@ def test_build_invite_out_status_classification():
 
 
 class _R:
-    def __init__(self, rows):
+    def __init__(self, rows: Any) -> None:
         self._rows = list(rows)
 
     def scalar_one(self):
@@ -183,22 +184,37 @@ class _R:
 
 
 class _QueueSession:
-    def __init__(self, results=None, get_map=None):
+    def __init__(
+        self,
+        results: list[_R] | None = None,
+        get_map: dict[uuid.UUID, Any] | None = None,
+        reread_map: dict[uuid.UUID, Any] | None = None,
+    ) -> None:
         self._q = list(results or [])
         self._get = get_map or {}
-        self.added = []
+        # What a re-read under the admin lock (``populate_existing=True``)
+        # returns, when it differs from the first read: another request
+        # changed or deleted the row while this one waited.
+        self._reread = reread_map or {}
+        self.added: list[Any] = []
         self.commits = 0
+        self.locked_rereads = 0
 
-    async def execute(self, *a, **k):
+    async def execute(self, *a: Any, **k: Any) -> _R:
         return self._q.pop(0) if self._q else _R([])
 
-    async def get(self, model, pk):
+    async def get(self, model: Any, pk: uuid.UUID, **kw: Any) -> Any:
+        if kw.get("populate_existing"):
+            if kw.get("with_for_update"):
+                self.locked_rereads += 1
+            if pk in self._reread:
+                return self._reread[pk]
         return self._get.get(pk)
 
-    def add(self, obj):
+    def add(self, obj: Any) -> None:
         self.added.append(obj)
 
-    async def commit(self):
+    async def commit(self) -> None:
         self.commits += 1
 
     async def refresh(self, obj):
@@ -208,7 +224,7 @@ class _QueueSession:
 ADMIN_ID = uuid.uuid4()
 
 
-def _admin_client(app, session):
+def _admin_client(app: Any, session: _QueueSession) -> Any:
     from ownchart.core.db import get_session
 
     async def _fake():
@@ -529,3 +545,152 @@ def test_overview_counts(app_fixture):
     assert body["active_membership_count"] == 9
     assert body["pending_invitation_count"] == 3
     assert body["month_to_date_spend_usd"] == 5.0
+
+
+# ---------------------------------------------------------------------------
+# 4. Re-check under the admin lock (ownchart#93)
+#
+# The fake session has no bind, so the real ``serialize_admin_mutation`` is a
+# no-op here. These tests report the lock as taken and let the real
+# ``_reload_after_lock`` run against the fake, whose re-read returns what
+# another request left behind. Live Postgres races for the same paths are in
+# test_pg_advisory_locks.py.
+
+
+async def _locked(_db: Any) -> bool:
+    return True
+
+
+@pytest.fixture
+def lock_taken(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(admin_mod, "serialize_admin_mutation", _locked)
+
+
+def _revoked_caller() -> User:
+    return _user(id=ADMIN_ID, is_instance_admin=False)
+
+
+def _disabled_caller() -> User:
+    return _user(id=ADMIN_ID, is_instance_admin=True, disabled=True)
+
+
+@pytest.mark.usefixtures("lock_taken")
+@pytest.mark.parametrize("caller", [_revoked_caller, _disabled_caller])
+@pytest.mark.parametrize(
+    ("path", "before"),
+    [
+        ("make-admin", {"is_instance_admin": False}),
+        ("enable", {"disabled": True}),
+        ("disable", {"disabled": False}),
+    ],
+)
+def test_caller_who_lost_admin_while_queued_is_refused(
+    app_fixture: Any, caller: Any, path: str, before: dict[str, bool],
+) -> None:
+    target = _user(**before)
+    session = _QueueSession(
+        get_map={target.id: target},
+        reread_map={ADMIN_ID: caller()},
+    )
+    c = _admin_client(app_fixture, session)
+    r = c.post(f"/api/admin/users/{target.id}/{path}")
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"]["code"] == "instance_admin_required"
+    for field, value in before.items():
+        assert getattr(target, field) is value
+    assert session.commits == 0
+    assert session.added == []
+
+
+@pytest.mark.usefixtures("lock_taken")
+@pytest.mark.parametrize(
+    ("path", "before"),
+    [
+        ("make-admin", {"is_instance_admin": False}),
+        ("enable", {"disabled": True}),
+        ("disable", {"disabled": False}),
+    ],
+)
+def test_target_deleted_while_queued_is_404(
+    app_fixture: Any, path: str, before: dict[str, bool],
+) -> None:
+    target = _user(**before)
+    admin = _user(id=ADMIN_ID, is_instance_admin=True)
+    session = _QueueSession(
+        get_map={target.id: target, ADMIN_ID: admin},
+        reread_map={target.id: None},
+    )
+    c = _admin_client(app_fixture, session)
+    r = c.post(f"/api/admin/users/{target.id}/{path}")
+    assert r.status_code == 404, r.text
+    assert r.json()["detail"]["code"] == "user_not_found"
+    assert session.commits == 0
+    assert session.added == []
+
+
+@pytest.mark.usefixtures("lock_taken")
+@pytest.mark.parametrize(
+    ("path", "before", "after", "field"),
+    [
+        ("make-admin", {"is_instance_admin": False}, {"is_instance_admin": True},
+         "is_instance_admin"),
+        ("enable", {"disabled": True}, {"disabled": False}, "disabled"),
+        ("disable", {"disabled": False}, {"disabled": True}, "disabled"),
+    ],
+)
+def test_change_already_made_while_queued_is_idempotent(
+    app_fixture: Any,
+    path: str,
+    before: dict[str, bool],
+    after: dict[str, bool],
+    field: str,
+) -> None:
+    """Another request made the same change first: 200, no second audit
+    event, no commit, no session-version bump."""
+    target = _user(session_token_version=4, **before)
+    fresh = _user(id=target.id, session_token_version=5, **after)
+    admin = _user(id=ADMIN_ID, is_instance_admin=True)
+    session = _QueueSession(
+        get_map={target.id: target, ADMIN_ID: admin},
+        reread_map={target.id: fresh},
+    )
+    c = _admin_client(app_fixture, session)
+    r = c.post(f"/api/admin/users/{target.id}/{path}")
+    assert r.status_code == 200, r.text
+    assert r.json()[field] is after[field]
+    assert fresh.session_token_version == 5
+    assert session.commits == 0
+    assert session.added == []
+
+
+@pytest.mark.usefixtures("lock_taken")
+@pytest.mark.parametrize(
+    ("path", "before", "event"),
+    [
+        ("make-admin", {"is_instance_admin": False}, "admin_granted"),
+        ("enable", {"disabled": True}, "user_enabled"),
+        ("disable", {"disabled": False}, "user_disabled"),
+    ],
+)
+def test_grant_writes_the_reread_row_under_a_row_lock(
+    app_fixture: Any, path: str, before: dict[str, bool], event: str,
+) -> None:
+    """The write lands on the row re-read under the lock, and that re-read
+    asked for a row lock (FOR NO KEY UPDATE on Postgres)."""
+    target = _user(**before)
+    fresh = _user(id=target.id, **before)
+    admin = _user(id=ADMIN_ID, is_instance_admin=True)
+    session = _QueueSession(
+        get_map={target.id: target, ADMIN_ID: admin},
+        reread_map={target.id: fresh},
+    )
+    c = _admin_client(app_fixture, session)
+    r = c.post(f"/api/admin/users/{target.id}/{path}")
+    assert r.status_code == 200, r.text
+    assert session.locked_rereads == 1
+    for field, value in before.items():
+        assert getattr(fresh, field) is not value
+        assert getattr(target, field) is value
+    assert session.commits == 1
+    assert [e.event_type for e in session.added if isinstance(e, AuditEvent)] == [event]
+
