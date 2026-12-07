@@ -20,6 +20,8 @@ from typing import Any
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..core.config import get_settings
+from ..core.demo_session import demo_topic_clause_for_sid
 from ..core.logger import get_logger
 from ..models.audit_event import AuditEvent
 from ..models.conversation import (
@@ -108,6 +110,7 @@ async def _gather_evidence(
     limit: int = 25,
     user_id: uuid.UUID | None = None,
     person_record_id: uuid.UUID | None = None,
+    demo_session_id: str | None = None,
 ) -> tuple[list[ExtractedFact], list[SourceDocument]]:
     """Pull facts + sources relevant to the conversation's scope + the
     user's latest question.
@@ -126,6 +129,12 @@ async def _gather_evidence(
     This is load-bearing because conversations feed LLM context;
     without it, a caregiver chatting about a parent's topic could
     surface their own facts that happen to share a slug.
+
+    ownchart#101: `demo_session_id` is the visitor stamped on the
+    conversation. In demo mode topic and episode scopes resolve only to
+    seeded rows or that visitor's own, and an episode scope also needs
+    the Event's user to be `user_id`. Episode scope without a user or a
+    record gathers nothing.
     """
     kind = scope.get("type") or "whole_record"
     facts: list[ExtractedFact] = []
@@ -145,10 +154,16 @@ async def _gather_evidence(
 
     elif kind == "period":
         from datetime import datetime as _dt
-        start = scope.get("period", {}).get("from")
-        end = scope.get("period", {}).get("to")
-        start_dt = _dt.fromisoformat(start) if start else None
-        end_dt = _dt.fromisoformat(end) if end else None
+        period = scope.get("period")
+        period = period if isinstance(period, dict) else {}
+        start = period.get("from")
+        end = period.get("to")
+        try:
+            start_dt = _dt.fromisoformat(start) if start else None
+            end_dt = _dt.fromisoformat(end) if end else None
+        except (TypeError, ValueError):
+            # Client-supplied scope: a bad date gathers nothing, not a 500.
+            return [], []
         stmt = (
             select(ExtractedFact)
             .where(ExtractedFact.review_state.notin_(
@@ -172,7 +187,12 @@ async def _gather_evidence(
         facts = [r for r in rows if r.id in searched_ids] or rows[:limit]
 
     elif kind == "source":
-        sids = [uuid.UUID(s) for s in scope.get("source_ids", [])]
+        raw_ids = scope.get("source_ids")
+        try:
+            sids = [uuid.UUID(str(s)) for s in (raw_ids if isinstance(raw_ids, list) else [])]
+        except ValueError:
+            # Client-supplied scope: a bad id gathers nothing, not a 500.
+            sids = []
         from ..models.evidence_anchor import EvidenceAnchor
         from ..models.source_document import SourceDocument as _SD
         # M02 perimeter: only resolve anchors for sources that live
@@ -207,6 +227,10 @@ async def _gather_evidence(
                 topic_stmt = topic_stmt.where(
                     Topic.person_record_id == person_record_id,
                 )
+            if get_settings().demo_mode:
+                topic_stmt = topic_stmt.where(
+                    demo_topic_clause_for_sid(demo_session_id),
+                )
             topic = (await db.execute(topic_stmt)).scalar_one_or_none()
             if topic is not None:
                 from ..retrieval.topics import facts_for_topic
@@ -237,18 +261,25 @@ async def _gather_evidence(
                 facts = merged
 
     elif kind == "episode":
+        from ..canonical.episode_intelligence import visible_episode_clauses
         from ..models.episode import Episode, EpisodeMember
-        eid = scope.get("episode_id")
-        if eid:
-            episode_id = uuid.UUID(eid)
-            # M02 perimeter: only resolve the episode if it lives on
-            # the active record. Episodes carry person_record_id from
-            # migration 0029.
-            ep_stmt = select(Episode.id).where(Episode.id == episode_id)
-            if person_record_id is not None:
-                ep_stmt = ep_stmt.where(
-                    Episode.person_record_id == person_record_id,
-                )
+        try:
+            episode_id: uuid.UUID | None = uuid.UUID(str(scope.get("episode_id")))
+        except (TypeError, ValueError):
+            episode_id = None
+        # Fail closed: the Event must belong to this user and the active
+        # record, and in demo mode be seeded or this visitor's own
+        # (ownchart#101). The route checks the same before it gets here.
+        if episode_id is not None and user_id is not None and person_record_id is not None:
+            ep_stmt = (
+                select(Episode.id)
+                .where(Episode.id == episode_id)
+                .where(*visible_episode_clauses(
+                    user_id=user_id,
+                    person_record_id=person_record_id,
+                    demo_session_id=demo_session_id,
+                ))
+            )
             in_scope = (await db.execute(ep_stmt)).scalar_one_or_none()
             if in_scope is not None:
                 fact_ids = list((await db.execute(
@@ -418,11 +449,12 @@ def _scope_description(scope: dict[str, Any]) -> str:
     if kind == "whole_record":
         return "the entire record"
     if kind == "period":
-        p = scope.get("period", {})
+        p = scope.get("period")
+        p = p if isinstance(p, dict) else {}
         return f"records between {p.get('from', '?')} and {p.get('to', '?')}"
     if kind == "source":
-        ids = scope.get("source_ids", [])
-        return f"sources {ids[0]}…" if ids else "no specific source"
+        ids = scope.get("source_ids")
+        return f"sources {ids[0]}…" if isinstance(ids, list) and ids else "no specific source"
     if kind == "topic":
         return f"dossier '{scope.get('topic_slug')}'"
     if kind == "episode":
@@ -736,10 +768,13 @@ async def add_user_message_and_reply(
         await db.commit()
         return user_msg, sys_msg
 
+    conv_scope = conv.scope or {"type": "whole_record"}
+    conv_sid = conv_scope.get("demo_session_id")
     facts, sources = await _gather_evidence(
-        db, scope=conv.scope or {"type": "whole_record"}, question=content,
+        db, scope=conv_scope, question=content,
         user_id=user.id,
         person_record_id=conv_record_id,
+        demo_session_id=conv_sid if isinstance(conv_sid, str) else None,
     )
 
     # FU-CAL-CONVERSATIONS-INTEGRATION (2026-05-22) — pull projected

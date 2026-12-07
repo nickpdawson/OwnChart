@@ -15,9 +15,14 @@ constraints layered on top:
     for aggregates (date-keyed, naturally source-neutral) or
     `sha256(identifier|start|end|value)` for raw (content-derived,
     so the same reading from Apple Watch + iPhone collapses).
-  - **Demo mode**: `mode="demo"` caps batches at 500 and refuses raw
-    posts for heart/activity scopes. The iOS app's alpha defaults to
-    demo. Production sync turns on `mode="full"` later.
+  - **Demo mode**: both POST routes refuse with 403 (ownchart#101). The
+    shared demo record is synthetic, and HealthKit facts carry no
+    visitor stamp, so the 24h demo purge would never remove them. The
+    demo read-only middleware in main.py refuses these paths first; the
+    route check stays in case that allowlist ever widens. The demo
+    branch inside ``_sync_healthkit_inner`` (500-sample cap, no raw
+    heart/activity posts) is the older, narrower wall and stays for
+    direct callers.
 """
 
 from __future__ import annotations
@@ -281,6 +286,18 @@ async def _upsert_source_for_day(
         return existing
 
 
+# Same text as the demo read-only middleware in main.py.
+DEMO_READ_ONLY_DETAIL = (
+    "Demo mode: this endpoint is read-only on the public "
+    "demo. Stand up your own instance to write data."
+)
+
+
+def _refuse_in_demo() -> None:
+    if get_settings().demo_mode:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail=DEMO_READ_ONLY_DETAIL)
+
+
 @router.post("/sync")
 async def sync_healthkit(
     body: SyncRequest,
@@ -297,6 +314,7 @@ async def sync_healthkit(
     `require_role`) resolves it. Caregiver+ required since this is
     a write that creates new sources/facts.
     """
+    _refuse_in_demo()
     user = ctx.user
     try:
         return await _sync_healthkit_inner(body, request, user, ctx, db)
@@ -932,6 +950,7 @@ async def post_deletions(
     when we have a soft-delete strategy that preserves downstream
     annotations.
     """
+    _refuse_in_demo()
     if not body.client_sample_keys:
         return DeletionsResponse(tombstoned=0)
     log.info(
