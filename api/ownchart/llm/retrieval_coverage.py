@@ -1,4 +1,4 @@
-"""Retrieval coverage for Ask and Chat (ownchart#23).
+"""Retrieval coverage for Ask, Chat and Event Intelligence (ownchart#23, #105).
 
 When a question asks about something that is not in the evidence, the
 answer has to say which of two different things is true:
@@ -248,6 +248,8 @@ _SCOPE_WORDS: dict[str, str] = {
     "source": "selected sources only",
     "episode": "one Event's member facts only",
     "fact": "one fact and the evidence around it only",
+    # Event Intelligence (ownchart#105): the anchor's day plus +-21 days.
+    "event_window": "one Event's day and the 21 days either side of it only",
 }
 
 _ABSENCE_RULES: dict[str, str] = {
@@ -504,7 +506,7 @@ async def build_retrieval_coverage(
     more_matches: bool = False,
     question: str | None = None,
 ) -> RetrievalCoverage:
-    """Coverage for one Ask / Chat turn.
+    """Coverage for one Ask, Chat or Event Intelligence turn.
 
     `facts_retrieved` counts real facts handed to the model (no synthetic
     planner summaries). The cap counts as reached when that number is at

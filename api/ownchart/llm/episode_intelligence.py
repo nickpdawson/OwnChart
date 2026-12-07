@@ -20,12 +20,13 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..canonical.episode_intelligence import plan_episode_intelligence
+from ..canonical.episode_intelligence import _WEARABLE_METHODS, plan_episode_intelligence
 from ..core.logger import get_logger
 from ..models.audit_event import AuditEvent
 from ..models.conversation import (
@@ -33,6 +34,7 @@ from ..models.conversation import (
     ConversationCitation,
     ConversationMessage,
 )
+from ..models.extracted_fact import ExtractedFact
 from ..models.sensemaking_candidate import SensemakingCandidate
 from ..models.sensemaking_job import SensemakingJob
 from ..models.user import User
@@ -40,6 +42,11 @@ from ..settings.registry import effective as setting_effective
 from .anthropic_client import call_with_tool
 from .egress import LlmEgressDenied
 from .prompts import get_registry
+from .retrieval_coverage import (
+    RetrievalCoverage,
+    build_retrieval_coverage,
+    format_coverage_block,
+)
 
 log = get_logger("ownchart.llm.episode_intelligence")
 
@@ -67,6 +74,166 @@ def uuid_strings_in(payload: object) -> set[uuid.UUID]:
 
     _walk(payload)
     return found
+
+
+# ---------------------------------------------------------------------------
+# Retrieval coverage (ownchart#105)
+#
+# Event Intelligence reads one Event's window, never the whole record, so
+# its coverage is always scope `event_window`. These numbers mirror what
+# canonical/episode_intelligence.py::plan_episode_intelligence reads;
+# test_ei_coverage_honesty.py fails if the planner's limits move.
+
+EI_SCOPE_TYPE = "event_window"
+# Clinical facts the planner pulls on the anchor's day and in the window.
+EI_DAY_CLINICAL_LIMIT = 200
+EI_WINDOW_CLINICAL_LIMIT = 500
+EI_WINDOW_DAYS = 21
+# Lists the planner clips before the model sees them.
+EI_OTHER_MEDS_SHOWN = 25
+EI_UNRESOLVED_SAMPLES_SHOWN = 5
+EI_UNPARSED_NOTES_LIMIT = 12
+EI_WEARABLE_WINDOW_LIMIT = 20000
+# Characters of planner JSON sent to the model.
+EI_PAYLOAD_CHAR_CAP = 240_000
+
+
+def shown_fact_ids(planner_payload: dict[str, Any]) -> set[uuid.UUID]:
+    """Ids of the facts the model sees as individual entries.
+
+    Wearable windows reach the model only as aggregates, so their facts
+    are not counted.
+    """
+    found: set[uuid.UUID] = set()
+
+    def _walk(v: object) -> None:
+        if isinstance(v, dict):
+            fid = v.get("fact_id")
+            if isinstance(fid, str):
+                try:
+                    found.add(uuid.UUID(fid))
+                except ValueError:
+                    pass
+            for k, x in v.items():
+                if k != "body_response":
+                    _walk(x)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                _walk(x)
+
+    _walk(planner_payload)
+    return found
+
+
+def anchor_day(planner_payload: dict[str, Any], *, now: datetime) -> datetime:
+    """The date the planner built its windows around (it falls back to
+    `now` when the anchor has no date)."""
+    raw = (planner_payload.get("anchor") or {}).get("date_start")
+    if isinstance(raw, str):
+        try:
+            return datetime.fromisoformat(raw)
+        except ValueError:
+            pass
+    return now
+
+
+def event_window_text(day: datetime) -> str:
+    """Dates only, from the database; no record text goes in here."""
+    start = (day - timedelta(days=EI_WINDOW_DAYS)).date().isoformat()
+    end = (day + timedelta(days=EI_WINDOW_DAYS)).date().isoformat()
+    return (
+        f"- clinical entries: {day.date().isoformat()} only\n"
+        f"- travel and life entries, unparsed note excerpts: {start} to {end}\n"
+        "- wearable data: summaries only, for the recovery windows listed "
+        "in the evidence\n"
+        "- the rest of the record was not searched for this answer"
+    )
+
+
+def planner_clipped(planner_payload: dict[str, Any], *, payload_chars: int) -> bool:
+    """True when the planner showed the model fewer entries than it found."""
+    if payload_chars > EI_PAYLOAD_CHAR_CAP:
+        return True
+    meds = planner_payload.get("anesthesia_meds") or {}
+    if len(meds.get("other_meds_same_day") or []) >= EI_OTHER_MEDS_SHOWN:
+        return True
+    unresolved = meds.get("unresolved_medication_references") or {}
+    if int(unresolved.get("count") or 0) > len(unresolved.get("samples") or []):
+        return True
+    if len(planner_payload.get("unparsed_clinical_notes") or []) >= EI_UNPARSED_NOTES_LIMIT:
+        return True
+    for w in (planner_payload.get("body_response") or {}).get("windows") or []:
+        n = int(w.get("wearable_fact_count") or 0) if isinstance(w, dict) else 0
+        if n >= EI_WEARABLE_WINDOW_LIMIT:
+            return True
+    return False
+
+
+async def _window_unshown_count(
+    db: AsyncSession, *, person_record_id: uuid.UUID, day: datetime,
+    shown: set[uuid.UUID],
+) -> int | None:
+    """Clinical facts in this record's Event window, selected the way the
+    planner selects them, that the model was not shown. None when the
+    count fails."""
+    start = day - timedelta(days=EI_WINDOW_DAYS)
+    end = day + timedelta(days=EI_WINDOW_DAYS)
+    stmt = (
+        select(func.count())
+        .select_from(ExtractedFact)
+        .where(ExtractedFact.person_record_id == person_record_id)
+        .where(ExtractedFact.date_start.isnot(None))
+        .where(ExtractedFact.date_start >= start)
+        .where(ExtractedFact.date_start <= end)
+        .where(ExtractedFact.extraction_method.notin_(_WEARABLE_METHODS))
+    )
+    if shown:
+        stmt = stmt.where(ExtractedFact.id.notin_(shown))
+    try:
+        async with db.begin_nested():
+            n = (await db.execute(stmt)).scalar_one()
+    except Exception as e:  # noqa: BLE001
+        log.warning("ei_window_count_failed", error_type=type(e).__name__)
+        return None
+    return int(n or 0)
+
+
+async def build_ei_coverage(
+    db: AsyncSession,
+    *,
+    person_record_id: uuid.UUID,
+    planner_payload: dict[str, Any],
+    payload_chars: int,
+    searched_text: str | None,
+    now: datetime,
+) -> RetrievalCoverage:
+    """Coverage for one Event Intelligence answer.
+
+    Counts are filtered by `person_record_id` only. The cap counts as
+    reached when the window holds clinical facts the model was not shown
+    (the planner shows only some fact types), when the planner clipped a
+    list, or when the window count could not be read. `searched_text` is
+    the phrase the anchor search ran on, or None for an explicit anchor.
+    """
+    shown = shown_fact_ids(planner_payload)
+    unshown = await _window_unshown_count(
+        db, person_record_id=person_record_id,
+        day=anchor_day(planner_payload, now=now), shown=shown,
+    )
+    more = (
+        unshown is None
+        or unshown > 0
+        or planner_clipped(planner_payload, payload_chars=payload_chars)
+    )
+    return await build_retrieval_coverage(
+        db,
+        person_record_id=person_record_id,
+        scope_type=EI_SCOPE_TYPE,
+        facts_retrieved=len(shown),
+        retrieval_limit=EI_WINDOW_CLINICAL_LIMIT,
+        more_matches=more,
+        question=searched_text,
+    )
 
 
 class EpisodeIntelligenceError(RuntimeError):
@@ -277,7 +444,24 @@ async def run_episode_intelligence(
     # "no wearable windows returned" even when they were there.
     # Caught 2026-05-14 during the Make-The-Record-Actually-Readable
     # acceptance walk.
-    payload_json = json.dumps(planner_payload, default=str)[:240_000]
+    full_json = json.dumps(planner_payload, default=str)
+    payload_json = full_json[:EI_PAYLOAD_CHAR_CAP]
+
+    # ownchart#105: what this answer searched, so an absent item is
+    # reported as not retrieved rather than as never having happened.
+    # Built after the planner resolved an anchor, so refused and
+    # anchor-less runs never count anything.
+    coverage = await build_ei_coverage(
+        db,
+        person_record_id=person_record_id,
+        planner_payload=planner_payload,
+        payload_chars=len(full_json),
+        searched_text=(
+            natural_language if fact_id is None and episode_id is None else None
+        ),
+        now=now,
+    )
+    coverage_dict = coverage.as_dict()
 
     # Build input_source_ids defensively — a malformed source_id in the
     # planner payload mustn't blow up the whole call.
@@ -301,6 +485,8 @@ async def run_episode_intelligence(
                 "match_confidence": anchor.get("match_confidence") or "?",
                 "match_explanation": anchor.get("match_explanation") or "?",
                 "planner_json": payload_json,
+                "event_window": event_window_text(anchor_day(planner_payload, now=now)),
+                "coverage_block": format_coverage_block(coverage),
                 "question": (
                     question
                     or "(no explicit question — produce the full structured answer)"
@@ -365,7 +551,7 @@ async def run_episode_intelligence(
             prompt_version=prompt.version_tag,
             privacy_mode=str(privacy_mode) if privacy_mode is not None else None,
             model_run_id=result.model_run_id,
-            structured_output=structured,
+            structured_output={**structured, "retrieval_coverage": coverage_dict},
             usage=result.usage,
             created_at=datetime.now(timezone.utc),
         ))
@@ -481,6 +667,7 @@ async def run_episode_intelligence(
         **(structured or {}),
         "citations": accepted,
         "citation_audit": audit.as_dict(),
+        "retrieval_coverage": coverage_dict,
     }
 
     # Persist a SensemakingCandidate so the user can "Save as Episode."
@@ -543,6 +730,7 @@ async def run_episode_intelligence(
             "id": str(candidate.id),
             "structured": structured,
             "planner": planner_payload,
+            "retrieval_coverage": coverage_dict,
         },
     }
 
