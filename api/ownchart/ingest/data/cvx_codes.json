@@ -1,0 +1,1238 @@
+{
+  "schema_version": 1,
+  "provenance": {
+    "publisher": "US Centers for Disease Control and Prevention (CDC)",
+    "reference_url": "https://www2.cdc.gov/vaccines/iis/iisstandards/vaccines.asp?rpt=cvx",
+    "download_url": "https://www2.cdc.gov/vaccines/iis/iisstandards/downloads/CVX.txt",
+    "source_sha256": "efd2a6770f0f648ce76e10ac2889602b2ea8fa8ca4b63deb33ca883e7d0d7413",
+    "retrieved_on": "2026-12-06",
+    "selection": "Curated adult and pediatric vaccine codes; not the complete CVX code system. CDC names, status and update dates copied verbatim. Aliases and canonical groups are OwnChart annotations.",
+    "alias_policy": "Exact normalized whole labels only. CVS group labels come from J12 and issue #35 requirements; no real patient PDF used. Brand aliases included only when formulation is unambiguous. Bare Moderna, Pfizer, Comirnaty, Spikevax, Gardasil and Meningococcal are intentionally unmapped. The broad CDC short name DTaP on code 20 is excluded from name lookup in favor of historical unspecified code 107. MenABCWY spans codes 316 and 328 and is not mapped. Identical CDC full names for 221 and 312 fail closed. Likewise Td (adult) on code 138 is excluded in favor of unspecified code 139. The generic full name for code 20 also resolves to 107.",
+    "group_policy": "OwnChart matching candidates, not proof of duplicate doses. Pneumococcal conjugate and polysaccharide share a broad group. Tdap, DTaP, Td and tetanus remain separate; combination vaccines retain their own group. RSV means vaccine in a vaccination-history context (314), not vaccine-or-MAb (304); immune prophylaxis is excluded.",
+    "historical_use": "Unspecified codes preserve missing formulation information in imported historical records. Inactive codes remain valid for history; this is not an administration or billing code selector.",
+    "product_reference_url": "https://www2.cdc.gov/vaccines/iis/iisstandards/downloads/TRADENAME.txt",
+    "product_source_sha256": "71828ea5df7203106f7bed0c23b17f7cae1ceeea7d931bae75fba594f9a18cf9"
+  },
+  "vaccines": [
+    {
+      "code": "02",
+      "short_name": "OPV, trivalent",
+      "full_name": "trivalent poliovirus vaccine, live, oral",
+      "vaccine_group": "Polio",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2025/06/26"
+    },
+    {
+      "code": "03",
+      "short_name": "MMR",
+      "full_name": "measles, mumps and rubella virus vaccine",
+      "vaccine_group": "MMR",
+      "unspecified": false,
+      "aliases": [
+        "Measles-Mumps-Rubella"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "08",
+      "short_name": "Hep B, adolescent or pediatric",
+      "full_name": "hepatitis B vaccine, pediatric or pediatric/adolescent dosage",
+      "vaccine_group": "HepB",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/12/16"
+    },
+    {
+      "code": "09",
+      "short_name": "Td (adult), 2 Lf tetanus toxoid, preservative free, adsorbed",
+      "full_name": "tetanus and diphtheria toxoids, adsorbed, preservative free, for adult use (2 Lf of tetanus toxoid and 2 Lf of diphtheria toxoid)",
+      "vaccine_group": "Td",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2017/10/27"
+    },
+    {
+      "code": "10",
+      "short_name": "IPV",
+      "full_name": "poliovirus vaccine, inactivated",
+      "vaccine_group": "Polio",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "17",
+      "short_name": "Hib, unspecified formulation",
+      "full_name": "Haemophilus influenzae type b vaccine, conjugate unspecified formulation",
+      "vaccine_group": "Hib",
+      "unspecified": true,
+      "aliases": [
+        "Hib",
+        "Haemophilus influenzae type b"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2010/09/30"
+    },
+    {
+      "code": "18",
+      "short_name": "rabies, intramuscular injection",
+      "full_name": "rabies vaccine, for intramuscular injection RETIRED CODE",
+      "vaccine_group": "Rabies",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2016/10/18"
+    },
+    {
+      "code": "20",
+      "short_name": "DTaP",
+      "full_name": "diphtheria, tetanus toxoids and acellular pertussis vaccine",
+      "vaccine_group": "DTaP",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28",
+      "excluded_names": [
+        "DTaP",
+        "diphtheria, tetanus toxoids and acellular pertussis vaccine"
+      ]
+    },
+    {
+      "code": "21",
+      "short_name": "varicella",
+      "full_name": "varicella virus vaccine",
+      "vaccine_group": "Varicella",
+      "unspecified": false,
+      "aliases": [
+        "Chickenpox",
+        "Varivax"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "25",
+      "short_name": "typhoid, oral",
+      "full_name": "typhoid vaccine, live, oral",
+      "vaccine_group": "Typhoid",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "31",
+      "short_name": "Hep A, pediatric, unspecified formulation",
+      "full_name": "hepatitis A vaccine, pediatric dosage, unspecified formulation",
+      "vaccine_group": "HepA",
+      "unspecified": true,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2010/09/30"
+    },
+    {
+      "code": "32",
+      "short_name": "meningococcal MPSV4",
+      "full_name": "meningococcal polysaccharide vaccine (MPSV4)",
+      "vaccine_group": "Meningococcal ACWY",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2017/10/27"
+    },
+    {
+      "code": "33",
+      "short_name": "pneumococcal polysaccharide PPV23",
+      "full_name": "pneumococcal polysaccharide vaccine, 23 valent",
+      "vaccine_group": "Pneumococcal",
+      "unspecified": false,
+      "aliases": [
+        "PPSV23",
+        "PPSV 23",
+        "PPV23",
+        "Pneumovax 23"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "35",
+      "short_name": "tetanus toxoid, adsorbed",
+      "full_name": "tetanus toxoid, adsorbed",
+      "vaccine_group": "Tetanus",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2015/08/14"
+    },
+    {
+      "code": "37",
+      "short_name": "yellow fever live",
+      "full_name": "yellow fever vaccine live",
+      "vaccine_group": "Yellow fever",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/03/07"
+    },
+    {
+      "code": "40",
+      "short_name": "rabies, intradermal injection",
+      "full_name": "rabies vaccine, for intradermal injection",
+      "vaccine_group": "Rabies",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2015/06/18"
+    },
+    {
+      "code": "43",
+      "short_name": "Hep B, adult",
+      "full_name": "hepatitis B vaccine, adult dosage",
+      "vaccine_group": "HepB",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/12/12"
+    },
+    {
+      "code": "44",
+      "short_name": "Hep B, high-dosage, dialysis or IC",
+      "full_name": "Hepatitis B vaccine (Hep B), high-dosage, dialysis or immunocompromised patient",
+      "vaccine_group": "HepB",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/12/13"
+    },
+    {
+      "code": "45",
+      "short_name": "Hep B, unspecified formulation",
+      "full_name": "hepatitis B vaccine, unspecified formulation",
+      "vaccine_group": "HepB",
+      "unspecified": true,
+      "aliases": [
+        "HepB",
+        "Hep B",
+        "Hepatitis B"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2026/07/22"
+    },
+    {
+      "code": "46",
+      "short_name": "Hib (PRP-D)",
+      "full_name": "Haemophilus influenzae type b vaccine, PRP-D conjugate",
+      "vaccine_group": "Hib",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "47",
+      "short_name": "Hib (HbOC)",
+      "full_name": "Haemophilus influenzae type b vaccine, HbOC conjugate",
+      "vaccine_group": "Hib",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "48",
+      "short_name": "Hib (PRP-T)",
+      "full_name": "Haemophilus influenzae type b vaccine, PRP-T conjugate",
+      "vaccine_group": "Hib",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "49",
+      "short_name": "Hib (PRP-OMP)",
+      "full_name": "Haemophilus influenzae type b vaccine, PRP-OMP conjugate",
+      "vaccine_group": "Hib",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "52",
+      "short_name": "Hep A, adult",
+      "full_name": "hepatitis A vaccine, adult dosage",
+      "vaccine_group": "HepA",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "53",
+      "short_name": "typhoid, parenteral, AKD (U.S. military)",
+      "full_name": "typhoid vaccine, parenteral, acetone-killed, dried (U.S. military)",
+      "vaccine_group": "Typhoid",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2015/06/18"
+    },
+    {
+      "code": "62",
+      "short_name": "HPV, quadrivalent",
+      "full_name": "human papilloma virus vaccine, quadrivalent",
+      "vaccine_group": "HPV",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2020/06/02"
+    },
+    {
+      "code": "83",
+      "short_name": "Hep A, ped/adol, 2 dose",
+      "full_name": "hepatitis A vaccine, pediatric/adolescent dosage, 2 dose schedule",
+      "vaccine_group": "HepA",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "84",
+      "short_name": "Hep A, ped/adol, 3 dose",
+      "full_name": "hepatitis A vaccine, pediatric/adolescent dosage, 3 dose schedule",
+      "vaccine_group": "HepA",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "85",
+      "short_name": "Hep A, unspecified formulation",
+      "full_name": "hepatitis A vaccine, unspecified formulation",
+      "vaccine_group": "HepA",
+      "unspecified": true,
+      "aliases": [
+        "HepA",
+        "Hep A",
+        "Hepatitis A"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2026/07/22"
+    },
+    {
+      "code": "88",
+      "short_name": "influenza, unspecified formulation",
+      "full_name": "influenza virus vaccine, unspecified formulation",
+      "vaccine_group": "Influenza",
+      "unspecified": true,
+      "aliases": [
+        "Influenza",
+        "Flu",
+        "Influenza / Flu",
+        "Flu vaccine"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2026/07/22"
+    },
+    {
+      "code": "89",
+      "short_name": "polio, unspecified formulation",
+      "full_name": "poliovirus vaccine, unspecified formulation",
+      "vaccine_group": "Polio",
+      "unspecified": true,
+      "aliases": [
+        "Polio",
+        "Poliovirus"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2010/09/30"
+    },
+    {
+      "code": "90",
+      "short_name": "rabies, unspecified formulation",
+      "full_name": "rabies vaccine, unspecified formulation",
+      "vaccine_group": "Rabies",
+      "unspecified": true,
+      "aliases": [
+        "Rabies"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2026/07/22"
+    },
+    {
+      "code": "91",
+      "short_name": "typhoid, unspecified formulation",
+      "full_name": "typhoid vaccine, unspecified formulation",
+      "vaccine_group": "Typhoid",
+      "unspecified": true,
+      "aliases": [
+        "Typhoid"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2010/09/30"
+    },
+    {
+      "code": "94",
+      "short_name": "MMRV",
+      "full_name": "measles, mumps, rubella, and varicella virus vaccine",
+      "vaccine_group": "MMRV",
+      "unspecified": false,
+      "aliases": [
+        "ProQuad",
+        "MMRV"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "100",
+      "short_name": "pneumococcal conjugate PCV 7",
+      "full_name": "pneumococcal conjugate vaccine, 7 valent",
+      "vaccine_group": "Pneumococcal",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2014/06/26"
+    },
+    {
+      "code": "101",
+      "short_name": "typhoid, ViCPs",
+      "full_name": "typhoid Vi capsular polysaccharide vaccine",
+      "vaccine_group": "Typhoid",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "104",
+      "short_name": "Hep A-Hep B",
+      "full_name": "hepatitis A and hepatitis B vaccine",
+      "vaccine_group": "HepA-HepB",
+      "unspecified": false,
+      "aliases": [
+        "Twinrix",
+        "HepA-HepB",
+        "Hepatitis A and B"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "106",
+      "short_name": "DTaP, 5 pertussis antigens",
+      "full_name": "diphtheria, tetanus toxoids and acellular pertussis vaccine, 5 pertussis antigens",
+      "vaccine_group": "DTaP",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "107",
+      "short_name": "DTaP, unspecified formulation",
+      "full_name": "diphtheria, tetanus toxoids and acellular pertussis vaccine, unspecified formulation",
+      "vaccine_group": "DTaP",
+      "unspecified": true,
+      "aliases": [
+        "DTaP vaccine",
+        "DTaP",
+        "diphtheria, tetanus toxoids and acellular pertussis vaccine"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2010/09/30"
+    },
+    {
+      "code": "108",
+      "short_name": "meningococcal ACWY, unspecified formulation",
+      "full_name": "meningococcal ACWY vaccine, unspecified formulation",
+      "vaccine_group": "Meningococcal ACWY",
+      "unspecified": true,
+      "aliases": [
+        "Meningococcal ACWY",
+        "MenACWY"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2026/07/22"
+    },
+    {
+      "code": "109",
+      "short_name": "pneumococcal, unspecified formulation",
+      "full_name": "pneumococcal vaccine, unspecified formulation",
+      "vaccine_group": "Pneumococcal",
+      "unspecified": true,
+      "aliases": [
+        "Pneumococcal",
+        "Pneumonia vaccine"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2010/09/30"
+    },
+    {
+      "code": "110",
+      "short_name": "DTaP-Hep B-IPV",
+      "full_name": "DTaP-hepatitis B and poliovirus vaccine",
+      "vaccine_group": "DTaP-HepB-IPV",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "112",
+      "short_name": "tetanus toxoid, unspecified formulation",
+      "full_name": "tetanus toxoid, unspecified formulation",
+      "vaccine_group": "Tetanus",
+      "unspecified": true,
+      "aliases": [
+        "Tetanus"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2010/09/30"
+    },
+    {
+      "code": "113",
+      "short_name": "Td (adult), 5 Lf tetanus toxoid, preservative free, adsorbed",
+      "full_name": "tetanus and diphtheria toxoids, adsorbed, preservative free, for adult use (5 Lf of tetanus toxoid and 2 Lf of diphtheria toxoid)",
+      "vaccine_group": "Td",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/01/25"
+    },
+    {
+      "code": "114",
+      "short_name": "meningococcal MCV4P",
+      "full_name": "meningococcal polysaccharide (groups A, C, Y and W-135) diphtheria toxoid conjugate vaccine (MCV4P)",
+      "vaccine_group": "Meningococcal ACWY",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "115",
+      "short_name": "Tdap",
+      "full_name": "tetanus toxoid, reduced diphtheria toxoid, and acellular pertussis vaccine, adsorbed",
+      "vaccine_group": "Tdap",
+      "unspecified": false,
+      "aliases": [
+        "Tdap / Tetanus-Diphtheria-Pertussis",
+        "Tetanus-Diphtheria-Pertussis",
+        "Tetanus, diphtheria, acellular pertussis",
+        "Boostrix",
+        "Adacel"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "116",
+      "short_name": "rotavirus, pentavalent",
+      "full_name": "rotavirus, live, pentavalent vaccine",
+      "vaccine_group": "Rotavirus",
+      "unspecified": false,
+      "aliases": [
+        "RotaTeq"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "118",
+      "short_name": "HPV, bivalent",
+      "full_name": "human papilloma virus vaccine, bivalent",
+      "vaccine_group": "HPV",
+      "unspecified": false,
+      "aliases": [
+        "Cervarix"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "119",
+      "short_name": "rotavirus, monovalent",
+      "full_name": "rotavirus, live, monovalent vaccine",
+      "vaccine_group": "Rotavirus",
+      "unspecified": false,
+      "aliases": [
+        "Rotarix"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "120",
+      "short_name": "DTaP-Hib-IPV",
+      "full_name": "diphtheria, tetanus toxoids and acellular pertussis vaccine, Haemophilus influenzae type b conjugate, and poliovirus vaccine, inactivated (DTaP-Hib-IPV)",
+      "vaccine_group": "DTaP-Hib-IPV",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "121",
+      "short_name": "zoster live",
+      "full_name": "zoster vaccine, live",
+      "vaccine_group": "Zoster",
+      "unspecified": false,
+      "aliases": [
+        "Zostavax"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2024/12/17"
+    },
+    {
+      "code": "122",
+      "short_name": "rotavirus, unspecified formulation",
+      "full_name": "rotavirus vaccine, unspecified formulation",
+      "vaccine_group": "Rotavirus",
+      "unspecified": true,
+      "aliases": [
+        "Rotavirus"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2010/09/30"
+    },
+    {
+      "code": "130",
+      "short_name": "DTaP-IPV",
+      "full_name": "Diphtheria, tetanus toxoids and acellular pertussis vaccine, and poliovirus vaccine, inactivated",
+      "vaccine_group": "DTaP-IPV",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "133",
+      "short_name": "Pneumococcal conjugate PCV 13",
+      "full_name": "pneumococcal conjugate vaccine, 13 valent",
+      "vaccine_group": "Pneumococcal",
+      "unspecified": false,
+      "aliases": [
+        "PCV13",
+        "PCV 13",
+        "Prevnar 13"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "135",
+      "short_name": "Influenza, high-dose, trivalent, PF",
+      "full_name": "Influenza, high-dose, split virus, trivalent, injectable, preservative free",
+      "vaccine_group": "Influenza",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/05/02"
+    },
+    {
+      "code": "136",
+      "short_name": "Meningococcal MCV4O",
+      "full_name": "meningococcal oligosaccharide (groups A, C, Y and W-135) diphtheria toxoid conjugate vaccine (MCV4O)",
+      "vaccine_group": "Meningococcal ACWY",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2010/05/28"
+    },
+    {
+      "code": "137",
+      "short_name": "HPV, unspecified formulation",
+      "full_name": "HPV, unspecified formulation",
+      "vaccine_group": "HPV",
+      "unspecified": true,
+      "aliases": [
+        "HPV",
+        "Human papillomavirus"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2010/09/30"
+    },
+    {
+      "code": "138",
+      "short_name": "Td (adult)",
+      "full_name": "tetanus and diphtheria toxoids, not adsorbed, for adult use",
+      "vaccine_group": "Td",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2010/09/30",
+      "excluded_names": [
+        "Td (adult)"
+      ]
+    },
+    {
+      "code": "139",
+      "short_name": "Td(adult) unspecified formulation",
+      "full_name": "Td(adult) unspecified formulation",
+      "vaccine_group": "Td",
+      "unspecified": true,
+      "aliases": [
+        "Td",
+        "Tetanus-Diphtheria",
+        "Td (adult)"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2019/08/27"
+    },
+    {
+      "code": "140",
+      "short_name": "Influenza, split virus, trivalent, PF",
+      "full_name": "Influenza, split virus, trivalent, injectable, preservative free",
+      "vaccine_group": "Influenza",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/05/02"
+    },
+    {
+      "code": "141",
+      "short_name": "Influenza, split virus, trivalent, preservative",
+      "full_name": "Influenza, split virus, trivalent, injectable, contains preservative",
+      "vaccine_group": "Influenza",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/05/02"
+    },
+    {
+      "code": "146",
+      "short_name": "DTaP,IPV,Hib,HepB",
+      "full_name": "Diphtheria and Tetanus Toxoids and Acellular Pertussis Adsorbed, Inactivated Poliovirus, Haemophilus b Conjugate (Meningococcal Protein Conjugate), and Hepatitis B (Recombinant) Vaccine.",
+      "vaccine_group": "DTaP-IPV-Hib-HepB",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2022/08/10"
+    },
+    {
+      "code": "147",
+      "short_name": "meningococcal MCV4, unspecified formulation",
+      "full_name": "Meningococcal, MCV4, unspecified conjugate formulation(groups A, C, Y and W-135)",
+      "vaccine_group": "Meningococcal ACWY",
+      "unspecified": true,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2026/07/23"
+    },
+    {
+      "code": "150",
+      "short_name": "Influenza, split virus, quadrivalent, PF",
+      "full_name": "Influenza, split virus, quadrivalent, injectable, preservative free",
+      "vaccine_group": "Influenza",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/05/15"
+    },
+    {
+      "code": "152",
+      "short_name": "Pneumococcal Conjugate, unspecified formulation",
+      "full_name": "Pneumococcal Conjugate, unspecified formulation",
+      "vaccine_group": "Pneumococcal",
+      "unspecified": true,
+      "aliases": [
+        "PCV",
+        "Pneumococcal conjugate"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2013/01/28"
+    },
+    {
+      "code": "158",
+      "short_name": "Influenza, split virus, quadrivalent, preservative",
+      "full_name": "Influenza, split virus, quadrivalent, injectable, contains preservative",
+      "vaccine_group": "Influenza",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/05/15"
+    },
+    {
+      "code": "161",
+      "short_name": "Influenza, injectable,quadrivalent, preservative free, pediatric",
+      "full_name": "Influenza, injectable,quadrivalent, preservative free, pediatric",
+      "vaccine_group": "Influenza",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/07/29"
+    },
+    {
+      "code": "162",
+      "short_name": "meningococcal B, recombinant",
+      "full_name": "meningococcal B vaccine, fully recombinant",
+      "vaccine_group": "Meningococcal B",
+      "unspecified": false,
+      "aliases": [
+        "Trumenba"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2014/11/03"
+    },
+    {
+      "code": "163",
+      "short_name": "meningococcal B, OMV",
+      "full_name": "meningococcal B vaccine, recombinant, OMV, adjuvanted",
+      "vaccine_group": "Meningococcal B",
+      "unspecified": false,
+      "aliases": [
+        "Bexsero"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2015/02/02"
+    },
+    {
+      "code": "164",
+      "short_name": "meningococcal B, unspecified",
+      "full_name": "meningococcal B, unspecified formulation",
+      "vaccine_group": "Meningococcal B",
+      "unspecified": true,
+      "aliases": [
+        "Meningococcal B",
+        "MenB"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2014/11/03"
+    },
+    {
+      "code": "165",
+      "short_name": "HPV9",
+      "full_name": "Human Papillomavirus 9-valent vaccine",
+      "vaccine_group": "HPV",
+      "unspecified": false,
+      "aliases": [
+        "Gardasil 9",
+        "HPV 9"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2014/12/11"
+    },
+    {
+      "code": "184",
+      "short_name": "Yellow fever, unspecified",
+      "full_name": "Yellow fever vaccine, unspecified formulation",
+      "vaccine_group": "Yellow fever",
+      "unspecified": true,
+      "aliases": [
+        "Yellow fever vaccine"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2024/03/07"
+    },
+    {
+      "code": "187",
+      "short_name": "zoster recombinant",
+      "full_name": "zoster vaccine recombinant",
+      "vaccine_group": "Zoster",
+      "unspecified": false,
+      "aliases": [
+        "Shingrix",
+        "Shingrix / Zoster",
+        "Zoster recombinant vaccine"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2017/10/27"
+    },
+    {
+      "code": "188",
+      "short_name": "zoster, unspecified formulation",
+      "full_name": "zoster vaccine, unspecified formulation",
+      "vaccine_group": "Zoster",
+      "unspecified": true,
+      "aliases": [
+        "Zoster",
+        "Shingles",
+        "Herpes zoster"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2017/10/27"
+    },
+    {
+      "code": "189",
+      "short_name": "HepB-CpG",
+      "full_name": "Hepatitis B vaccine (recombinant), CpG adjuvanted",
+      "vaccine_group": "HepB",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2018/05/10"
+    },
+    {
+      "code": "197",
+      "short_name": "Influenza, high-dose, quadrivalent, PF",
+      "full_name": "Influenza, high-dose, split virus, quadrivalent, injectable, preservative free",
+      "vaccine_group": "Influenza",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/05/15"
+    },
+    {
+      "code": "203",
+      "short_name": "meningococcal conjugate quadrivalent, MenACWY-TT (MCV4)",
+      "full_name": "meningococcal polysaccharide (groups A, C, Y, W-135) tetanus toxoid conjugate vaccine 0.5mL dose, preservative free",
+      "vaccine_group": "Meningococcal ACWY",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2023/01/26"
+    },
+    {
+      "code": "205",
+      "short_name": "Influenza, adjuvanted, quadrivalent, PF",
+      "full_name": "Influenza, adjuvanted, inactivated, quadrivalent, injectable, preservative free",
+      "vaccine_group": "Influenza",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/05/15"
+    },
+    {
+      "code": "207",
+      "short_name": "COVID-19, mRNA, LNP-S, PF, 100 mcg/0.5mL dose or 50 mcg/0.25mL dose",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, preservative free, 100 mcg/0.5mL dose or 50 mcg/0.25mL dose",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2023/10/24"
+    },
+    {
+      "code": "208",
+      "short_name": "COVID-19, mRNA, LNP-S, PF, 30 mcg/0.3 mL dose",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, preservative free, 30 mcg/0.3mL dose",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2023/11/14"
+    },
+    {
+      "code": "210",
+      "short_name": "COVID-19 vaccine, vector-nr, rS-ChAdOx1, PF, 0.5 mL",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, vector non-replicating, recombinant spike protein-ChAdOx1, preservative free, 0.5 mL",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Non-US",
+      "cdc_updated": "2024/01/03"
+    },
+    {
+      "code": "211",
+      "short_name": "COVID-19, subunit, rS-nanoparticle+Matrix-M1 Adjuvant, PF, 0.5 mL",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, subunit, recombinant spike protein-nanoparticle+Matrix-M1 Adjuvant, preservative free, 0.5mL dose",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2023/10/24"
+    },
+    {
+      "code": "212",
+      "short_name": "COVID-19 vaccine, vector-nr, rS-Ad26, PF, 0.5 mL",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, vector non-replicating, recombinant spike protein-Ad26, preservative free, 0.5 mL",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2023/10/26"
+    },
+    {
+      "code": "213",
+      "short_name": "SARS-COV-2 (COVID-19) vaccine, UNSPECIFIED",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, UNSPECIFIED",
+      "vaccine_group": "COVID-19",
+      "unspecified": true,
+      "aliases": [
+        "COVID-19",
+        "COVID 19",
+        "COVID19",
+        "COVID-19 vaccine",
+        "Coronavirus vaccine",
+        "SARS-CoV-2"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2025/09/09"
+    },
+    {
+      "code": "215",
+      "short_name": "Pneumococcal conjugate PCV15, polysaccharide CRM197 conjugate, adjuvant, PF",
+      "full_name": "Pneumococcal conjugate vaccine 15-valent (PCV15), polysaccharide CRM197 conjugate, adjuvant, preservative free",
+      "vaccine_group": "Pneumococcal",
+      "unspecified": false,
+      "aliases": [
+        "PCV15",
+        "PCV 15",
+        "Vaxneuvance"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2021/08/18"
+    },
+    {
+      "code": "216",
+      "short_name": "Pneumococcal conjugate PCV20, polysaccharide CRM197 conjugate, adjuvant, PF",
+      "full_name": "Pneumococcal conjugate vaccine 20-valent (PCV20), polysaccharide CRM197 conjugate, adjuvant, preservative free",
+      "vaccine_group": "Pneumococcal",
+      "unspecified": false,
+      "aliases": [
+        "PCV20",
+        "PCV 20",
+        "Prevnar 20"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2023/03/09"
+    },
+    {
+      "code": "217",
+      "short_name": "COVID-19, mRNA, LNP-S, PF, 30 mcg/0.3 mL dose, tris-sucrose",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, preservative free, 30 mcg/0.3mL dose, tris-sucrose formulation",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2023/11/02"
+    },
+    {
+      "code": "218",
+      "short_name": "COVID-19, mRNA, LNP-S, PF, 10 mcg/0.2 mL dose, tris-sucrose",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, preservative free, 10 mcg/0.2mL dose, tris-sucrose formulation",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2023/10/25"
+    },
+    {
+      "code": "219",
+      "short_name": "COVID-19, mRNA, LNP-S, PF, 3 mcg/0.2 mL dose, tris-sucrose",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, preservative free, 3 mcg/0.2mL dose, tris-sucrose formulation",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2023/10/26"
+    },
+    {
+      "code": "221",
+      "short_name": "COVID-19, mRNA, LNP-S, PF, 50 mcg/0.5 mL dose",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, preservative free, 50 mcg/0.5 mL dose",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2023/10/25"
+    },
+    {
+      "code": "228",
+      "short_name": "COVID-19, mRNA, LNP-S, PF, pediatric 25 mcg/0.25 mL dose",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, preservative free, pediatric 25 mcg/0.25 mL dose",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2023/10/27"
+    },
+    {
+      "code": "229",
+      "short_name": "COVID-19, mRNA, LNP-S, bivalent, PF, 50 mcg/0.5 mL or 25mcg/0.25 mL dose",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, bivalent, preservative free, 50 mcg/0.5 mL or 25 mcg/0.25 mL dose",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2023/10/26"
+    },
+    {
+      "code": "230",
+      "short_name": "COVID-19, mRNA, LNP-S, bivalent, PF, 10 mcg/0.2 mL",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, bivalent, preservative free, 10 mcg/0.2 mL dose",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2023/10/26"
+    },
+    {
+      "code": "300",
+      "short_name": "COVID-19, mRNA, LNP-S, bivalent, PF, 30 mcg/0.3 mL dose",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, bivalent, preservative free, 30 mcg/0.3 mL dose, tris-sucrose formulation",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2023/10/26"
+    },
+    {
+      "code": "301",
+      "short_name": "COVID-19, mRNA, LNP-S, bivalent, PF, 10 mcg/0.2 mL dose",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, bivalent, preservative free, 10 mcg/0.2 mL dose, tris-sucrose formulation",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2023/10/26"
+    },
+    {
+      "code": "302",
+      "short_name": "COVID-19, mRNA, LNP-S, bivalent, PF, 3 mcg/0.2 mL dose",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, bivalent, preservative free, 3 mcg/0.2 mL dose, tris-sucrose formulation",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2026/09/10"
+    },
+    {
+      "code": "303",
+      "short_name": "RSV, recombinant, protein subunit RSVpreF, adjuvant reconstituted, 0.5 mL, PF",
+      "full_name": "Respiratory syncytial virus (RSV), vaccine, recombinant, protein subunit RSV prefusion F, adjuvant reconstituted, 0.5 mL, preservative free",
+      "vaccine_group": "RSV vaccine",
+      "unspecified": false,
+      "aliases": [
+        "Arexvy"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2023/06/06"
+    },
+    {
+      "code": "305",
+      "short_name": "RSV, bivalent, protein subunit RSVpreF, diluent reconstituted, 0.5 mL, PF",
+      "full_name": "Respiratory syncytial virus (RSV), vaccine, bivalent, protein subunit RSV prefusion F, diluent reconstituted, 0.5 mL, preservative free",
+      "vaccine_group": "RSV vaccine",
+      "unspecified": false,
+      "aliases": [
+        "Abrysvo"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/08/07"
+    },
+    {
+      "code": "308",
+      "short_name": "COVID-19, mRNA, LNP-S, PF, tris-sucrose, 3 mcg/0.3 mL",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, preservative free, tris-sucrose, 3 mcg/0.3 mL dose",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2025/09/09"
+    },
+    {
+      "code": "309",
+      "short_name": "COVID-19, mRNA, LNP-S, PF, tris-sucrose, 30 mcg/0.3 mL",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, preservative free, tris-sucrose, 30 mcg/0.3 mL dose",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/08/30"
+    },
+    {
+      "code": "310",
+      "short_name": "COVID-19, mRNA, LNP-S, PF, tris-sucrose, 10 mcg/0.3 mL",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, preservative free, tris-sucrose, 10 mcg/0.3 mL dose",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/08/30"
+    },
+    {
+      "code": "311",
+      "short_name": "COVID-19, mRNA, LNP-S, PF, 25 mcg/0.25 mL",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, preservative free, 25 mcg/0.25 mL dose",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/08/30"
+    },
+    {
+      "code": "312",
+      "short_name": "COVID-19, mRNA, LNP-S, PF, 50 mcg/0.5 mL",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, mRNA, spike protein, LNP, preservative free, 50 mcg/0.5 mL dose",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/08/30"
+    },
+    {
+      "code": "313",
+      "short_name": "COVID-19, subunit, rS-nanoparticle, adjuvanted, PF, 5 mcg/0.5 mL",
+      "full_name": "SARS-COV-2 (COVID-19) vaccine, subunit, recombinant spike protein-nanoparticle+Matrix-M1 Adjuvant, preservative free, 5 mcg/0.5 mL dose",
+      "vaccine_group": "COVID-19",
+      "unspecified": false,
+      "aliases": [],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/09/05"
+    },
+    {
+      "code": "314",
+      "short_name": "Respiratory syncytial virus (RSV) vaccine, unspecified",
+      "full_name": "Respiratory syncytial virus (RSV) vaccine, unspecified",
+      "vaccine_group": "RSV vaccine",
+      "unspecified": true,
+      "aliases": [
+        "RSV",
+        "RSV vaccine",
+        "Respiratory syncytial virus vaccine"
+      ],
+      "cdc_status": "Inactive",
+      "cdc_updated": "2023/09/19"
+    },
+    {
+      "code": "316",
+      "short_name": "Meningococcal polysaccharide (MenACWY-TT conjugate), (MenB), PF",
+      "full_name": "Meningococcal polysaccharide (groups A, C, Y, W) tetanus toxoid conjugate, meningococcal B recombinant vaccine, 0.5mL, preservative free",
+      "vaccine_group": "Meningococcal ABCWY",
+      "unspecified": false,
+      "aliases": [
+        "Penbraya"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/01/25"
+    },
+    {
+      "code": "326",
+      "short_name": "RSV, mRNA, injectable, PF",
+      "full_name": "Respiratory syncytial virus (RSV), mRNA, injectable, preservative free",
+      "vaccine_group": "RSV vaccine",
+      "unspecified": false,
+      "aliases": [
+        "mRESVIA"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/08/30"
+    },
+    {
+      "code": "327",
+      "short_name": "Pneumococcal conjugate PCV21, polysaccharide CRM197 conjugate, PF",
+      "full_name": "Pneumococcal conjugate vaccine, 21 valent (PCV21), polysaccharide CRM197 conjugate, preservative free",
+      "vaccine_group": "Pneumococcal",
+      "unspecified": false,
+      "aliases": [
+        "PCV21",
+        "PCV 21",
+        "Capvaxive"
+      ],
+      "cdc_status": "Active",
+      "cdc_updated": "2024/07/11"
+    }
+  ]
+}
