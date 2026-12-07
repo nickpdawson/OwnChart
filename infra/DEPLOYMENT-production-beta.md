@@ -33,9 +33,10 @@ api  (uvicorn : 8000, loopback)  ──►  postgres (pgvector)  +  redis
 worker (arq)  ──────────────────────►  same DB/redis (background jobs)
 ```
 
-Only `web:8800` is exposed on the app host. `api`, `postgres`, `redis` bind to
-loopback; the browser reaches the API through the web container's same-origin
-`/api/*` proxy.
+Only `web:8800` is exposed on the app host. `api` binds to loopback
+(`127.0.0.1:8801`); the browser reaches the API through the web container's
+same-origin `/api/*` proxy. `postgres` and `redis` publish no host port at all
+(§3).
 
 ---
 
@@ -61,17 +62,43 @@ network). Passwordless sudo + Docker group.
 
 ## 3. The stack (compose project `ownchart`, 5 services + one-shot `migrate`)
 
-| Service | Image | Port | Role |
-|---|---|---|---|
-| `web` | built from `web/Dockerfile` (Next.js) | **`0.0.0.0:8800`→3000** | Public UI; proxies `/api/*` to `api` |
-| `api` | built from `api/Dockerfile` (FastAPI/uvicorn) | `127.0.0.1:8801`→8000 | REST API. Does **not** migrate on start |
-| `migrate` | same image as `api` | — | One-shot `alembic upgrade head`, then exits. `api` and `worker` start only after it succeeds |
-| `worker` | same image as `api` | — | `arq` background worker (Claude vision extraction over PDFs, etc.) |
-| `postgres` | `pgvector/pgvector:pg16` | `127.0.0.1:8802`→5432 | Primary DB (pgvector for embeddings) |
-| `redis` | `redis:7-alpine` | `127.0.0.1:8803`→6379 | Queue / cache |
+| Service | Image | Host port | Networks | Role |
+|---|---|---|---|---|
+| `web` | built from `web/Dockerfile` (Next.js) | **`0.0.0.0:8800`→3000** | `edge` | Public UI; proxies `/api/*` to `api` |
+| `api` | built from `api/Dockerfile` (FastAPI/uvicorn) | `127.0.0.1:8801`→8000 | `edge`, `data` | REST API. Does **not** migrate on start |
+| `migrate` | same image as `api` | none | `data` | One-shot `alembic upgrade head`, then exits. `api` and `worker` start only after it succeeds |
+| `worker` | same image as `api` | none | `edge`, `data` | `arq` background worker (Claude vision extraction over PDFs, etc.) |
+| `postgres` | `pgvector/pgvector:0.8.7-pg16-bookworm` | none | `data` | Primary DB (pgvector for embeddings) |
+| `redis` | `redis:7.4.12-alpine` | none | `data` | arq job queue |
+
+**Networks.** `edge` is a normal bridge network with a route out: `api` and
+`worker` use it for Anthropic, EHR FHIR servers, Google and SMTP, and `web`
+uses it to reach `api:8000`. `data` is `internal: true`: no route out, and the services that sit only on
+it publish no port. `postgres`, `redis` and `migrate` are on `data` only, `api`
+and `worker` are on both, and `web` is on `edge` only, so it has no path to
+the database or the queue.
+
+**Pinned images.** `postgres` and `redis` are pinned to the tag above plus a
+multi-arch `@sha256:` digest (linux/amd64 + linux/arm64), and the base images
+in `api/Dockerfile` (`ghcr.io/astral-sh/uv:0.9.30-python3.12-bookworm-slim`,
+`python:3.12.16-slim-bookworm`) and `web/Dockerfile`
+(`node:22.23.5-bookworm-slim`) the same way. Tag and digest are bumped
+together, in the file; `infra/docker-compose.yml` and the Dockerfiles hold the
+current values.
+
+**Database access.** There is no host port for Postgres. On levi, from
+`/home/administrator/ownchart`:
+
+```sh
+docker compose -f infra/docker-compose.yml --env-file infra/.env exec postgres psql -U ownchart ownchart
+```
+
+User and database are both `ownchart`, as `deploy.sh` writes them into
+`infra/.env` on first deploy.
 
 Compose files (`infra/`): `docker-compose.yml` (base, builds from source),
-`docker-compose.images.yml` (additive override pinning published GHCR images),
+`docker-compose.images.yml` (additive override pinning published GHCR images
+for api/worker/migrate/web; postgres and redis come from the base file),
 `docker-compose.demo.yml` (demo mode — not used here).
 
 ---
@@ -88,15 +115,51 @@ rsyncs it to the host, then on the host:
 2. takes a verified `pg_dump` (`infra/pre-deploy-backup.sh`) into
    `data/backups/pre-deploy-<UTC stamp>.dump`, keeping the newest 14
    (`OWNCHART_BACKUP_KEEP`);
-3. runs `alembic upgrade head` in the one-shot `migrate` container;
+3. starts `postgres` alone (`up -d --wait postgres`; compose recreates it
+   only when its image, config or networks changed), then runs
+   `alembic upgrade head` in the one-shot `migrate` container;
 4. `docker compose up -d` rolls out api/worker/web and writes `DEPLOYED.json`
    (SHA, ref, target, time) plus a line in `DEPLOY_HISTORY.jsonl`;
 5. runs the post-deploy smoke checks (`/readyz`, alembic current == head,
    web `/login` 200).
 
 A failure in steps 1–3 stops the deploy with the old containers still
-serving. A failure in 4–5 leaves the new containers in place; the
+serving, with one exception: if step 3 recreated `postgres` on a new network,
+the old api and worker keep running but cannot reach the database until a
+deploy completes (web still serves pages; `/api/*` fails). A failure in 4–5 leaves the new containers in place; the
 pre-deploy dump is the restore point (§6).
+
+**First deploy with the `edge`/`data` network split (ownchart#47).** No manual
+`--down` is needed: since ownchart#103, step 3 recreates `postgres` on the
+internal `data` network after the pre-deploy backup, and the database survives
+because `data/postgres` is a bind mount. From that recreate until step 4 rolls
+out the new containers, the old api and worker cannot reach Postgres, so
+`/api/*` returns errors for the length of the migration. The network move
+happens once, on the first deploy that carries #47. Later deploys recreate
+`postgres` only when its image or config changes (a digest bump, for example);
+that is a short database restart on the same network, and the old api and
+worker reconnect. If the migration fails in that window, deploy.sh
+stops and prints:
+
+```
+❌ Migration failed. Deploy aborted; api/worker/web were not rolled out.
+   postgres may have been recreated with the new compose config; if the old
+   containers cannot reach it, fix the cause and rerun the deploy. To go back to
+   a ref older than the data network (ownchart#47), run --down first (with the same
+   --target), then deploy it.
+   The pre-deploy dump is in data/backups/ on the host if the schema needs restoring.
+```
+
+So either fix the cause and rerun the same deploy, or roll back to a pre-#47
+ref:
+
+```sh
+bash infra/deploy.sh --target levi --down
+bash infra/deploy.sh --target levi --ref <previous tag>
+```
+
+`--down` stops the whole stack, so the site is down until the second command
+finishes.
 
 **levi is a named target.** Give it its own block in `infra/deploy.env`
 (gitignored; template `infra/deploy.env.example`). Do not repoint the legacy
@@ -230,7 +293,7 @@ push-to-tag deploys with no on-host build. **Recommended next step.**
 
 ## 6. Database & migrations
 
-- Postgres 16 + pgvector; data bind-mounted at `.../data/postgres`.
+- Postgres 16 + pgvector (`pgvector/pgvector:0.8.7-pg16-bookworm`, digest-pinned); data bind-mounted at `.../data/postgres`. No host port: use `docker compose ... exec postgres` (§3).
 - Migrations run only in the one-shot `migrate` service: `deploy.sh` runs it
   after the pre-deploy backup, and a plain `docker compose up -d` runs it before
   `api`/`worker` start. Restarting `api` never changes the schema. Repo head as
@@ -370,7 +433,7 @@ serving; through a plain `docker compose up -d` api/worker stay down.
 | Staging host (ruka) | `10.55.26.25` · `ruka.dev.dzsec.net` |
 | Public web port on levi | `8800` (→ container 3000) |
 | Compose project | `ownchart` (`docker compose -f infra/docker-compose.yml --env-file infra/.env …`) |
-| DB | Postgres 16 + pgvector; data at `data/postgres`; repo alembic head `0057` (2026-12-06) |
+| DB | Postgres 16 + pgvector (`pgvector/pgvector:0.8.7-pg16-bookworm`), no host port, internal `data` network; data at `data/postgres`; repo alembic head `0057` (2026-12-06) |
 | Pre-deploy dumps | `data/backups/pre-deploy-<UTC stamp>.dump`, newest 14 kept |
 | Deploy tool | `bash infra/deploy.sh --target levi --ref <tag>` (source build); `docker-compose.images.yml` (GHCR, currently private) |
 | Ingress | Cloudflare (proxied) → WAN `65.21.16.177:443` → pfSense → NPM → `levi:8800` |

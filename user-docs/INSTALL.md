@@ -27,16 +27,48 @@ Network exposure choices are in [NETWORK_ACCESS.md](./NETWORK_ACCESS.md).
 `infra/docker-compose.yml` defines five long-running services and one
 one-shot `migrate` service:
 
-| Service | Image | Public? | Purpose |
-|---|---|---|---|
-| `web` | built from `web/Dockerfile` | **yes** (port `8800`) | Next.js UI; same-origin `/api/*` rewrite to api |
-| `api` | built from `api/Dockerfile` | no (loopback `127.0.0.1:8801`) | FastAPI |
-| `migrate` | same image as `api` | no | Runs `alembic upgrade head` once, then exits |
-| `worker` | same image as `api` | no | Arq worker for long Claude-vision jobs |
-| `postgres` | `pgvector/pgvector:pg16` | no (loopback `127.0.0.1:8802`) | application DB + pgvector + pg_trgm |
-| `redis` | `redis:7-alpine` | no (loopback `127.0.0.1:8803`) | arq queue |
+| Service | Image | Host port | Networks | Purpose |
+|---|---|---|---|---|
+| `web` | built from `web/Dockerfile` | **`0.0.0.0:8800`** (public) | `edge` | Next.js UI; same-origin `/api/*` rewrite to api |
+| `api` | built from `api/Dockerfile` | `127.0.0.1:8801` (loopback) | `edge`, `data` | FastAPI |
+| `migrate` | same image as `api` | none | `data` | Runs `alembic upgrade head` once, then exits |
+| `worker` | same image as `api` | none | `edge`, `data` | Arq worker for long Claude-vision jobs |
+| `postgres` | `pgvector/pgvector:0.8.7-pg16-bookworm` | none | `data` | application DB + pgvector + pg_trgm |
+| `redis` | `redis:7.4.12-alpine` | none | `data` | arq queue |
 
 Only **port 8800** is exposed beyond loopback. Front it with HTTPS.
+`postgres` and `redis` publish no host port at all.
+
+**Networks.** The compose file defines two networks. `edge` is a normal
+bridge network with a route out: `api` and `worker` use it to call
+Anthropic, EHR FHIR servers, Google and SMTP, and `web` uses it to reach
+`api:8000`. `data` is marked `internal: true`, so it has no route out, and
+the services that sit only on it publish no port. `postgres`, `redis` and the
+one-shot `migrate` sit on `data` only; `api` and `worker` join both;
+`web` is on `edge` only and has no path to the database or the queue.
+
+**Pinned images.** The `postgres` and `redis` images are pinned to the
+exact tag above plus a multi-arch `@sha256:` digest (linux/amd64 and
+linux/arm64). The base images in `api/Dockerfile`
+(`ghcr.io/astral-sh/uv:0.9.30-python3.12-bookworm-slim`,
+`python:3.12.16-slim-bookworm`) and `web/Dockerfile`
+(`node:22.23.5-bookworm-slim`) are pinned the same way. A `docker compose
+pull` or rebuild never moves to a newer upstream image on its own; the
+tag and digest change only through an edit to those files.
+`infra/docker-compose.yml` and the two Dockerfiles hold the current
+values.
+
+### Database access
+
+There is no host port for Postgres. Open `psql` inside the container:
+
+```sh
+docker compose -f infra/docker-compose.yml --env-file infra/.env exec postgres psql -U ownchart ownchart
+```
+
+If you changed `POSTGRES_USER` or `POSTGRES_DB` in `infra/.env`, use those
+values instead of `ownchart`. Backups go through the same `exec` path (see
+Backups below).
 
 ## Volumes
 
@@ -271,7 +303,10 @@ docker compose -f infra/docker-compose.yml --env-file infra/.env up -d --build
 ```
 
 `up` runs the `migrate` service again before `api` and `worker` start;
-migrations already applied are skipped. Read
+migrations already applied are skipped. The first update that brings in
+the `edge`/`data` network split recreates every container, `postgres`
+and `redis` included. The database lives in the `data/postgres/` bind
+mount, so the recreate keeps it. Read
 `user-docs/RELEASE_NOTES_ALPHA.md` (or the next release's notes) for
 anything operator-affecting before upgrading.
 
