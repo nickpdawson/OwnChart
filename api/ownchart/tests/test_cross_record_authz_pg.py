@@ -1289,19 +1289,20 @@ async def test_owner_b_cannot_reach_record_a_by_id(
     assert not controls, "\n".join(controls)
 
 
-# Ids carried inside a JSON body field (the conversation scope). These
+# Ids carried inside a JSON body field (the conversation scope). Most
 # create a conversation in the caller's own record that stores the ids the
 # caller typed, so the check is on content: nothing of record A may come back,
-# reach a model, or be copied into record B.
+# reach a model, or be copied into record B. An episode scope is resolved at
+# create (ownchart#101): another record's Event is a 404 before any model call.
 SCOPE_PROBES: list[Probe] = [
     Probe("POST", "/api/conversations", {"kind": "ask", "first_message": "probe",
                                          "scope": {"type": t, **fields}},
-          allowed=(201,), control=False, covers=("body:scope",))
-    for t, fields in (
-        ("source", {"source_ids": ["{source_id}"]}),
-        ("topic", {"topic_slug": "{slug}"}),
-        ("episode", {"episode_id": "{episode_id}"}),
-        ("fact", {"anchor_fact_id": "{fact_id}"}),
+          allowed=allowed, control=False, covers=("body:scope",))
+    for t, fields, allowed in (
+        ("source", {"source_ids": ["{source_id}"]}, (201,)),
+        ("topic", {"topic_slug": "{slug}"}, (201,)),
+        ("episode", {"episode_id": "{episode_id}"}, (404,)),
+        ("fact", {"anchor_fact_id": "{fact_id}"}, (201,)),
     )
 ]
 
@@ -1322,8 +1323,10 @@ async def test_ids_inside_conversation_scope_reach_no_record_a_data(
         tag = f"{probe.method} {probe.path} {probe.body['scope']['type']}"
         if resp.status_code not in probe.allowed:
             failures.append(f"{tag} -> {resp.status_code} {resp.text[:200]}")
-        # Each probe must get as far as the model, or it tests nothing.
-        if len(model_tap.requests) != sent + 1:
+        # A created conversation must get as far as the model, or the probe
+        # tests nothing; a refused one must not reach it at all.
+        expected_calls = 1 if probe.allowed == (201,) else 0
+        if len(model_tap.requests) != sent + expected_calls:
             failures.append(f"{tag} made {len(model_tap.requests) - sent} model calls")
         if _leaks(resp, ALPHA_MARK):
             failures.append(f"{tag} leaked record A: {resp.text[:200]}")

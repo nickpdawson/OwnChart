@@ -30,9 +30,10 @@ from ..core.auth_context import AuthContext, get_auth_context, require_role
 from ..core.config import get_settings
 from ..core.db import get_session
 from ..core.demo_session import (
-    apply_demo_session_scope,
-    demo_session_matches,
+    demo_seeded_or_owned_clause,
+    demo_session_owns,
     get_demo_session_id,
+    require_demo_session_id,
 )
 from ..core.rate_limit import enforce_demo_ai_budget
 from ..llm import call_with_tool, get_registry
@@ -49,6 +50,38 @@ from ..models.conversation import (
 from ..models.topic import Topic
 
 router = APIRouter()
+
+
+async def _require_visible_scope_target(
+    db: AsyncSession,
+    scope: dict[str, Any] | None,
+    ctx: AuthContext,
+    demo_sid: str | None,
+) -> None:
+    """404 unless an episode-scoped chat points at an Event this caller
+    may read: same user, active record, and in demo mode a seeded Event
+    or this visitor's own (ownchart#101). Other scope types are checked
+    where evidence is gathered (llm/conversations.py)."""
+    from ..canonical.episode_intelligence import visible_episode_clauses
+    from ..models.episode import Episode
+
+    if (scope or {}).get("type") != "episode":
+        return
+    try:
+        episode_id = uuid.UUID(str((scope or {}).get("episode_id")))
+    except (TypeError, ValueError):
+        raise HTTPException(status.HTTP_404_NOT_FOUND) from None
+    found = (await db.execute(
+        select(Episode.id)
+        .where(Episode.id == episode_id)
+        .where(*visible_episode_clauses(
+            user_id=ctx.user.id,
+            person_record_id=ctx.active_record_id,
+            demo_session_id=demo_sid,
+        ))
+    )).scalar_one_or_none()
+    if found is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND)
 
 
 # ---------------------------------------------------------------------------
@@ -284,10 +317,18 @@ async def create_conversation_route(
 ) -> ConversationDetail:
     user = ctx.user
     # In demo mode, stamp the per-visitor session id so list / detail
-    # filters can scope this conversation to its creator. No-op outside
-    # demo. See core/demo_session.py for the rationale.
-    scoped = apply_demo_session_scope(body.scope, request)
-    body = body.model_copy(update={"scope": scoped})
+    # filters can scope this conversation to its creator. Without the
+    # cookie the row would carry no stamp and show up for every visitor
+    # wherever a missing stamp reads as "seeded" (Event detail), so the
+    # create is refused (ownchart#101). A client-sent stamp is always
+    # overwritten. No-op outside demo.
+    demo_sid = require_demo_session_id(request)
+    scoped = dict(body.scope or {})
+    scoped.pop("demo_session_id", None)
+    if demo_sid:
+        scoped["demo_session_id"] = demo_sid
+    body = body.model_copy(update={"scope": scoped or None})
+    await _require_visible_scope_target(db, body.scope, ctx, demo_sid)
     # G-1: cap cost-bearing AI on the shared public demo. Only a
     # first-message create reaches an LLM (the EI planner or the chat
     # reply); an empty-shell create is free and isn't charged. No-op
@@ -299,7 +340,6 @@ async def create_conversation_route(
     # is the default for /ask). Existing dossier / source / episode-
     # scoped flows are untouched.
     scope_type = (body.scope or {}).get("type", "whole_record")
-    demo_sid = get_demo_session_id(request) if get_settings().demo_mode else None
     should_route_to_ei = False
     if (
         body.first_message
@@ -484,9 +524,9 @@ async def get_conversation_route(
         or conv.person_record_id != ctx.active_record_id
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND)
-    if not demo_session_matches(conv.scope, request):
-        # Demo mode: another visitor's conversation. 404 — never
-        # disclose that the row exists.
+    if not demo_session_owns(conv.scope, request):
+        # Demo mode: another visitor's conversation, or one with no
+        # stamp. 404 — never disclose that the row exists.
         raise HTTPException(status.HTTP_404_NOT_FOUND)
     msg_rows = list((await db.execute(
         select(ConversationMessage)
@@ -531,8 +571,14 @@ async def post_message_route(
         or conv.person_record_id != ctx.active_record_id
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND)
-    if not demo_session_matches(conv.scope, request):
+    if not demo_session_owns(conv.scope, request):
         raise HTTPException(status.HTTP_404_NOT_FOUND)
+    # Re-check the scope target on every turn: the row may predate the
+    # create-time check, or the Event may have been deleted since.
+    await _require_visible_scope_target(
+        db, conv.scope, ctx,
+        get_demo_session_id(request) if get_settings().demo_mode else None,
+    )
     if not (body.content or "").strip():
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="empty message")
     # G-1: each chat continuation is a billed LLM call — bound it on the
@@ -563,7 +609,7 @@ async def patch_conversation_route(
         or conv.person_record_id != ctx.active_record_id
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND)
-    if not demo_session_matches(conv.scope, request):
+    if not demo_session_owns(conv.scope, request):
         raise HTTPException(status.HTTP_404_NOT_FOUND)
     if body.title is not None:
         conv.title = body.title
@@ -590,7 +636,7 @@ async def delete_conversation_route(
         or conv.person_record_id != ctx.active_record_id
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND)
-    if not demo_session_matches(conv.scope, request):
+    if not demo_session_owns(conv.scope, request):
         raise HTTPException(status.HTTP_404_NOT_FOUND)
     # Soft-delete = archive. Hard delete is a future admin action.
     conv.archived = True
@@ -630,7 +676,7 @@ async def list_conversation_candidates(
         or conv.person_record_id != ctx.active_record_id
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND)
-    if not demo_session_matches(conv.scope, request):
+    if not demo_session_owns(conv.scope, request):
         raise HTTPException(status.HTTP_404_NOT_FOUND)
     # Find the most recent job whose model_run_id matches any assistant
     # message in this conversation, then list its candidates.
@@ -736,7 +782,7 @@ async def suggest_topic_route(
         or conv.person_record_id != ctx.active_record_id
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND)
-    if not demo_session_matches(conv.scope, request):
+    if not demo_session_owns(conv.scope, request):
         raise HTTPException(status.HTTP_404_NOT_FOUND)
 
     msgs = list((await db.execute(
@@ -754,17 +800,25 @@ async def suggest_topic_route(
             status.HTTP_400_BAD_REQUEST,
             detail="Conversation has no user question + assistant answer yet",
         )
+    # G-1: a billed LLM call like any chat turn. No-op outside demo mode.
+    await enforce_demo_ai_budget(request)
 
     # M02 perimeter: only the active record's topics. Topic names
     # repeat across records ("Pregnancy" on multiple records); we
     # must not leak the parent's topic list into the caregiver's
     # save-as-dossier modal.
+    # Demo: seeded topics plus this visitor's own, never another
+    # visitor's dossier names.
+    topics_stmt = (
+        select(Topic)
+        .where(Topic.person_record_id == ctx.active_record_id)
+        .order_by(Topic.name)
+    )
+    demo_topics = demo_seeded_or_owned_clause(request, table="topics", json_col="scope")
+    if demo_topics is not None:
+        topics_stmt = topics_stmt.where(demo_topics)
     existing_topics = [
-        t.name for t in (await db.execute(
-            select(Topic)
-            .where(Topic.person_record_id == ctx.active_record_id)
-            .order_by(Topic.name)
-        )).scalars().all()
+        t.name for t in (await db.execute(topics_stmt)).scalars().all()
     ]
     existing_block = (
         "\n".join(f"  - {n}" for n in existing_topics) if existing_topics
@@ -833,7 +887,7 @@ async def save_as_topic_route(
         or conv.person_record_id != ctx.active_record_id
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND)
-    if not demo_session_matches(conv.scope, request):
+    if not demo_session_owns(conv.scope, request):
         raise HTTPException(status.HTTP_404_NOT_FOUND)
 
     name = body.name.strip()
@@ -841,16 +895,38 @@ async def save_as_topic_route(
     aliases = [a.strip() for a in body.aliases if a and a.strip()]
     description = body.description.strip() if body.description else None
 
-    # M02 perimeter: per-record slug collision check.
-    existing = (await db.execute(
-        select(Topic)
-        .where(Topic.person_record_id == ctx.active_record_id)
-        .where(Topic.slug == slug)
-    )).scalar_one_or_none()
+    # The conversation keeps its visitor stamp through the re-scope;
+    # dropping it made the thread readable by every demo visitor.
+    keep: dict[str, Any] = {}
+    if get_settings().demo_mode and isinstance(
+        (conv.scope or {}).get("demo_session_id"), str,
+    ):
+        keep["demo_session_id"] = conv.scope["demo_session_id"]
+
+    async def _topic_with_slug(s: str) -> Topic | None:
+        # M02 perimeter: per-record slug collision check.
+        return (await db.execute(
+            select(Topic)
+            .where(Topic.person_record_id == ctx.active_record_id)
+            .where(Topic.slug == s)
+        )).scalar_one_or_none()
+
+    existing = await _topic_with_slug(slug)
+    if existing is not None and not demo_session_owns(existing.scope, request):
+        # Demo: the slug is seeded or another visitor's. Attaching there
+        # would list this chat's title on a dossier other visitors open
+        # (topics.py lists a topic's conversations by slug), or hand this
+        # visitor someone else's dossier. Give the visitor's own topic its
+        # own slug instead. Outside demo mode every topic is "owned".
+        sid = get_demo_session_id(request) or ""
+        slug = f"{slug}-{sid[:8]}"
+        existing = await _topic_with_slug(slug)
+        if existing is not None and not demo_session_owns(existing.scope, request):
+            raise HTTPException(status.HTTP_409_CONFLICT, detail="Choose another name.")
     if existing is not None:
         # Don't overwrite the existing topic — attach the conversation
         # to it and return conflict=true so the UI can confirm.
-        conv.scope = {"type": "topic", "topic_slug": existing.slug}
+        conv.scope = {"type": "topic", "topic_slug": existing.slug, **keep}
         conv.kind = "dossier_followup"
         await db.commit()
         return SaveAsTopicResponse(
@@ -872,12 +948,12 @@ async def save_as_topic_route(
         # visitor creates isn't visible to other visitors of the shared
         # demo account (topics list / stats / fact-context / Home). NULL
         # outside demo mode — non-demo Topics are unchanged.
-        scope=apply_demo_session_scope(None, request) or None,
+        scope=dict(keep) or None,
     )
     db.add(topic)
     await db.flush()
 
-    conv.scope = {"type": "topic", "topic_slug": topic.slug}
+    conv.scope = {"type": "topic", "topic_slug": topic.slug, **keep}
     conv.kind = "dossier_followup"  # match existing topic-conversation pattern
     await db.commit()
     await db.refresh(topic)

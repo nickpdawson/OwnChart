@@ -27,9 +27,9 @@ cookie if the first session expired (24h).
 from __future__ import annotations
 
 import uuid
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
-from fastapi import Request, Response
+from fastapi import HTTPException, Request, Response, status
 from sqlalchemy import text
 from sqlalchemy.sql.elements import TextClause
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -105,6 +105,45 @@ def demo_session_matches(scope: dict | None, request: Request) -> bool:
         # Seeded resource — visible to every visitor.
         return True
     return sid_on_row == get_demo_session_id(request)
+
+
+# Shown when a demo write arrives without the visitor cookie. Same text
+# as routes/episodes.py.
+DEMO_NO_SESSION_DETAIL = (
+    "Your demo session cookie is missing. Reload the page and try again."
+)
+
+
+def require_demo_session_id(request: Request) -> str | None:
+    """Visitor id for a row a demo visitor creates.
+
+    None outside demo mode. In demo mode a request without the cookie
+    gets 403: an unstamped row would match no visitor's filter, and the
+    readers that treat a missing stamp as "seeded" would show it to
+    every visitor (ownchart#101).
+    """
+    if not get_settings().demo_mode:
+        return None
+    sid = get_demo_session_id(request)
+    if not sid:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail=DEMO_NO_SESSION_DETAIL)
+    return sid
+
+
+def demo_session_owns(scope: dict[str, Any] | None, request: Request) -> bool:
+    """True when this request's visitor created the row.
+
+    Stricter than :func:`demo_session_matches`: a row without a stamp
+    belongs to nobody, so in demo mode it is hidden instead of shared.
+    Conversations use this; nothing seeds conversations, so every
+    legitimate one carries its creator's stamp. Always True outside
+    demo mode.
+    """
+    if not get_settings().demo_mode:
+        return True
+    sid = get_demo_session_id(request)
+    row_sid = (scope or {}).get("demo_session_id")
+    return bool(sid) and isinstance(row_sid, str) and row_sid == sid
 
 
 def _seeded_or_owned_text(

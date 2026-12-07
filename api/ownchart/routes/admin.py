@@ -142,10 +142,11 @@ async def _reload_after_lock(
                 "message": "This is an instance-administrator surface.",
             },
         )
-    # FOR NO KEY UPDATE: a non-admin's account deletion does not take the
-    # advisory lock, so it can be in flight right now. The row lock waits for
-    # it; once it commits the row is gone and this returns None (clean 404)
-    # instead of a later UPDATE matching zero rows (StaleDataError, 500). The
+    # FOR NO KEY UPDATE: every account deletion takes the advisory lock
+    # (routes/account.py delete_account, ownchart#95), so one that got there
+    # first has committed by now and this returns None (clean 404). The row
+    # lock is the second guard against any writer that skips the advisory
+    # lock: a later UPDATE never matches zero rows (StaleDataError, 500). The
     # NO KEY variant does not block other transactions inserting rows that
     # reference this user.
     target = await db.get(
