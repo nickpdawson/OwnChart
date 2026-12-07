@@ -153,6 +153,14 @@ class _Result:
         return row if self._entity else row[0]
 
 
+class _Savepoint:
+    async def __aenter__(self) -> _Savepoint:
+        return self
+
+    async def __aexit__(self, *exc: Any) -> bool:
+        return False
+
+
 class FakeDB:
     def __init__(self) -> None:
         self.rows: dict[type, dict[uuid.UUID, Any]] = {}
@@ -183,6 +191,9 @@ class FakeDB:
 
     async def rollback(self) -> None:
         return None
+
+    def begin_nested(self) -> _Savepoint:
+        return _Savepoint()
 
     async def refresh(self, obj: Any) -> None:
         return None

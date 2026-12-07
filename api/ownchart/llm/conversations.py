@@ -234,7 +234,7 @@ async def _gather_evidence(
 
     elif kind == "topic":
         slug = scope.get("topic_slug")
-        if slug:
+        if isinstance(slug, str) and slug:
             topic_stmt = select(Topic).where(Topic.slug == slug)
             if person_record_id is not None:
                 topic_stmt = topic_stmt.where(
