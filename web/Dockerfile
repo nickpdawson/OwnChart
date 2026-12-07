@@ -18,8 +18,14 @@ RUN npm run build
 FROM node:22-bookworm-slim AS runtime
 WORKDIR /app
 
+# Next's standalone server.js listens on $HOSTNAME:$PORT. Docker sets
+# HOSTNAME to the container id unless the image sets it, and that name
+# resolves only to the container's network IP, so the HEALTHCHECK's
+# localhost fetch below would never connect. Bind all interfaces here so
+# the image is healthy with or without compose.
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
+    HOSTNAME=0.0.0.0 \
     PORT=3000
 
 # The runtime runs `node server.js` only. The base image bundles npm,
