@@ -2,7 +2,16 @@
 
 import { useEffect, useRef, useState } from "react";
 import { errorDetail } from "@/lib/errors";
+import {
+  briefFlaggedClaims,
+  partitionBrief,
+  readAudit,
+  summarizeAudit,
+  type CitationAudit,
+  type Claim,
+} from "@/lib/claimSupport";
 import { AiConsentNotice } from "../../AiConsentNotice";
+import { AuditNotice, NotSupportedQualifier } from "../../ClaimSupportNotice";
 import { BriefThread } from "./BriefThread";
 
 type Brief = {
@@ -13,12 +22,35 @@ type Brief = {
   generated_at: string | null;
   error: string | null;
   narrative: string | null;
-  well_supported: { statement: string; fact_ids: string[] }[];
-  uncertain: { statement: string; why_uncertain?: string; fact_ids?: string[] }[];
+  // Rows carry `support` / `ungrounded` / `unsupported` since ownchart#22;
+  // older saved briefs may have none of them.
+  well_supported: Claim[];
+  uncertain: Claim[];
   suggested_questions: string[];
   citations: { fact_id: string; note?: string }[];
   safety_response: string | null;
+  // Absent on responses from an API older than ownchart#22.
+  claims?: Claim[];
+  citation_audit?: CitationAudit | null;
 };
+
+function FactLinks({ ids }: { ids?: string[] }) {
+  if (!ids || ids.length === 0) return null;
+  return (
+    <span className="ml-2 text-xs">
+      {ids.map((fid, j) => (
+        <a
+          key={fid + j}
+          href={`#fact-${fid}`}
+          title="Jump to this fact below"
+          className="mr-1 inline-block rounded border border-muted/20 px-1 py-0.5 font-mono text-muted hover:border-accent/40 hover:text-ink"
+        >
+          {fid.slice(0, 8)}…
+        </a>
+      ))}
+    </span>
+  );
+}
 
 type Blocked = "demo" | "viewer" | "ai_off" | "unknown" | null;
 
@@ -144,6 +176,11 @@ export function ExecBriefPanel({
     }
   }
 
+  const parts = partitionBrief(brief ?? {});
+  // Count what the panel marks, so the notice and the marked rows agree
+  // even on briefs saved before the API sent `claims`.
+  const notice = summarizeAudit(readAudit(brief?.citation_audit), briefFlaggedClaims(parts));
+
   return (
     <section className="mt-8 rounded-xl border border-muted/15 bg-surface p-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -225,54 +262,50 @@ export function ExecBriefPanel({
               <p className="whitespace-pre-line text-base leading-relaxed">{brief.narrative}</p>
             </div>
           )}
-          {brief.well_supported.length > 0 && (
+          {notice.needsNotice && <AuditNotice summary={notice} />}
+          {parts.wellSupported.length > 0 && (
             <div>
               <p className="text-sm font-semibold uppercase tracking-widest text-muted">Well supported</p>
               <ul className="mt-2 space-y-1.5 text-sm">
-                {brief.well_supported.map((w, i) => (
+                {parts.wellSupported.map((w, i) => (
                   <li key={i}>
                     <span>{w.statement}</span>
-                    {w.fact_ids?.length > 0 && (
-                      <span className="ml-2 text-xs">
-                        {w.fact_ids.map((fid, j) => (
-                          <a
-                            key={fid + j}
-                            href={`#fact-${fid}`}
-                            title="Jump to this fact below"
-                            className="mr-1 inline-block rounded border border-muted/20 px-1 py-0.5 font-mono text-muted hover:border-accent/40 hover:text-ink"
-                          >
-                            {fid.slice(0, 8)}…
-                          </a>
-                        ))}
-                      </span>
-                    )}
+                    <FactLinks ids={w.fact_ids} />
                   </li>
                 ))}
               </ul>
             </div>
           )}
-          {brief.uncertain.length > 0 && (
+          {parts.notSupported.length > 0 && (
+            <div>
+              <p className="text-sm font-semibold uppercase tracking-widest text-caution">
+                Not supported by cited evidence
+              </p>
+              <p className="mt-1 text-xs text-muted">
+                The brief listed these as well supported, but no record it
+                cited backs them.
+              </p>
+              <ul className="mt-2 space-y-2 border-l-2 border-caution/60 pl-3 text-sm">
+                {parts.notSupported.map(({ row, flag }, i) => (
+                  <li key={i}>
+                    <span>{row.statement}</span>
+                    <FactLinks ids={row.fact_ids} />
+                    {flag && <NotSupportedQualifier flag={flag} />}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {parts.uncertain.length > 0 && (
             <div>
               <p className="text-sm font-semibold uppercase tracking-widest text-muted">Uncertain</p>
               <ul className="mt-2 space-y-1.5 text-sm">
-                {brief.uncertain.map((u, i) => (
+                {parts.uncertain.map(({ row: u, flag }, i) => (
                   <li key={i}>
                     <span>{u.statement}</span>
                     {u.why_uncertain && <span className="ml-1 text-muted">— {u.why_uncertain}</span>}
-                    {u.fact_ids && u.fact_ids.length > 0 && (
-                      <span className="ml-2 text-xs">
-                        {u.fact_ids.map((fid, j) => (
-                          <a
-                            key={fid + j}
-                            href={`#fact-${fid}`}
-                            title="Jump to this fact below"
-                            className="mr-1 inline-block rounded border border-muted/20 px-1 py-0.5 font-mono text-muted hover:border-accent/40 hover:text-ink"
-                          >
-                            {fid.slice(0, 8)}…
-                          </a>
-                        ))}
-                      </span>
-                    )}
+                    <FactLinks ids={u.fact_ids} />
+                    {flag && <NotSupportedQualifier flag={flag} />}
                   </li>
                 ))}
               </ul>
