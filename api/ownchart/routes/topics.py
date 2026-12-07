@@ -6,9 +6,10 @@ import hashlib
 import re
 import uuid
 from datetime import datetime
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -161,11 +162,67 @@ class ExecBriefResponse(BaseModel):
     suggested_questions: list[str]
     citations: list[dict]
     safety_response: str | None
+    # ownchart#22: `well_supported` + `uncertain` as one claim list, each
+    # tagged with its `section`, plus claim counts. Derived on read, so
+    # briefs written before dossier_brief@4 get `support`/`ungrounded`
+    # flags too. Their ids are not rechecked against evidence: rows
+    # written before the 2026-11-10 audit fix may hold unchecked ids.
+    claims: list[dict[str, Any]] = Field(default_factory=list)
+    citation_audit: dict[str, Any] | None = None
+
+
+# A topic brief reads one topic's facts, never the whole imported record.
+BRIEF_COMPLETENESS = "narrowed_scope"
+
+
+def _brief_claims(brief: TopicBrief) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    from ..llm.citations import (
+        SUPPORT_DIRECT,
+        SUPPORT_INFERRED,
+        ClaimAudit,
+        citation_audit,
+        validate_statements,
+    )
+    out: list[dict[str, Any]] = []
+    audit = ClaimAudit()
+    for section, rows, default in (
+        ("well_supported", brief.well_supported or [], SUPPORT_DIRECT),
+        ("uncertain", brief.uncertain or [], SUPPORT_INFERRED),
+    ):
+        # Stored ids were checked when the brief was written; recheck
+        # only the flags, against the ids the rows already carry.
+        present = {
+            u for r in rows if isinstance(r, dict)
+            for u in (_as_uuid(x) for x in (r.get("fact_ids") or []))
+            if u is not None
+        }
+        # Replay what the model claimed so a downgraded absence keeps its
+        # conflict flag on every read.
+        replay = [
+            {**r, "support": r.get("support_claimed") or r.get("support")}
+            if isinstance(r, dict) else r
+            for r in rows
+        ]
+        checked, a = validate_statements(
+            replay, fact_ids=present, default_support=default,
+            completeness=BRIEF_COMPLETENESS,
+        )
+        out.extend({**c, "section": section} for c in checked)
+        audit = audit.merge(a)
+    return out, citation_audit(None, audit)
+
+
+def _as_uuid(value: object) -> uuid.UUID | None:
+    try:
+        return uuid.UUID(str(value))
+    except (TypeError, ValueError):
+        return None
 
 
 def _brief_response(topic_slug: str, brief: TopicBrief | None) -> ExecBriefResponse | None:
     if brief is None:
         return None
+    claims, audit = _brief_claims(brief)
     return ExecBriefResponse(
         topic_slug=topic_slug,
         brief_id=str(brief.id),
@@ -179,6 +236,8 @@ def _brief_response(topic_slug: str, brief: TopicBrief | None) -> ExecBriefRespo
         suggested_questions=list(brief.suggested_questions or []),
         citations=list(brief.citations or []),
         safety_response=brief.safety_response,
+        claims=claims,
+        citation_audit={**audit, "accepted": len(brief.citations or [])},
     )
 
 
@@ -794,18 +853,45 @@ async def generate_exec_brief(
     # ids from elsewhere (another record, hallucinated) are stripped;
     # statements left without support are flagged `unsupported` for the
     # UI to qualify.
-    from ..llm.citations import filter_fact_ids, filter_statements
+    # ownchart#22: `well_supported` / `uncertain` are the brief's claims.
+    # Each keeps a `support` value; a `direct` claim left with no fact_ids
+    # is flagged `ungrounded`, and a brief never searched the whole
+    # record, so "not in your imported records" is downgraded.
+    from ..llm.citations import (
+        SUPPORT_DIRECT,
+        SUPPORT_INFERRED,
+        fact_citations_from_claims,
+        filter_fact_ids,
+        validate_statements,
+    )
     allowed_ids = {f.id for f in facts}
-    well_supported, d1 = filter_statements(out.get("well_supported") or [], allowed_ids)
-    uncertain, d2 = filter_statements(out.get("uncertain") or [], allowed_ids)
+    well_supported, a1 = validate_statements(
+        out.get("well_supported") or [], fact_ids=allowed_ids,
+        default_support=SUPPORT_DIRECT, completeness=BRIEF_COMPLETENESS,
+    )
+    uncertain, a2 = validate_statements(
+        out.get("uncertain") or [], fact_ids=allowed_ids,
+        default_support=SUPPORT_INFERRED, completeness=BRIEF_COMPLETENESS,
+    )
+    claim_audit = a1.merge(a2)
     raw_citations = [c for c in (out.get("citations") or []) if isinstance(c, dict)]
     kept_ids, d3 = filter_fact_ids([c.get("fact_id") for c in raw_citations], allowed_ids)
     kept_set = set(kept_ids)
-    brief_citations = [c for c in raw_citations if str(c.get("fact_id")) in kept_set]
-    if d1 or d2 or d3:
+    brief_citations = []
+    for c in raw_citations:
+        fid = _as_uuid(c.get("fact_id"))
+        if fid is not None and str(fid) in kept_set:
+            kept_set.discard(str(fid))
+            brief_citations.append({**c, "fact_id": str(fid)})
+    brief_citations = fact_citations_from_claims(
+        brief_citations, well_supported + uncertain,
+    )
+    if d3 or claim_audit.claim_ids_stripped or claim_audit.claims_ungrounded:
         log.warning(
             "brief_citations_dropped", topic=topic.slug,
-            dropped_statement_ids=d1 + d2, dropped_citations=d3,
+            dropped_statement_ids=claim_audit.claim_ids_stripped,
+            dropped_citations=d3,
+            claims_ungrounded=claim_audit.claims_ungrounded,
         )
 
     brief = TopicBrief(
@@ -825,7 +911,16 @@ async def generate_exec_brief(
     await db.commit()
     await db.refresh(brief)
 
-    return _brief_response(topic.slug, brief)  # type: ignore[return-value]
+    resp = _brief_response(topic.slug, brief)
+    if resp is None:  # unreachable: brief was just written
+        raise HTTPException(status_code=500, detail="brief not persisted")
+    if resp.citation_audit is not None:
+        # The stored rows already lost their stripped ids; report how
+        # many on the response that produced them.
+        resp.citation_audit["dropped"] = d3
+        resp.citation_audit["claim_ids_stripped"] = claim_audit.claim_ids_stripped
+        resp.citation_audit["stripped_ids_count"] = d3 + claim_audit.claim_ids_stripped
+    return resp
 
 
 # ---------------------------------------------------------------------------
