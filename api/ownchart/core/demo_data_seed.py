@@ -21,14 +21,10 @@ local file → DB.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-
-from datetime import timedelta
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,6 +37,7 @@ from ..models.extracted_fact import ExtractedFact
 from ..models.source_document import SourceDocument
 from ..models.user import User
 from .config import get_settings
+from .demo_calendar_seed import _ensure_demo_record
 from .logger import get_logger
 
 log = get_logger("ownchart.core.demo_data_seed")
@@ -79,7 +76,7 @@ async def purge_stale_demo_state_if_needed(
     if demo_user is None:
         return {"conversations": 0, "episodes": 0}
 
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
+    cutoff = datetime.now(UTC) - timedelta(hours=max_age_hours)
 
     # Conversations: every demo-mode conversation is a visitor chat
     # (there's no seeded conversation in the demo bundle). Delete
@@ -136,6 +133,14 @@ async def seed_demo_data_if_needed(db: AsyncSession) -> int:
         log.info("demo_data_seed_skip_no_bundle", path=str(path))
         return 0
 
+    # person_record_id is NOT NULL on source_documents, evidence_anchors
+    # and extracted_facts (migration 0031). On a fresh DB the demo user
+    # has no record yet, so create it here; the calendar seed reuses it.
+    record_id = await _ensure_demo_record(db, demo_user)
+    if record_id is None:
+        log.warning("demo_data_seed_skip_no_record")
+        return 0
+
     try:
         bundle_bytes = path.read_bytes()
         bundle = json.loads(bundle_bytes.decode("utf-8"))
@@ -151,12 +156,13 @@ async def seed_demo_data_if_needed(db: AsyncSession) -> int:
     blob = await storage.write_blob(_stream(), suffix=".json")
     src = SourceDocument(
         owner_user_id=demo_user.id,
+        person_record_id=record_id,
         source_type="fhir_bundle",
         original_filename=path.name,
         storage_uri=blob.storage_uri,
         hash=f"sha256:{blob.sha256}",
         mime_type="application/fhir+json",
-        acquired_at=datetime.now(timezone.utc),
+        acquired_at=datetime.now(UTC),
         source_system="demo:synthetic",
         source_label="Synthetic patient bundle (demo)",
         raw_metadata={
@@ -197,8 +203,12 @@ async def _extract_facts_from_bundle(
 ) -> int:
     """Reshape Bundle.entry[] → {resourceType: [resources]} (the same
     `snap.fhir` shape the live SMART-on-FHIR fetcher produces), then
-    walk the connector's existing extraction loop. Returns the
-    number of ExtractedFact rows created.
+    walk the same per-resource steps as `routes.connectors.sync_connection`.
+    Returns the number of ExtractedFact rows created.
+
+    Keep this loop in step with the live sync: same date resolution
+    (date, precision, provenance), same Condition lifecycle handling,
+    and every anchor and fact stamped with the source's record.
     """
     snap_fhir: dict[str, list[dict]] = {}
     for entry in bundle.get("entry", []) or []:
@@ -221,38 +231,54 @@ async def _extract_facts_from_bundle(
     from ..routes.connectors import (
         _FHIR_TO_CLAIM,
         _build_encounter_date_index,
+        _classify_condition_lifecycle,
         _date_for_with_fallback,
         _label_for,
     )
 
+    record_id = src.person_record_id
+
     encounter_dates = _build_encounter_date_index(snap_fhir)
     fact_count = 0
+    skipped_refuted = 0
     for rt, resources in snap_fhir.items():
         fact_type = _FHIR_TO_CLAIM.get(rt)
         if not fact_type:
             continue
         for res in resources:
+            historical_status: str | None = None
+            if rt == "Condition":
+                historical_status, should_skip = _classify_condition_lifecycle(res)
+                if should_skip:
+                    skipped_refuted += 1
+                    continue
             anchor = EvidenceAnchor(
                 source_document_id=src.id,
+                person_record_id=record_id,
                 anchor_type="fhir_resource",
                 section_path=f"{rt}/{res.get('id', '?')}",
                 text_excerpt=None,
             )
             db.add(anchor)
             await db.flush()
-            ds, dp = _date_for_with_fallback(res, encounter_dates)
+            ds, dp, prov = _date_for_with_fallback(res, encounter_dates)
             label = _label_for(res)
             db.add(ExtractedFact(
                 fact_type=fact_type,
+                person_record_id=record_id,
                 label=label,
                 description=None,
                 date_start=ds,
                 date_end=None,
                 date_precision=dp,
+                date_provenance=prov,
+                historical_status=historical_status,
                 confidence=85,
                 review_state=review_state_for_fhir(label),
                 evidence_anchor_ids=[anchor.id],
                 extraction_method="fhir_resource",
             ))
             fact_count += 1
+    if skipped_refuted:
+        log.info("fhir_refuted_facts_skipped", count=skipped_refuted, source_id=str(src.id))
     return fact_count
