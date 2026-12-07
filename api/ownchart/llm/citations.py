@@ -419,3 +419,76 @@ def citation_audit(
         "stripped_ids_count": base["dropped"] + claims.claim_ids_stripped,
         "citations_added_from_claims": added_from_claims,
     }
+
+
+# ---------------------------------------------------------------------------
+# Overall claim label (ownchart#107)
+#
+# A SensemakingCandidate carries one docs/08 claim label for the whole
+# answer. Event Intelligence used to stamp `source_backed` on every
+# candidate, so an answer with ungrounded claims or fabricated ids still
+# read as source-backed. The label is now derived from the checked claims
+# and audit counts, never from what the model says about itself.
+
+LABEL_SOURCE_BACKED = "source_backed"
+LABEL_INFERRED = "inferred"
+LABEL_UNKNOWN = "unknown"
+
+
+def derive_claim_label(
+    claims: list[dict[str, Any]],
+    claim_audit: ClaimAudit,
+    flat_audit: CitationAudit | None,
+    *,
+    cited: int,
+) -> str:
+    """Pick `source_backed`, `inferred` or `unknown` for a checked answer.
+
+    `claims` and `claim_audit` come from `validate_claims` (with any later
+    section-id stripping already added to `claim_ids_stripped`);
+    `flat_audit` from `filter_citations`; `cited` is the number of
+    citations left after checking.
+
+    - Any ungrounded claim, or any id that named evidence the model was
+      not shown (stripped from a claim or section, or dropped from the
+      flat list as `not_in_evidence`): `unknown`. Part of the answer
+      asserts support that is not there.
+    - With claims: `source_backed` only when every claim that is not an
+      absence claim is `direct` and kept its ids (at least one). An
+      inference beside a cited fact makes the answer `inferred`, so the
+      overall badge never vouches for the interpretation. Absence claims
+      only: `unknown`.
+    - `claims` sent but none usable (not a list, or every entry
+      malformed): `unknown`; flat citations do not stand in for them.
+    - Without claims (older prompts, or no claim about the record):
+      `source_backed` when at least one citation survived, else `unknown`.
+    """
+    not_in_evidence = 0
+    if flat_audit is not None:
+        not_in_evidence = sum(
+            n for reason, n in flat_audit.reasons.items()
+            if reason.startswith("not_in_evidence:")
+        )
+    if (
+        claim_audit.claims_ungrounded
+        or claim_audit.claim_ids_stripped
+        or not_in_evidence
+        or any(c.get("ungrounded") for c in claims)
+    ):
+        return LABEL_UNKNOWN
+    if claims:
+        asserted = [
+            c for c in claims
+            if c.get("support") not in (SUPPORT_ABSENT_RETRIEVED, SUPPORT_ABSENT_IMPORTED)
+        ]
+        if not asserted:
+            return LABEL_UNKNOWN
+        if all(
+            c.get("support") == SUPPORT_DIRECT and (c.get("fact_ids") or c.get("source_ids"))
+            for c in asserted
+        ):
+            return LABEL_SOURCE_BACKED
+        return LABEL_INFERRED
+    if claim_audit.claims_malformed:
+        return LABEL_UNKNOWN
+    return LABEL_SOURCE_BACKED if cited > 0 else LABEL_UNKNOWN
