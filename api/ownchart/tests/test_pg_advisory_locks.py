@@ -1,4 +1,5 @@
-"""Live-Postgres races for the first-owner bootstrap and last-admin locks (ownchart#86).
+"""Live-Postgres races for the first-owner bootstrap and last-admin locks (ownchart#86)
+and the per-user monthly AI budget reservation (ownchart#31).
 
 ``test_setup_token_bootstrap.py`` and ``test_admin_invariant_locking.py`` only
 check that the advisory-lock SQL is issued. These tests race real requests
@@ -37,7 +38,7 @@ import secrets
 import uuid
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -61,7 +62,14 @@ from ownchart.core.app_config import AppConfig, AuthConfig
 from ownchart.core.config import get_settings
 from ownchart.core.db import get_session
 from ownchart.core.security import hash_password, sign_session
+from ownchart.llm import anthropic_client as llm_client
+from ownchart.llm import budget
+from ownchart.llm.budget import MonthlyBudgetExceeded
+from ownchart.llm.prompts import Prompt
+from ownchart.llm.providers import LlmRequest, LlmResponse
+from ownchart.models.model_run import ModelRun
 from ownchart.models.user import User
+from ownchart.models.user_setting import UserSetting
 from ownchart.routes import account as account_routes
 from ownchart.routes import admin as admin_routes
 from ownchart.routes import auth as auth_routes
@@ -1011,6 +1019,379 @@ async def test_harness_detects_a_member_delete_without_the_lock(
     assert [granted.status_code, revoked.status_code, deleted.status_code] == [200, 200, 204]
     assert await _count(scratch, User.id == bystander) == 1
     assert await _active_admins(scratch) == 0
+
+
+# ---------------------------------------------------------------------------
+# Monthly AI budget (ownchart#31, audit D5)
+#
+# Each racer is a full ``call_with_tool`` on its own session and connection,
+# against a fake billed provider. The gate holds the user's budget lock (the
+# two-int4 form, so pg_locks shows objsubid = 2) until every racer is queued
+# on it; after that only the lock orders the checks.
+
+BUDGET_MODEL = "claude-haiku-4-5"  # $0.80 in / $4.00 out per MTok
+BUDGET_MAX_TOKENS = 10_000  # reservation ~= $0.04, almost all of it output
+RESERVATION_USD = 0.04
+# What the fake provider reports: 1000 in + 500 out = $0.0028.
+ACTUAL_USAGE = {"input_tokens": 1000, "output_tokens": 500}
+ACTUAL_USD = 0.0028
+
+
+class BudgetGate:
+    """Holds one user's budget lock on its own connection."""
+
+    def __init__(self, engine: AsyncEngine, user_id: uuid.UUID) -> None:
+        self._engine = engine
+        self._uid = str(user_id)
+        self._conn: AsyncConnection | None = None
+        self._objid = 0
+
+    async def __aenter__(self) -> BudgetGate:
+        self._conn = await self._engine.connect()
+        await self._conn.execute(
+            text("SELECT pg_advisory_xact_lock(:ns, hashtext(:uid))"),
+            {"ns": budget.BUDGET_LOCK_NAMESPACE, "uid": self._uid},
+        )
+        h = (
+            await self._conn.execute(text("SELECT hashtext(:uid)"), {"uid": self._uid})
+        ).scalar_one()
+        self._objid = int(h) & 0xFFFFFFFF
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        if self._conn is not None:
+            await self._conn.rollback()
+            await self._conn.close()
+            self._conn = None
+
+    async def wait_for(self, count: int, tasks: list[asyncio.Task[Any]]) -> None:
+        assert self._conn is not None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + WAIT_SECONDS
+        while True:
+            rows = await self._conn.execute(
+                text(
+                    "SELECT pid FROM pg_locks WHERE locktype = 'advisory' "
+                    "AND database = (SELECT oid FROM pg_database "
+                    "WHERE datname = current_database()) "
+                    "AND classid = :ns AND objid = :obj AND objsubid = 2 AND NOT granted"
+                ),
+                {"ns": budget.BUDGET_LOCK_NAMESPACE, "obj": self._objid},
+            )
+            if len({int(r[0]) for r in rows}) >= count:
+                return
+            finished = [t for t in tasks if t.done()]
+            if finished:
+                pytest.fail(f"a call finished before reaching the budget lock: "
+                            f"{[t.exception() for t in finished]}")
+            if loop.time() > deadline:
+                pytest.fail(f"fewer than {count} calls reached the budget lock")
+            await asyncio.sleep(0.02)
+
+    async def release(self) -> None:
+        assert self._conn is not None
+        await self._conn.commit()
+
+
+class FakeBilledProvider:
+    """A billed provider whose calls park until ``answer`` is set."""
+
+    key = "anthropic"
+    label = "Fake"
+
+    def __init__(self, *, fail: bool = False) -> None:
+        self.calls = 0
+        self.entered = asyncio.Event()
+        self.answer = asyncio.Event()
+        self.fail = fail
+
+    def is_configured(self) -> bool:
+        return True
+
+    async def call(self, request: LlmRequest) -> LlmResponse:
+        self.calls += 1
+        self.entered.set()
+        await asyncio.wait_for(self.answer.wait(), WAIT_SECONDS)
+        if self.fail:
+            raise RuntimeError("provider overloaded")
+        return LlmResponse(
+            raw_text="ok", tool_input=None, stop_reason="end_turn",
+            usage=dict(ACTUAL_USAGE), provider=self.key, model=request.model,
+        )
+
+
+BUDGET_PROMPT = Prompt(
+    id="budget_race", version=1, model=BUDGET_MODEL, purpose="budget_race",
+    system="test", user_template="hello",
+)
+
+
+async def _allow_egress(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+@pytest.fixture
+def billed(monkeypatch: pytest.MonkeyPatch) -> Callable[..., FakeBilledProvider]:
+    """Install a fresh fake provider; consent/membership policy is not under test."""
+    monkeypatch.setattr(llm_client, "authorize_egress", _allow_egress)
+    # Racers queue on the gate for as long as CI takes to start them all;
+    # the production 10 s lock_timeout is not what these tests measure.
+    monkeypatch.setattr(budget, "_LOCK_TIMEOUT", f"{int(WAIT_SECONDS) * 2}s")
+
+    def install(*, fail: bool = False) -> FakeBilledProvider:
+        provider = FakeBilledProvider(fail=fail)
+        monkeypatch.setattr(
+            llm_client, "resolve_provider",
+            lambda pref=None, *, extra_configured=frozenset(): provider,
+        )
+        return provider
+
+    return install
+
+
+async def _budget_user(scratch: Scratch, ceiling_usd: float) -> uuid.UUID:
+    user = User(
+        email=f"budget-{uuid.uuid4().hex[:8]}@example.com",
+        password_hash=hash_password(secrets.token_urlsafe(16)),
+        phi_consent_granted=True,
+    )
+    async with scratch.sessions() as s:
+        s.add(user)
+        await s.flush()
+        s.add(UserSetting(user_id=user.id, key="ai.monthly_spend_ceiling_usd", value=ceiling_usd))
+        await s.commit()
+    return user.id
+
+
+async def _call(scratch: Scratch, user_id: uuid.UUID) -> uuid.UUID:
+    async with scratch.sessions() as s:
+        user = await s.get(User, user_id)
+        assert user is not None
+        result = await llm_client.call_with_tool(
+            s, user, BUDGET_PROMPT, user_vars={}, purpose="budget_race",
+            max_tokens=BUDGET_MAX_TOKENS,
+        )
+        return result.model_run_id
+
+
+async def _runs(scratch: Scratch, user_id: uuid.UUID) -> list[ModelRun]:
+    async with scratch.sessions() as s:
+        return list((await s.execute(
+            select(ModelRun).where(ModelRun.user_id == user_id).order_by(ModelRun.created_at)
+        )).scalars().all())
+
+
+def _state(run: ModelRun) -> str | None:
+    rec = budget.reservation_record(run.usage)
+    return None if rec is None else str(rec.get("state"))
+
+
+async def _race_budget(
+    scratch: Scratch, user_id: uuid.UUID, provider: FakeBilledProvider, racers: int,
+) -> tuple[list[asyncio.Task[uuid.UUID]], list[asyncio.Task[uuid.UUID]]]:
+    """Queue ``racers`` calls on the held budget lock, release it, and wait
+    until the admitted ones sit in the provider and the rest are refused.
+    Returns (admitted, refused); admitted tasks are still in flight."""
+    async with BudgetGate(scratch.engine, user_id) as gate:
+        tasks = [asyncio.create_task(_call(scratch, user_id)) for _ in range(racers)]
+        await gate.wait_for(racers, tasks)
+        await gate.release()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + WAIT_SECONDS
+    while True:
+        done = [t for t in tasks if t.done()]
+        if len(done) + provider.calls == racers:
+            break
+        if loop.time() > deadline:
+            pytest.fail(f"{len(done)} refused + {provider.calls} admitted != {racers}")
+        await asyncio.sleep(0.02)
+    refused = [t for t in tasks if t.done()]
+    for t in refused:
+        exc = t.exception()
+        assert isinstance(exc, MonthlyBudgetExceeded), repr(exc)
+        assert exc.status_code == 402
+    return [t for t in tasks if not t.done()], refused
+
+
+@pytest.mark.parametrize("capacity", [1, 2])
+async def test_concurrent_calls_reserve_no_more_than_the_ceiling_fits(
+    scratch: Scratch, billed: Callable[..., FakeBilledProvider], capacity: int,
+) -> None:
+    # Each call reserves ~$0.04. The ceiling sits half a reservation past
+    # `capacity` of them: that many fit, the next one does not.
+    user_id = await _budget_user(scratch, (capacity - 0.5) * RESERVATION_USD)
+    provider = billed()
+    racers = 6
+
+    admitted, refused = await _race_budget(scratch, user_id, provider, racers)
+
+    assert provider.calls == capacity
+    assert len(admitted) == capacity and len(refused) == racers - capacity
+    # While the admitted calls are in flight: one committed reservation
+    # each, at $0 on the books, nothing written for the refusals.
+    runs = await _runs(scratch, user_id)
+    assert [_state(r) for r in runs] == ["reserved"] * capacity
+    assert all(float(r.estimated_cost_usd or 0) == 0.0 for r in runs)
+    reserved = [budget.reservation_record(r.usage) or {} for r in runs]
+    assert all(float(rec["reserved_usd"]) >= RESERVATION_USD for rec in reserved)
+
+    provider.answer.set()
+    ids = await asyncio.wait_for(asyncio.gather(*admitted), WAIT_SECONDS)
+
+    runs = await _runs(scratch, user_id)
+    assert sorted(r.id for r in runs) == sorted(ids)
+    assert [_state(r) for r in runs] == ["settled"] * capacity
+    assert all(float(r.estimated_cost_usd or 0) == pytest.approx(ACTUAL_USD) for r in runs)
+    assert all(r.error is None and r.output_hash for r in runs)
+
+    # Settled spend (capacity * $0.0028) is well under the ceiling, so the
+    # freed reservations are capacity again: the next call goes through.
+    provider = billed()
+    provider.answer.set()
+    await asyncio.wait_for(_call(scratch, user_id), WAIT_SECONDS)
+    assert provider.calls == 1
+    async with scratch.sessions() as s:
+        spent = await budget.month_to_date_spend_usd(s, user_id)
+    assert spent == pytest.approx((capacity + 1) * ACTUAL_USD)
+
+
+async def test_failed_call_releases_its_reservation(
+    scratch: Scratch, billed: Callable[..., FakeBilledProvider],
+) -> None:
+    user_id = await _budget_user(scratch, 0.5 * RESERVATION_USD)  # room for one
+    provider = billed(fail=True)
+    provider.answer.set()
+    await asyncio.wait_for(_call(scratch, user_id), WAIT_SECONDS)
+
+    (run,) = await _runs(scratch, user_id)
+    assert _state(run) == "settled"  # settled at the real cost of a failure: $0
+    assert float(run.estimated_cost_usd or 0) == 0.0
+    assert run.error is not None and "RuntimeError" in run.error
+
+    provider = billed()
+    provider.answer.set()
+    await asyncio.wait_for(_call(scratch, user_id), WAIT_SECONDS)
+    assert provider.calls == 1
+
+
+async def test_cancelled_call_releases_its_reservation(
+    scratch: Scratch, billed: Callable[..., FakeBilledProvider],
+) -> None:
+    user_id = await _budget_user(scratch, 0.5 * RESERVATION_USD)
+    provider = billed()
+    task = asyncio.create_task(_call(scratch, user_id))
+    await asyncio.wait_for(provider.entered.wait(), WAIT_SECONDS)
+
+    # In flight, the reservation fills the budget.
+    blocked = billed()
+    with pytest.raises(MonthlyBudgetExceeded):
+        await _call(scratch, user_id)
+    assert blocked.calls == 0
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    (run,) = await _runs(scratch, user_id)
+    assert _state(run) == "released"
+    assert float(run.estimated_cost_usd or 0) == 0.0
+    assert run.error == "aborted CancelledError"
+
+    provider = billed()
+    provider.answer.set()
+    await asyncio.wait_for(_call(scratch, user_id), WAIT_SECONDS)
+    assert provider.calls == 1
+
+
+async def test_stale_reservation_expires_instead_of_wedging_the_budget(
+    scratch: Scratch, billed: Callable[..., FakeBilledProvider],
+) -> None:
+    """A process killed mid-call leaves a reservation nobody settles."""
+    user_id = await _budget_user(scratch, 0.5 * RESERVATION_USD)
+    orphan_id = uuid.uuid4()
+    async with scratch.sessions() as s:
+        s.add(ModelRun(
+            id=orphan_id, provider="anthropic", model=BUDGET_MODEL, purpose="budget_race",
+            user_id=user_id, prompt_version="budget_race@1", consent_state=True,
+            estimated_cost_usd=0,
+            usage={budget.RESERVATION_KEY: {"state": "reserved", "reserved_usd": 100.0}},
+            created_at=datetime.now(UTC) - budget.RESERVATION_TTL - timedelta(minutes=1),
+        ))
+        await s.commit()
+
+    provider = billed()
+    provider.answer.set()
+    await asyncio.wait_for(_call(scratch, user_id), WAIT_SECONDS)
+    assert provider.calls == 1
+
+    async with scratch.sessions() as s:
+        orphan = await s.get(ModelRun, orphan_id)
+    assert orphan is not None
+    assert _state(orphan) == "expired"
+    assert orphan.error == budget.EXPIRED_ERROR
+    assert float(orphan.estimated_cost_usd or 0) == 0.0
+
+
+async def test_live_reservation_still_counts(
+    scratch: Scratch, billed: Callable[..., FakeBilledProvider],
+) -> None:
+    """The same row inside the TTL blocks the call: expiry is by age only."""
+    user_id = await _budget_user(scratch, 0.5 * RESERVATION_USD)
+    async with scratch.sessions() as s:
+        s.add(ModelRun(
+            provider="anthropic", model=BUDGET_MODEL, purpose="budget_race",
+            user_id=user_id, prompt_version="budget_race@1", consent_state=True,
+            estimated_cost_usd=0,
+            usage={budget.RESERVATION_KEY: {"state": "reserved", "reserved_usd": 100.0}},
+            created_at=datetime.now(UTC) - budget.RESERVATION_TTL + timedelta(minutes=1),
+        ))
+        await s.commit()
+    provider = billed()
+    with pytest.raises(MonthlyBudgetExceeded):
+        await _call(scratch, user_id)
+    assert provider.calls == 0
+    runs = await _runs(scratch, user_id)
+    assert [_state(r) for r in runs] == ["reserved"]
+
+
+async def test_harness_detects_a_missing_budget_lock(
+    scratch: Scratch, billed: Callable[..., FakeBilledProvider], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without the lock, racers that all read before any of them reserves
+    all get through: the pre-#31 overshoot the race test above rules out.
+    The barrier sits after the reservation read, so every racer has read
+    an empty budget before any of them inserts."""
+    racers = 4
+    arrived = 0
+    everyone = asyncio.Event()
+    real_live_reserved = budget._live_reserved
+
+    async def no_lock(s: AsyncSession, user_id: uuid.UUID) -> None:
+        return None
+
+    async def read_then_wait(s: AsyncSession, user_id: uuid.UUID, now: datetime) -> float:
+        nonlocal arrived
+        reserved = await real_live_reserved(s, user_id, now)
+        arrived += 1
+        if arrived == racers:
+            everyone.set()
+        await asyncio.wait_for(everyone.wait(), WAIT_SECONDS)
+        return reserved
+
+    monkeypatch.setattr(budget, "_lock_user_budget", no_lock)
+    monkeypatch.setattr(budget, "_live_reserved", read_then_wait)
+    user_id = await _budget_user(scratch, 0.5 * RESERVATION_USD)  # room for one
+    provider = billed()
+    tasks = [asyncio.create_task(_call(scratch, user_id)) for _ in range(racers)]
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + WAIT_SECONDS
+    while provider.calls < racers:
+        if any(t.done() for t in tasks) or loop.time() > deadline:
+            pytest.fail(f"only {provider.calls} of {racers} unlocked calls went out")
+        await asyncio.sleep(0.02)
+    provider.answer.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), WAIT_SECONDS)
+    assert provider.calls == racers
 
 
 # ---------------------------------------------------------------------------

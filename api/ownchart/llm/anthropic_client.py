@@ -18,12 +18,13 @@ it the registry picks the default.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -34,13 +35,22 @@ from ..core.logger import get_logger
 from ..models.llm_provider_credential import LlmProviderCredential
 from ..models.model_run import ModelRun
 from ..models.user import User
-from .budget import enforce_monthly_ceiling
+from .budget import (
+    RESERVATION_KEY,
+    STATE_SETTLED,
+    BudgetReservation,
+    enforce_monthly_ceiling,
+    estimate_reservation_usd,
+    finish_reservation,
+)
 from .egress import authorize_egress
 from .pricing import estimate_cost_usd
 from .prompts import Prompt
 from .providers import (
     LlmRequest,
     ProviderUnavailable,
+)
+from .providers import (
     resolve as resolve_provider,
 )
 
@@ -143,6 +153,33 @@ async def _resolve_user_api_key(
     return plaintext, row.id
 
 
+# Strong references to in-flight reservation cleanups; the event loop
+# only keeps weak ones.
+_cleanup_tasks: set[asyncio.Task[None]] = set()
+
+
+async def _finish_shielded(
+    reservation: BudgetReservation, *, cost_usd: float, error: str,
+) -> None:
+    """Run ``finish_reservation`` so a repeated cancellation cannot stop it.
+
+    anyio (Starlette's middleware task group) re-cancels on every await
+    once a scope is cancelled, so a plain await in ``finally`` would die
+    on its first database round trip and leave the row reserved until the
+    TTL. The cleanup runs as its own task; if this await is cancelled
+    again, the task still finishes.
+    """
+    task = asyncio.ensure_future(
+        finish_reservation(reservation, cost_usd=cost_usd, error=error),
+    )
+    _cleanup_tasks.add(task)
+    task.add_done_callback(_cleanup_tasks.discard)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        pass  # the caller is already unwinding with its own exception
+
+
 async def call_with_tool(
     db: AsyncSession,
     user: User,
@@ -176,8 +213,10 @@ async def call_with_tool(
 
     Before any BILLED call, the acting user's monthly spend ceiling is
     enforced (`ai.monthly_spend_ceiling_usd`); over budget raises
-    `MonthlyBudgetExceeded` (402). The free local_echo path is never
-    checked. Every completed run is stamped with the acting `user_id`,
+    `MonthlyBudgetExceeded` (402). On Postgres an admitted call first
+    commits its ModelRun as a budget reservation, then settles that row
+    with the real cost (see `llm/budget.py`). The free local_echo path is
+    never checked. Every completed run is stamped with the acting `user_id`,
     `person_record_id`, and an `estimated_cost_usd` derived from usage.
     """
     # Policy first, before anything is rendered or resolved: disabled
@@ -223,15 +262,6 @@ async def call_with_tool(
     # monthly ceiling and cost stamping care about.
     billed = selected.key != "local_echo"
 
-    # Monthly ceiling (Batch B). Enforced here — the single choke point
-    # every LLM call funnels through, alongside BYOK resolution below —
-    # so no route or worker can bypass it. Only the billed path is
-    # checked; the free local_echo path is never blocked. Over budget
-    # raises MonthlyBudgetExceeded (402) BEFORE any request leaves the
-    # host, so no ModelRun and no spend are recorded for the refusal.
-    if billed:
-        await enforce_monthly_ceiling(db, user)
-
     # BYOK: prefer the user's stored, non-revoked api_key credential
     # for this provider. Falls back to the deployment default key
     # (env var) when the user has no row. Decryption only at call time,
@@ -254,85 +284,144 @@ async def call_with_tool(
         "messages": request.messages, "tools": request.tools,
         "tool_choice": request.tool_choice,
     })
-    run_id = uuid.uuid4()
+
+    # Receipt: exactly which prompt text and which recipient. The
+    # version tag alone cannot prove the text; the file hash can. Known
+    # before the call, so a reservation row already carries it.
+    receipt: dict[str, Any] = {
+        "prompt_sha256": getattr(prompt, "content_sha256", None),
+        "prompt_file": getattr(prompt, "source_file", None),
+        "provider_key": selected.key,
+        "requested_model": prompt.model,
+    }
+    # Stamp which credential was billed so cost can be attributed
+    # per-user without exposing the key. Audit-only; doesn't change
+    # behavior.
+    if user_credential_id is not None:
+        receipt["billed_credential_id"] = str(user_credential_id)
+        receipt["billed_to"] = "user_byok"
+    elif billed:
+        receipt["billed_to"] = "deployment_default"
+    else:
+        receipt["billed_to"] = "local_echo"
+
+    run = ModelRun(
+        id=uuid.uuid4(),
+        provider=selected.key,
+        model=prompt.model,
+        purpose=purpose,
+        user_id=user.id if user is not None else None,
+        input_source_ids=list(input_source_ids or []),
+        input_hash=input_hash,
+        prompt_version=prompt.version_tag,
+        consent_state=user.phi_consent_granted,
+        usage=dict(receipt),
+    )
+
+    # Monthly ceiling (Batch B), reserved atomically (ownchart#31).
+    # Enforced here, the single choke point every LLM call funnels
+    # through, so no route or worker can bypass it. Only the billed path
+    # is checked; the free local_echo path is never blocked. Over budget
+    # raises MonthlyBudgetExceeded (402) BEFORE any request leaves the
+    # host, and nothing is written for the refusal. An admitted call on
+    # Postgres comes back with a committed reservation row (`run`'s id)
+    # that is settled below or closed by `finish_reservation`.
+    reservation: BudgetReservation | None = None
+    if billed:
+        reservation = await enforce_monthly_ceiling(
+            db, user,
+            run=run,
+            estimate_usd=estimate_reservation_usd(
+                prompt.model,
+                input_chars=(
+                    len(prompt.system or "") + len(rendered_user)
+                    + len(json.dumps(prompt.tools or [], default=str))
+                ),
+                image_count=1 if image_b64 and image_media_type else 0,
+                max_tokens=max_tokens,
+            ),
+        )
 
     err: str | None = None
+    abort: str | None = None
     tool_input: dict[str, Any] | None = None
     raw_text: str | None = None
     stop_reason: str | None = None
     usage: dict[str, Any] = {}
     output_hash = None
+    cost = 0.0
+    settled = False
     started = time.monotonic()
     try:
-        resp = await selected.call(request)
-        tool_input = resp.tool_input
-        raw_text = resp.raw_text
-        stop_reason = resp.stop_reason
-        usage = dict(resp.usage or {})
-        if stop_reason is not None:
-            usage["stop_reason"] = stop_reason
-        output_hash = _hash_payload({"tool_input": tool_input, "raw_text": raw_text})
-    except ProviderUnavailable as e:
-        err = _safe_error(e)
-        usage = {"latency_ms": int((time.monotonic() - started) * 1000)}
-        log.warning("llm_provider_unavailable", purpose=purpose,
-                    provider=selected.key, error=err)
-        log.debug("llm_error_detail", purpose=purpose, detail=str(e)[:500])
-    except Exception as e:  # noqa: BLE001
-        err = _safe_error(e)
-        usage = {"latency_ms": int((time.monotonic() - started) * 1000)}
-        log.warning("llm_call_failed", purpose=purpose,
-                    provider=selected.key, error=err)
-        log.debug("llm_error_detail", purpose=purpose, detail=str(e)[:500])
+        try:
+            resp = await selected.call(request)
+            tool_input = resp.tool_input
+            raw_text = resp.raw_text
+            stop_reason = resp.stop_reason
+            usage = dict(resp.usage or {})
+            if stop_reason is not None:
+                usage["stop_reason"] = stop_reason
+            output_hash = _hash_payload({"tool_input": tool_input, "raw_text": raw_text})
+        except ProviderUnavailable as e:
+            err = _safe_error(e)
+            usage = {"latency_ms": int((time.monotonic() - started) * 1000)}
+            log.warning("llm_provider_unavailable", purpose=purpose,
+                        provider=selected.key, error=err)
+            log.debug("llm_error_detail", purpose=purpose, detail=str(e)[:500])
+        except Exception as e:  # noqa: BLE001
+            err = _safe_error(e)
+            usage = {"latency_ms": int((time.monotonic() - started) * 1000)}
+            log.warning("llm_call_failed", purpose=purpose,
+                        provider=selected.key, error=err)
+            log.debug("llm_error_detail", purpose=purpose, detail=str(e)[:500])
 
-    # Receipt: exactly which prompt text and which recipient. The
-    # version tag alone cannot prove the text; the file hash can.
-    usage["prompt_sha256"] = getattr(prompt, "content_sha256", None)
-    usage["prompt_file"] = getattr(prompt, "source_file", None)
-    usage["provider_key"] = selected.key
-    usage["requested_model"] = prompt.model
+        usage.update(receipt)
 
-    # Stamp which credential was billed so cost can be attributed
-    # per-user without exposing the key. Audit-only; doesn't change
-    # behavior.
-    if user_credential_id is not None:
-        usage["billed_credential_id"] = str(user_credential_id)
-        usage["billed_to"] = "user_byok"
-    elif billed:
-        usage["billed_to"] = "deployment_default"
-    else:
-        usage["billed_to"] = "local_echo"
+        # Cost attribution (Batch B). The free local_echo path is $0 even
+        # though prompt.model is a priced model id — only real external
+        # calls count toward the ceiling and /usage totals.
+        cost = estimate_cost_usd(prompt.model, usage) if billed else 0.0
 
-    # Cost attribution (Batch B). The free local_echo path is $0 even
-    # though prompt.model is a priced model id — only real external
-    # calls count toward the ceiling and /usage totals.
-    cost = estimate_cost_usd(prompt.model, usage) if billed else 0.0
+        if reservation is not None:
+            usage[RESERVATION_KEY] = {
+                "state": STATE_SETTLED,
+                "reserved_usd": reservation.reserved_usd,
+            }
+            # The reservation row was committed on another connection;
+            # load it here so the settlement rides the caller's commit.
+            reserved_row = await db.get(ModelRun, reservation.run_id)
+            if reserved_row is not None:
+                run = reserved_row
+            else:
+                db.add(run)
+        else:
+            db.add(run)
+        run.person_record_id = person_record_id
+        run.estimated_cost_usd = cost  # type: ignore[assignment]
+        run.output_hash = output_hash
+        run.usage = usage
+        run.error = err
 
-    run = ModelRun(
-        id=run_id,
-        provider=selected.key,
-        model=prompt.model,
-        purpose=purpose,
-        user_id=user.id if user is not None else None,
-        person_record_id=person_record_id,
-        estimated_cost_usd=cost,
-        input_source_ids=list(input_source_ids or []),
-        input_hash=input_hash,
-        output_hash=output_hash,
-        prompt_version=prompt.version_tag,
-        consent_state=user.phi_consent_granted,
-        usage=usage,
-        error=err,
-    )
-    db.add(run)
-    # Touch last_used_at when a BYOK credential was actually used
-    # (regardless of success — even a failed call indicates the key
-    # was attempted, which is what Settings UI shows the user).
-    if user_credential_id is not None:
-        cred = await db.get(LlmProviderCredential, user_credential_id)
-        if cred is not None and cred.revoked_at is None:
-            cred.last_used_at = datetime.now(timezone.utc)
-    await db.commit()
+        # Touch last_used_at when a BYOK credential was actually used
+        # (regardless of success — even a failed call indicates the key
+        # was attempted, which is what Settings UI shows the user).
+        if user_credential_id is not None:
+            cred = await db.get(LlmProviderCredential, user_credential_id)
+            if cred is not None and cred.revoked_at is None:
+                cred.last_used_at = datetime.now(UTC)
+        await db.commit()
+        settled = True
+    except BaseException as e:
+        abort = type(e).__name__
+        raise
+    finally:
+        # The call raised or was cancelled after the reservation was
+        # committed, or the caller's commit failed. Close the row on its
+        # own connection: the provider's cost if it answered, else $0.
+        if reservation is not None and not settled:
+            await _finish_shielded(
+                reservation, cost_usd=cost, error=err or f"aborted {abort or ''}".strip(),
+            )
 
     return LlmCallResult(
         model_run_id=run.id,
