@@ -1,5 +1,5 @@
 import { notFound } from "next/navigation";
-import { getDossier } from "@/lib/api";
+import { getDossier, getInstanceInfo, getMe } from "@/lib/api";
 import { ClusterList } from "./ClusterList";
 import { DossierConversations } from "./DossierConversations";
 import { ExecBriefPanel } from "./ExecBriefPanel";
@@ -16,6 +16,13 @@ export const dynamic = "force-dynamic";
 // aliases").
 export default async function DossierPage({ params }: { params: Promise<Params> }) {
   const { topic } = await params;
+  // Consent and role decide only whether the brief can be generated or
+  // continued. Saved briefs, the timeline and the evidence render either
+  // way (audit 2026-11-10, item 4).
+  // A failed lookup is "unknown", not "declined": the panel hides the
+  // controls without telling a consenting user that AI is off.
+  const mePromise = getMe().catch(() => undefined);
+  const infoPromise = getInstanceInfo();
   let dossier;
   try {
     dossier = await getDossier(topic);
@@ -24,6 +31,10 @@ export default async function DossierPage({ params }: { params: Promise<Params> 
     throw e;
   }
   const { topic: t, clusters, total_facts, timeline_facts } = dossier;
+  const [me, info] = await Promise.all([mePromise, infoPromise]);
+  const aiEnabled = me === undefined ? null : me?.phi_consent_granted === true;
+  const canWrite = me?.active_record?.role !== "viewer";
+  const demoMode = info?.demo_mode === true;
 
   return (
     <div className="max-w-5xl">
@@ -31,7 +42,12 @@ export default async function DossierPage({ params }: { params: Promise<Params> 
       <h1 className="mt-2 font-serif text-3xl">{t.name}</h1>
       {t.description && <p className="mt-2 max-w-2xl text-muted">{t.description}</p>}
 
-      <ExecBriefPanel slug={t.slug} />
+      <ExecBriefPanel
+        slug={t.slug}
+        aiEnabled={aiEnabled}
+        canWrite={canWrite}
+        demoMode={demoMode}
+      />
 
       <Timeline facts={timeline_facts} />
 

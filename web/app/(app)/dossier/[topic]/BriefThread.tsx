@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { errorDetail } from "@/lib/errors";
 
 type Message = {
   id: string;
@@ -17,9 +18,15 @@ type Message = {
 export function BriefThread({
   slug,
   suggestedQuestions,
+  canAsk,
+  onConsentRevoked,
 }: {
   slug: string;
   suggestedQuestions: string[];
+  // False when AI is off or the user only has view access. The saved
+  // thread still shows; only sending is off. The parent explains why.
+  canAsk: boolean;
+  onConsentRevoked: () => void;
 }) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
@@ -59,7 +66,7 @@ export function BriefThread({
 
   async function send(question: string) {
     const q = question.trim();
-    if (!q || busy) return;
+    if (!q || busy || !canAsk) return;
     setBusy(true);
     setError(null);
     // Optimistic local user turn so the textbox feels responsive.
@@ -87,16 +94,17 @@ export function BriefThread({
         body: JSON.stringify({ question: q }),
       });
       if (r.status === 412) {
-        setError("Enable global LLM consent first to continue thinking with your dossier.");
-        // Roll back the optimistic turn.
+        // Consent was withdrawn after the page loaded. Roll back the
+        // optimistic turn and let the panel show the AI-off notice.
         setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
+        onConsentRevoked();
         return;
       }
       if (!r.ok) {
         let detail = "";
         try {
-          const j = await r.json();
-          detail = j?.detail ? ` — ${j.detail}` : "";
+          const text = errorDetail(await r.json());
+          detail = text ? ` — ${text}` : "";
         } catch {
           /* ignore */
         }
@@ -118,10 +126,13 @@ export function BriefThread({
     send(input);
   }
 
+  // Nothing to read and nothing allowed: skip the empty box.
+  if (!canAsk && messages.length === 0) return null;
+
   return (
     <section className="mt-6 rounded-xl border border-muted/15 bg-surface p-5">
       <div className="flex items-baseline justify-between gap-3">
-        <h2 className="font-serif text-lg">Continue thinking with this dossier</h2>
+        <h2 className="font-serif text-lg">Follow-up questions on this topic</h2>
         {messages.length > 0 && (
           <p className="text-xs text-muted">
             {messages.length} message{messages.length === 1 ? "" : "s"}
@@ -131,7 +142,7 @@ export function BriefThread({
 
       {/* Suggested questions — shown when the thread is empty so the
           user has a friction-free way to start. */}
-      {hydrated && messages.length === 0 && suggestedQuestions.length > 0 && (
+      {canAsk && hydrated && messages.length === 0 && suggestedQuestions.length > 0 && (
         <div className="mt-3">
           <p className="text-xs uppercase tracking-widest text-muted">Try asking</p>
           <ul className="mt-2 flex flex-wrap gap-2">
@@ -141,7 +152,7 @@ export function BriefThread({
                   type="button"
                   onClick={() => send(q)}
                   disabled={busy}
-                  className="rounded-full border border-muted/30 bg-bg px-3 py-1.5 text-xs hover:border-accent/50 hover:bg-surface disabled:opacity-50"
+                  className="min-h-[44px] rounded-full border border-muted/30 bg-bg px-3 py-1.5 text-xs hover:border-accent/50 hover:bg-surface disabled:opacity-50"
                 >
                   {q}
                 </button>
@@ -152,10 +163,10 @@ export function BriefThread({
       )}
 
       {/* Empty-state copy when there are no suggested questions either. */}
-      {hydrated && messages.length === 0 && suggestedQuestions.length === 0 && (
+      {canAsk && hydrated && messages.length === 0 && suggestedQuestions.length === 0 && (
         <p className="mt-3 text-sm text-muted">
           Ask a follow-up about anything in the brief — the system will pull additional facts from
-          this dossier and reply with citations.
+          this topic and reply with citations.
         </p>
       )}
 
@@ -184,7 +195,7 @@ export function BriefThread({
                   {m.safety_response}
                 </p>
               ) : m.error ? (
-                <p className="mt-2 text-sm text-caution">LLM error — {m.error}</p>
+                <p className="mt-2 text-sm text-caution">The AI provider returned an error: {m.error}</p>
               ) : (
                 <p className="mt-2 whitespace-pre-line text-sm leading-relaxed">{m.content}</p>
               )}
@@ -195,7 +206,7 @@ export function BriefThread({
                     <a
                       key={c.fact_id + i}
                       href={`#fact-${c.fact_id}`}
-                      title={c.note || "Jump to this fact on the dossier"}
+                      title={c.note || "Jump to this record below"}
                       className="mr-2 inline-block rounded border border-muted/20 bg-bg/60 px-1.5 py-0.5 hover:border-accent/40 hover:text-ink"
                     >
                       <code>{c.fact_id.slice(0, 8)}…</code>
@@ -213,7 +224,7 @@ export function BriefThread({
       {error && <p className="mt-3 text-sm text-caution">{error}</p>}
 
       {/* Input */}
-      {hydrated && (
+      {canAsk && hydrated && (
         <form onSubmit={onSubmit} className="mt-4 flex flex-wrap items-end gap-2">
           <label className="flex-1 text-sm">
             <span className="sr-only">Your question</span>
@@ -223,7 +234,7 @@ export function BriefThread({
               onChange={(e) => setInput(e.target.value)}
               placeholder={
                 messages.length === 0
-                  ? "Ask a follow-up about this dossier…"
+                  ? "Ask a follow-up about this topic…"
                   : "Continue the conversation…"
               }
               disabled={busy}
@@ -233,7 +244,7 @@ export function BriefThread({
           <button
             type="submit"
             disabled={busy || !input.trim()}
-            className="rounded-lg bg-accent px-4 py-2 text-sm text-surface disabled:opacity-50"
+            className="min-h-[44px] rounded-lg bg-accent px-4 py-2 text-sm text-surface disabled:opacity-50"
           >
             {busy ? "Thinking…" : "Send"}
           </button>
