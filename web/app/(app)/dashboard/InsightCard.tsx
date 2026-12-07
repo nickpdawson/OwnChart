@@ -29,9 +29,11 @@ export function InsightCard({ initial }: { initial: Insight | null }) {
       });
       if (!r.ok) {
         if (r.status === 422) {
-          setError("Not enough recent activity to observe a meaningful change yet.");
+          setError(
+            "No observation this time. The insight reads only records dated in the last 90 days, and nothing there could be tied to specific evidence.",
+          );
         } else {
-          setError(`Refresh failed (HTTP ${r.status})`);
+          setError(`Refresh failed (HTTP ${r.status}). Try again in a minute.`);
         }
         return;
       }
@@ -53,10 +55,13 @@ export function InsightCard({ initial }: { initial: Insight | null }) {
         <p className="text-xs uppercase tracking-widest text-muted">
           Something I noticed
         </p>
+        {/* Says what the insight read, not what the record lacks: a
+            quiet stream is not a quiet record (ownchart#25). */}
         <p className="mt-2 text-sm text-muted">
-          Not enough recent activity yet to surface a meaningful
-          observation. Add a source, sync HealthKit, or ask a question
-          to give the system something to work with.
+          No observation today. The insight reads records dated in the
+          last 90 days and shows something only when it can point to
+          specific evidence. See Where your data comes from below for
+          each source&apos;s dates and last sync.
         </p>
         <button
           type="button"

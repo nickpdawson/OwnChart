@@ -1032,6 +1032,9 @@ export type HomeAiPartner = {
     kind: string;
     date_start: string | null;
     summary: string | null;
+    // Every kind the same saved event was filed under (ownchart#25).
+    kinds: string[];
+    duplicate_ids: string[];
   }>;
   make_sense_targets: Array<{
     kind: string;
@@ -1055,6 +1058,74 @@ export async function getHomeAiPartner(): Promise<HomeAiPartner> {
   });
   if (!r.ok) throw new Error(`getHomeAiPartner failed: ${r.status}`);
   return (await r.json()) as HomeAiPartner;
+}
+
+// ---------------------------------------------------------------------------
+// Home events (ownchart#25): one card per real event, the headline,
+// per-stream freshness and the worth-noticing list.
+
+// scheduled = dated in the future. occurred = the source gave an
+// occurrence date. patient_set = you corrected or set the date.
+// approximate = taken from a linked visit or a report's issue date.
+// uncertain = the source gave no reliable occurrence date.
+export type HomeDateStatus =
+  | "scheduled"
+  | "occurred"
+  | "patient_set"
+  | "approximate"
+  | "uncertain";
+
+export type HomeEventSource = {
+  source_id: string | null;
+  source_label: string | null;
+  record_count: number;
+};
+
+export type HomeEvent = {
+  key: string;
+  fact_id: string;
+  fact_ids: string[];
+  label: string;
+  other_labels: string[];
+  fact_types: string[];
+  date_start: string;
+  date_status: HomeDateStatus;
+  added_at: string | null;
+  sources: HomeEventSource[];
+  routine_vaccination: boolean;
+  patient_marked: boolean;
+};
+
+export type StreamFreshness = {
+  kind: "wearable" | "connector" | "uploads";
+  name: string;
+  first_date: string | null;
+  last_date: string | null;
+  item_count: number;
+  last_received_at: string | null;
+  last_successful_sync_at: string | null;
+  status: string | null;
+};
+
+export type HomeNoticing = DiscoverItem & { folded_ids: string[] };
+
+export type HomeEventsResponse = {
+  headline: HomeEvent | null;
+  recent: HomeEvent[];
+  upcoming: HomeEvent[];
+  freshness: StreamFreshness[];
+  worth_noticing: HomeNoticing[];
+};
+
+export async function getHomeEvents(limit?: number): Promise<HomeEventsResponse> {
+  const url =
+    `${INTERNAL_API}/api/home/events` + (limit ? `?limit=${limit}` : "");
+  const r = await fetch(url, {
+    headers: await withSessionHeaders(),
+    cache: "no-store",
+  });
+  if (!r.ok) throw new Error(`getHomeEvents failed: ${r.status}`);
+  return (await r.json()) as HomeEventsResponse;
 }
 
 // ---------------------------------------------------------------------------
