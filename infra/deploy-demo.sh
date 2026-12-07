@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# OwnChart demo deploy — rsync repo to the demo host + remote
-# `docker compose -f infra/docker-compose.demo.yml ... up -d --build`.
+# OwnChart demo deploy — rsync repo to the demo host, then on the remote:
+# build, `alembic upgrade head` in the one-shot migrate container, `up -d`.
+# No backup step: the demo database holds synthetic data only.
 #
 # Usage:
 #   bash infra/deploy-demo.sh             # full deploy
@@ -93,8 +94,18 @@ if [[ -f "infra/demo_data/sample_patient.json" ]]; then
   rsync -az infra/demo_data/ "${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DIR}/infra/demo_data/"
 fi
 
-echo "build + up on remote"
-ssh "${REMOTE_USER}@${REMOTE_HOST}" "${DC_REMOTE} up -d --build"
+echo "build on remote"
+ssh "${REMOTE_USER}@${REMOTE_HOST}" "${DC_REMOTE} build"
+
+echo "migrate on remote (alembic upgrade head)"
+if ! ssh "${REMOTE_USER}@${REMOTE_HOST}" \
+    "${DC_REMOTE} up -d --no-recreate --wait postgres && ${DC_REMOTE} run --rm -T --no-deps migrate </dev/null"; then
+  echo "Migration failed. Demo deploy aborted; api/worker/web were not rolled out." >&2
+  exit 1
+fi
+
+echo "up on remote"
+ssh "${REMOTE_USER}@${REMOTE_HOST}" "${DC_REMOTE} up -d"
 
 echo "smoke check (host:9988)"
 ssh "${REMOTE_USER}@${REMOTE_HOST}" "curl -fsS -o /dev/null -w 'container 9988: %{http_code}\n' http://localhost:9988/healthz || true"

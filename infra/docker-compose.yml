@@ -7,6 +7,7 @@
 #
 # Run from the repo root:
 #   docker compose -f infra/docker-compose.yml --env-file infra/.env up -d --build
+# `up` runs the one-shot migrate service before api and worker start.
 
 name: ownchart
 
@@ -29,11 +30,16 @@ services:
       - ../data/postgres:/var/lib/postgresql/data
     ports:
       - "127.0.0.1:8802:5432"
+    # TCP, not the socket: on a fresh data dir the image's init server
+    # listens on the socket only, and a socket check would let migrate
+    # connect over TCP before the real server is up.
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ownchart} -d ${POSTGRES_DB:-ownchart}"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-ownchart} -d ${POSTGRES_DB:-ownchart}"]
       interval: 5s
       timeout: 5s
       retries: 10
+      # First init of a new data dir can take longer than 10 x 5s.
+      start_period: 60s
 
   redis:
     image: redis:7-alpine
@@ -51,13 +57,16 @@ services:
     build:
       context: ../api
       dockerfile: Dockerfile
+    image: ownchart-api
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-    environment:
+      migrate:
+        condition: service_completed_successfully
+    environment: &api_environment
       OWNCHART_ENV: ${OWNCHART_ENV:-prod}
       OWNCHART_DEBUG_PAYLOADS: ${OWNCHART_DEBUG_PAYLOADS:-false}
       OWNCHART_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ownchart}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ownchart}
@@ -108,7 +117,7 @@ services:
       OWNCHART_GOOGLE_CALENDAR_REDIRECT_URI: ${OWNCHART_GOOGLE_CALENDAR_REDIRECT_URI:-}
       OWNCHART_CONNECTORS_SEED_PATH: /app/infra/connectors.seed.yaml
       OWNCHART_CONFIG_PATH: /app/infra/config.yaml
-    volumes:
+    volumes: &api_volumes
       - ../data:/data
       # Connector seed read by api startup; bind-mounting (vs COPY) means
       # editing infra/connectors.seed.yaml doesn't require a rebuild.
@@ -118,27 +127,52 @@ services:
       - ./config.yaml:/app/infra/config.yaml:ro
     ports:
       - "127.0.0.1:8801:8000"
-    # Run migrations on container start, then exec uvicorn.
-    command:
-      - sh
-      - -c
-      - |
-        alembic upgrade head && exec uvicorn ownchart.main:app --host 0.0.0.0 --port 8000
+    command: ["uvicorn", "ownchart.main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+  # One-shot schema migration. deploy.sh runs it explicitly after the
+  # pre-deploy backup (`compose run --rm -T --no-deps migrate`), and api and
+  # worker wait for it to finish successfully, so a plain `up -d` from the
+  # install docs still migrates before the app starts. The api command no
+  # longer migrates: a container restart (crash, host reboot, rollback to
+  # an older image) never changes the schema. An older image cannot
+  # upgrade a newer database; alembic fails on the unknown revision and
+  # api/worker stay down instead of running against a schema they don't know.
+  # api, worker and migrate share one image name (ownchart-api), so the
+  # migration always runs exactly the code api and worker will run, also
+  # under `deploy.sh --no-build`.
+  migrate:
+    build:
+      context: ../api
+      dockerfile: Dockerfile
+    image: ownchart-api
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: *api_environment
+    volumes: *api_volumes
+    command: ["alembic", "upgrade", "head"]
+    # The image's HEALTHCHECK probes uvicorn on :8000; a one-shot has none.
+    healthcheck:
+      disable: true
 
   # Arq worker for long-running tasks (Claude vision extraction over
   # multi-page PDFs). Same image as api, same env, but runs the arq
-  # process instead of uvicorn. Migrations are owned by the api
-  # container — this one waits for them before starting consumers.
+  # process instead of uvicorn. Like api, it starts only after the
+  # migrate service has finished successfully.
   worker:
     build:
       context: ../api
       dockerfile: Dockerfile
+    image: ownchart-api
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       api:
         condition: service_started
     environment:
