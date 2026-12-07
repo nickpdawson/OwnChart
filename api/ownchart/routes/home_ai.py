@@ -896,6 +896,31 @@ _STATUS_RANK: dict[str, int] = {
     "uncertain": 3,
 }
 
+# Tie-break for the row that leads a merged Home card, applied after
+# corrections, date status and arrival time. A visit is supporting
+# evidence for the clinical event, so encounter and appointment rows rank
+# below every clinical type, and relationship facts below those. Types
+# not listed sit between the clinical types and visits. Values follow the
+# fact_type list in models/extracted_fact.py plus the photo-vision prompt.
+_FACT_TYPE_RANK: dict[str, int] = {
+    "procedure": 0,
+    "condition": 1,
+    "finding": 2,
+    "imaging_study": 3,
+    "lab_result": 3,
+    "observation": 3,
+    "medication": 4,
+    "immunization": 5,
+    "vaccination": 5,
+    "allergy": 6,
+    "symptom": 7,
+    "encounter": 20,
+    "appointment": 21,
+    "provider_relationship": 30,
+    "inferred_relationship": 30,
+}
+_FACT_TYPE_RANK_OTHER = 10
+
 # Seasonal and routine shots. They stay in the event list but never
 # headline Home unless the patient marked one as significant themselves.
 _ROUTINE_VACCINE_RE = re.compile(
@@ -1179,7 +1204,10 @@ def consolidate_events(rows: Sequence[EventRow], now: datetime) -> list[HomeEven
     """
     groups = _Groups()
     ambiguous = _ambiguous_codes(rows)
-    for r in sorted(rows, key=lambda r: _utc(r.date_start), reverse=True):
+    # fact_id breaks same-instant ties so group order does not follow the
+    # database's row order.
+    for r in sorted(rows, key=lambda r: (_utc(r.date_start), str(r.fact_id)),
+                    reverse=True):
         day = _day_key(r.date_start)
         keys = [f"label:{_norm_text(r.label)}|{day}"]
         keys.extend(f"code:{c}|{day}" for c in r.codes if (c, day) not in ambiguous)
@@ -1195,6 +1223,8 @@ def consolidate_events(rows: Sequence[EventRow], now: datetime) -> list[HomeEven
                 not r.label_corrected,
                 _STATUS_RANK.get(row_date_status(r, now), 9),
                 _utc(r.added_at) if r.added_at else datetime.max.replace(tzinfo=UTC),
+                _FACT_TYPE_RANK.get(r.fact_type, _FACT_TYPE_RANK_OTHER),
+                r.fact_type,
                 str(r.fact_id),
             ),
         )
@@ -1228,7 +1258,9 @@ def consolidate_events(rows: Sequence[EventRow], now: datetime) -> list[HomeEven
                 )
                 for sid, n in counts.items()
             ),
-            key=lambda s: (-s.record_count, s.source_label or "￿"),
+            key=lambda s: (
+                -s.record_count, s.source_label or "￿", s.source_id or "",
+            ),
         )
 
         added = [_utc(r.added_at) for r in members if r.added_at is not None]
@@ -1499,7 +1531,7 @@ async def load_event_rows(
     newest = (await db.execute(
         base.where(ExtractedFact.date_start.isnot(None))
         .where(ExtractedFact.date_provenance.in_(_HOME_DATE_PROVENANCE))
-        .order_by(ExtractedFact.date_start.desc())
+        .order_by(ExtractedFact.date_start.desc(), ExtractedFact.id)
         .limit(_EVENT_SCAN)
     )).scalars().all()
     # A correction can move an old fact's date into range, so corrected
