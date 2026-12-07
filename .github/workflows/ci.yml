@@ -29,8 +29,12 @@
 #                database, each test in its own scratch database:
 #                test_pg_advisory_locks.py (concurrent first-owner bootstraps
 #                and last-admin removals), test_timeline_corrections_pg.py
-#                (timeline SQL/Python parity) and test_cross_record_authz_pg.py
-#                (the cross-record authorization matrix). They skip everywhere
+#                (timeline SQL/Python parity), test_cross_record_authz_pg.py
+#                (the cross-record authorization matrix),
+#                test_audit_acceptance_scenarios.py (the audit acceptance
+#                scenarios, ownchart#28) and test_ask_absent_item_honesty_pg.py
+#                (retrieval coverage counts and record isolation, ownchart#23
+#                and #105). They skip everywhere
 #                else (api-tests has no DB), so this step fails unless every
 #                one of them ran.
 #
@@ -458,7 +462,7 @@ jobs:
             exit 1
           fi
 
-      # ownchart#86, #24, #27. Runs only after the migration gates above,
+      # ownchart#86, #24, #27, #28, #23, #105. Runs only after the migration gates above,
       # against the migrated, still-empty database (the tests clone it, or
       # create a fresh one, per test and drop it). Redis points at a closed
       # port so the rate limiter falls back to in-process at once. `-rs`
@@ -479,6 +483,8 @@ jobs:
             ownchart/tests/test_pg_advisory_locks.py
             ownchart/tests/test_timeline_corrections_pg.py
             ownchart/tests/test_cross_record_authz_pg.py
+            ownchart/tests/test_audit_acceptance_scenarios.py
+            ownchart/tests/test_ask_absent_item_honesty_pg.py
           )
           collected=$(uv run --frozen pytest "${tests[@]}" --collect-only -q -p no:cacheprovider \
             | grep -c '::' || true)

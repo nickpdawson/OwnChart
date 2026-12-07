@@ -606,7 +606,7 @@ def test_mypy_step_survives_findings_and_fails_on_a_crash(
         assert (runner_temp / "lint" / "mypy-base.txt").read_text().startswith("ownchart/a.py")
 
 
-# --- ownchart#86, #24, #27: live-Postgres suites ------------------------------
+# --- ownchart#86, #24, #27, #28, #23, #105: live-Postgres suites ---------------
 
 PG_LOCK_STEP = "Live-Postgres tests"
 PG_LOCK_TESTS = "ownchart/tests/test_pg_advisory_locks.py"
@@ -616,7 +616,38 @@ PG_LIVE_TESTS = (
     PG_LOCK_TESTS,
     "ownchart/tests/test_timeline_corrections_pg.py",
     "ownchart/tests/test_cross_record_authz_pg.py",
+    "ownchart/tests/test_audit_acceptance_scenarios.py",
+    "ownchart/tests/test_ask_absent_item_honesty_pg.py",
 )
+LIVE_GATE = 'os.environ.get("OWNCHART_LIVE_PG_TESTS") == "1"'
+DATABASE_GATE = 'os.environ.get("OWNCHART_DATABASE_URL", "")'
+# A file can share the gate by importing LIVE and DATABASE_URL from a
+# gated file (test_audit_acceptance_scenarios.py reuses the authz
+# matrix's fixtures this way).
+SHARED_GATE = re.compile(
+    r"from ownchart\.tests\.(test_\w+) import\s*(\([^)]*\)|[^\n]*)", re.S,
+)
+
+
+def _gate_source(text: str) -> str | None:
+    """The text that holds this file's live-Postgres gate: the file
+    itself, or the gated file it imports LIVE and DATABASE_URL from."""
+    if LIVE_GATE in text:
+        return text
+    # Importing the gate (LIVE or DATABASE_URL, in any order) from a gated
+    # file shares it. Importing only pure helpers does not.
+    for name, names in SHARED_GATE.findall(text):
+        if not re.search(r"\b(LIVE|DATABASE_URL)\b", names):
+            continue
+        path = API_ROOT / "ownchart" / "tests" / f"{name}.py"
+        source = path.read_text() if path.exists() else ""
+        if LIVE_GATE in source:
+            return source
+    return None
+
+
+def _live_gated(text: str) -> bool:
+    return _gate_source(text) is not None
 
 
 def test_pg_lock_races_run_after_the_migration_gates(ci: Yaml) -> None:
@@ -644,9 +675,9 @@ def test_pg_lock_step_enables_the_live_tests_and_fails_on_a_skip(ci: Yaml) -> No
     assert "openssl rand -hex 32" in script
     assert "${{" not in script
     for name in PG_LIVE_TESTS:
-        test_file = (API_ROOT / name).read_text()
-        assert 'os.environ.get("OWNCHART_LIVE_PG_TESTS") == "1"' in test_file, name
-        assert 'os.environ.get("OWNCHART_DATABASE_URL", "")' in test_file, name
+        gate = _gate_source((API_ROOT / name).read_text())
+        assert gate is not None, name
+        assert DATABASE_GATE in gate, name
 
 
 def test_every_live_pg_test_file_runs_in_ci() -> None:
@@ -655,10 +686,24 @@ def test_every_live_pg_test_file_runs_in_ci() -> None:
     gated = sorted(
         f"ownchart/tests/{p.name}"
         for p in (API_ROOT / "ownchart" / "tests").glob("test_*.py")
-        if p.name != Path(__file__).name
-        and 'os.environ.get("OWNCHART_LIVE_PG_TESTS") == "1"' in p.read_text()
+        if p.name != Path(__file__).name and _live_gated(p.read_text())
     )
     assert gated == sorted(PG_LIVE_TESTS)
+
+
+def test_shared_gate_detection() -> None:
+    gated = (
+        "from ownchart.tests.test_cross_record_authz_pg import (  # noqa: F401\n"
+        "    DATABASE_URL,\n    LIVE,\n    client,\n)\n"
+    )
+    assert _live_gated(gated)
+    assert _live_gated("from ownchart.tests.test_cross_record_authz_pg import LIVE, DATABASE_URL\n")
+    assert _live_gated("from ownchart.tests.test_cross_record_authz_pg import LIVE\n")
+    helpers_only = "from ownchart.tests.test_cross_record_authz_pg import (\n    PROBES,\n)\n"
+    assert not _live_gated(helpers_only)
+    assert not _live_gated("from ownchart.tests.conftest import _synthetic_user\n")
+    assert _live_gated('LIVE = os.environ.get("OWNCHART_LIVE_PG_TESTS") == "1"\n')
+    assert not _live_gated("LIVE = True\n")
 
 
 PYTEST_PASSED = (
