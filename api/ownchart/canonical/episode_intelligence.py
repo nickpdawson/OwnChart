@@ -843,6 +843,9 @@ async def _facts_in_window(
         .where(ExtractedFact.date_start.isnot(None))
         .where(ExtractedFact.date_start >= start)
         .where(ExtractedFact.date_start <= end)
+        # Rejected facts (patient rejections and HealthKit deletion
+        # tombstones) never reach the planner.
+        .where(ExtractedFact.review_state != "rejected")
         .order_by(ExtractedFact.date_start.asc())
         .limit(limit)
     )

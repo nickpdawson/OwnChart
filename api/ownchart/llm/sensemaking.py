@@ -170,6 +170,9 @@ async def summarize_source(
     fact_stmt = (
         select(ExtractedFact)
         .where(ExtractedFact.evidence_anchor_ids.op("&&")(anchor_ids))
+        # Rejected facts (patient rejections and HealthKit deletion
+        # tombstones) are not evidence the model may summarize.
+        .where(ExtractedFact.review_state != "rejected")
         .order_by(ExtractedFact.date_start.desc().nullslast())
     )
     if person_record_id is not None:
@@ -177,6 +180,25 @@ async def summarize_source(
             ExtractedFact.person_record_id == person_record_id
         )
     facts = list((await db.execute(fact_stmt)).scalars().all())
+
+    # Anchors cited only by rejected facts quote what was rejected (a
+    # HealthKit anchor's excerpt is the sample's label), so their excerpts
+    # stay out of the prompt too.
+    rejected_stmt = (
+        select(ExtractedFact.evidence_anchor_ids)
+        .where(ExtractedFact.evidence_anchor_ids.op("&&")(anchor_ids))
+        .where(ExtractedFact.review_state == "rejected")
+    )
+    if person_record_id is not None:
+        rejected_stmt = rejected_stmt.where(
+            ExtractedFact.person_record_id == person_record_id
+        )
+    hidden_anchors: set[uuid.UUID] = set()
+    for ids in (await db.execute(rejected_stmt)).scalars().all():
+        hidden_anchors.update(ids or ())
+    for f in facts:
+        hidden_anchors.difference_update(f.evidence_anchor_ids or ())
+    excerpt_anchor_ids = [i for i in anchor_ids if i not in hidden_anchors]
 
     fact_type_counts: dict[str, int] = {}
     dated: list[ExtractedFact] = []
@@ -220,10 +242,10 @@ async def summarize_source(
     #   selected_evidence → fact lines + a small set of evidence excerpts.
     #   full_source     → same as selected_evidence in V1 (no OCR dump yet).
     excerpts: list[str] = []
-    if privacy_mode in ("selected_evidence", "full_source"):
+    if privacy_mode in ("selected_evidence", "full_source") and excerpt_anchor_ids:
         anchor_rows = list((await db.execute(
             select(EvidenceAnchor)
-            .where(EvidenceAnchor.id.in_(anchor_ids))
+            .where(EvidenceAnchor.id.in_(excerpt_anchor_ids))
             .limit(excerpt_count)
         )).scalars().all())
         for a in anchor_rows:

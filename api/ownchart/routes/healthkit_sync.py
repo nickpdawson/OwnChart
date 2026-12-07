@@ -4,7 +4,7 @@ Endpoints:
   GET  /api/healthkit/capabilities  — registry the iOS app keys off
   POST /api/healthkit/sync          — one identifier per request, batched
   GET  /api/healthkit/sync/cursors  — resume-after-reinstall anchors
-  POST /api/healthkit/sync/deletions — tombstone HK-deleted samples (V1: stub)
+  POST /api/healthkit/sync/deletions — tombstone HK-deleted samples
 
 Wire format is documented in docs/BACKEND_PR1_PR2_SPEC.md. The
 constraints layered on top:
@@ -29,12 +29,15 @@ from __future__ import annotations
 
 import base64
 import uuid
-from datetime import datetime, timezone
-from typing import Literal
+from datetime import UTC, datetime, timezone
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import and_, any_, case, func, literal, or_, select, update
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.sql.dml import Update
+from sqlalchemy.sql.selectable import Exists
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Any
@@ -62,6 +65,7 @@ from ..ingest.healthkit_workout import (
     SyncMode,
     workout_sample_to_fact_shape,
 )
+from ..models.audit_event import AuditEvent
 from ..models.evidence_anchor import EvidenceAnchor
 from ..models.extracted_fact import ExtractedFact
 from ..models.healthkit_cursor import HealthKitCursor
@@ -925,37 +929,207 @@ async def list_cursors(
 
 
 # ---------------------------------------------------------------------------
-# Deletions — V1 stub
+# Deletions — tombstones
 # ---------------------------------------------------------------------------
+
+# Written by the deletion route into ``raw_metadata``. The key also marks
+# a fact as already tombstoned, so a repeated deletion is a no-op and a
+# patient who re-confirms a tombstoned fact keeps that decision.
+TOMBSTONE_KEY = "tombstone"
+TOMBSTONE_REASON = "healthkit_deletion"
+
+# Anchor types /sync writes for samples that HealthKit identifies by
+# UUID. Daily aggregates and the medication-dose day cells are folded
+# by iOS from many samples; HealthKit never reports one of them as
+# deleted, so a deletion naming one of their keys did not come from
+# HealthKit and is ignored.
+_RAW_SAMPLE_ANCHOR = "healthkit_sample"
+_WORKOUT_ANCHOR = "healthkit_workout"
 
 
 class DeletionsRequest(BaseModel):
-    identifier: str
-    client_sample_keys: list[str]
+    identifier: str = Field(..., max_length=128)
+    client_sample_keys: list[Annotated[str, Field(max_length=128)]]
 
 
 class DeletionsResponse(BaseModel):
     tombstoned: int
+    # iOS decodes this route's answer with the same receipt type it uses
+    # for /sync, which requires ``accepted`` and ``deduplicated``.
+    # ``accepted`` = newly tombstoned; ``deduplicated`` = the other
+    # distinct keys (already tombstoned, unknown, or not a HealthKit
+    # sample on this record).
+    accepted: int
+    deduplicated: int
+
+
+def _unique_keys(keys: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for k in keys:
+        k = k.strip()
+        if k and k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
+
+
+def _healthkit_anchor(person_record_id: uuid.UUID, anchor_type: str) -> Exists:
+    """The fact has an anchor of ``anchor_type`` on a ``native_healthkit``
+    source, both on ``person_record_id``."""
+    return (
+        select(EvidenceAnchor.id)
+        .join(SourceDocument, SourceDocument.id == EvidenceAnchor.source_document_id)
+        .where(EvidenceAnchor.id == any_(ExtractedFact.evidence_anchor_ids))
+        .where(EvidenceAnchor.anchor_type == anchor_type)
+        .where(EvidenceAnchor.person_record_id == person_record_id)
+        .where(SourceDocument.source_type == "native_healthkit")
+        .where(SourceDocument.person_record_id == person_record_id)
+        .exists()
+    )
+
+
+def tombstone_statement(
+    *,
+    person_record_id: uuid.UUID,
+    identifier: str,
+    client_sample_keys: list[str],
+    tombstone: dict[str, Any],
+) -> Update:
+    """UPDATE that tombstones this record's live HealthKit raw-sample
+    facts named by ``client_sample_keys`` and returns their ids.
+
+    A fact matches only when all of these hold:
+      - it is on ``person_record_id``;
+      - its ``client_sample_key`` is in the list;
+      - it has no tombstone yet;
+      - it came from a raw HealthKit sample of ``identifier``: anchored
+        to a ``native_healthkit`` source on the same record, with no day
+        precision (/sync stamps ``day`` on aggregates), and either the
+        workout anchor (for HKWorkoutType) or the generic sample anchor
+        with ``coded_concepts.hkquantitytype`` naming the identifier.
+        Workouts synced before the workout lane (2026-05-18) took the
+        generic path, so HKWorkoutType accepts that shape too.
+
+    Auto Export, FHIR, PDF, photo and manual facts never have a
+    ``native_healthkit`` source anchor, so no key can reach them. The
+    WHERE is re-checked by Postgres on concurrent updates, so two
+    identical requests tombstone each fact once between them.
+
+    The stamp keeps the fact's previous ``review_state`` so a patient's
+    earlier confirmation or correction is not lost.
+    """
+    generic = and_(
+        _healthkit_anchor(person_record_id, _RAW_SAMPLE_ANCHOR),
+        ExtractedFact.coded_concepts.contains({"hkquantitytype": [identifier]}),
+    )
+    origin = (
+        or_(_healthkit_anchor(person_record_id, _WORKOUT_ANCHOR), generic)
+        if identifier == "HKWorkoutType" else generic
+    )
+    conditions = [
+        ExtractedFact.person_record_id == person_record_id,
+        ExtractedFact.client_sample_key.in_(client_sample_keys),
+        ExtractedFact.date_precision.is_(None),
+        ~func.coalesce(ExtractedFact.raw_metadata.has_key(TOMBSTONE_KEY), False),
+        origin,
+    ]
+    # /sync stores Python None as JSON null, not SQL NULL, and
+    # ``null || {...}`` would build an array. Start from {} unless the
+    # column already holds an object (workouts keep raw_metadata.healthkit).
+    current = case(
+        (func.jsonb_typeof(ExtractedFact.raw_metadata) == "object",
+         ExtractedFact.raw_metadata),
+        else_=literal({}, type_=JSONB),
+    )
+    stamp = literal(tombstone, type_=JSONB).op("||")(
+        func.jsonb_build_object("previous_review_state", ExtractedFact.review_state)
+    )
+    merged = current.op("||")(func.jsonb_build_object(TOMBSTONE_KEY, stamp))
+    return (
+        update(ExtractedFact)
+        .where(*conditions)
+        .values(review_state="rejected", raw_metadata=merged)
+        .returning(ExtractedFact.id)
+        .execution_options(synchronize_session=False)
+    )
+
+
+_CAREGIVER = require_role("caregiver")
 
 
 @router.post("/sync/deletions")
 async def post_deletions(
     body: DeletionsRequest,
-    _user: User = Depends(get_user_from_device_token_or_session),
+    ctx: AuthContext = Depends(_CAREGIVER),
     db: AsyncSession = Depends(get_session),
 ) -> DeletionsResponse:
-    """V1 stub: HealthKit deletion tombstoning is deferred (spec §
-    "Deletions" — out of scope for alpha). Endpoint exists so the iOS
-    client can POST without crashing; returns 0 tombstoned. Re-enable
-    when we have a soft-delete strategy that preserves downstream
-    annotations.
+    """Tombstone facts whose HealthKit samples were deleted on the phone.
+
+    iOS posts the UUIDs from ``HKAnchoredObjectQuery.deletedObjects``
+    (lower-cased), the same value it sends as ``client_sample_key`` for
+    raw samples. Matching facts get ``review_state = "rejected"``, the
+    state the patient-facing and AI read paths hide (#50 added the filter
+    to the wearable summary, Event Intelligence and per-source
+    sensemaking, which lacked it), plus a ``raw_metadata.tombstone``
+    stamp. Rows, anchors, assertions and
+    annotations stay for provenance. A replayed /sync of the same key
+    hits the per-record unique index and stays tombstoned.
+
+    Same auth as /sync: caregiver or owner on the active record, which
+    iOS pins with ``X-OwnChart-Person-Record``. Unlike /sync it does not
+    insist on a device bearer: it creates nothing device-scoped, and a
+    caregiver on the web may clean up a deleted sample the same way.
     """
     _refuse_in_demo()
-    if not body.client_sample_keys:
-        return DeletionsResponse(tombstoned=0)
+    identifier = normalize_identifier(body.identifier)
+    if identifier not in HK_REGISTRY:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unknown identifier {identifier}",
+        )
+    if len(body.client_sample_keys) > BATCH_CAP:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Batch too large (>{BATCH_CAP}); chunk and retry",
+        )
+    keys = _unique_keys(body.client_sample_keys)
+    if not keys:
+        return DeletionsResponse(tombstoned=0, accepted=0, deduplicated=0)
+
+    tombstone = {
+        "reason": TOMBSTONE_REASON,
+        "at": datetime.now(UTC).isoformat(),
+        "identifier": identifier,
+        "by_user_id": str(ctx.user.id),
+    }
+    ids = list((await db.execute(tombstone_statement(
+        person_record_id=ctx.active_record_id,
+        identifier=identifier,
+        client_sample_keys=keys,
+        tombstone=tombstone,
+    ))).scalars().all())
+
+    if ids:
+        db.add(AuditEvent(
+            user_id=ctx.user.id,
+            person_record_id=ctx.active_record_id,
+            event_type="healthkit_samples_tombstoned",
+            subject_type="healthkit_identifier",
+            subject_id=identifier,
+            detail={"identifier": identifier, "tombstoned": len(ids),
+                    "requested": len(keys)},
+        ))
+    await db.commit()
+
     log.info(
-        "healthkit_deletions_received_but_not_processed",
-        identifier=body.identifier,
-        count=len(body.client_sample_keys),
+        "healthkit_deletions_tombstoned",
+        user_id=str(ctx.user.id),
+        person_record_id=str(ctx.active_record_id),
+        identifier=identifier,
+        requested=len(keys),
+        tombstoned=len(ids),
     )
-    return DeletionsResponse(tombstoned=0)
+    return DeletionsResponse(
+        tombstoned=len(ids), accepted=len(ids), deduplicated=len(keys) - len(ids),
+    )

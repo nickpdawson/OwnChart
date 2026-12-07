@@ -452,6 +452,10 @@ async def summarize_wearable_window(
         .where(ExtractedFact.extraction_method.in_(
             ("native_healthkit", "health_auto_export"),
         ))
+        # Rejected = the patient said no, or the sample was deleted in
+        # Apple Health (routes/healthkit_sync.py tombstones). Neither may
+        # count toward a summary the model reads as fact.
+        .where(ExtractedFact.review_state != "rejected")
         .where(ExtractedFact.date_start >= time_min)
         .where(ExtractedFact.date_start <= time_max)
         .order_by(ExtractedFact.date_start.desc())
