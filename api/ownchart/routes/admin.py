@@ -99,18 +99,51 @@ async def require_instance_admin(
 _ADMIN_MUTATION_LOCK_KEY = 0x0C0C_0C02
 
 
-async def serialize_admin_mutation(db: AsyncSession) -> None:
-    """Hold the admin-mutation advisory lock for this transaction."""
+async def serialize_admin_mutation(db: AsyncSession) -> bool:
+    """Hold the admin-mutation advisory lock for this transaction.
+
+    Returns True when the lock was taken (Postgres). The caller may have
+    waited on it while another mutation committed, so anything it read
+    before this call is stale: see ``_reload_after_lock``."""
     try:
         dialect_name = db.get_bind().dialect.name
     except Exception:  # noqa: BLE001 — test fakes have no bind; nothing to lock
-        return
+        return False
     if dialect_name != "postgresql":
-        return
+        return False
     await db.execute(
         text("SELECT pg_advisory_xact_lock(:key)"),
         {"key": _ADMIN_MUTATION_LOCK_KEY},
     )
+    return True
+
+
+async def _reload_after_lock(
+    db: AsyncSession, admin: User, target_id: uuid.UUID,
+) -> User:
+    """Re-read the acting admin and the target once the lock is held.
+
+    Both were loaded before the lock (auth dependency, route lookup). While
+    this request waited, another one may have revoked, disabled or deleted
+    either of them (ownchart#86 race tests). Acting on the stale rows let a
+    just-revoked admin keep using admin routes, and writing to a deleted row
+    or pointing an audit event at a deleted actor raised a 500."""
+    actor = await db.get(User, admin.id, populate_existing=True)
+    if actor is None or not actor.is_instance_admin or actor.disabled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "instance_admin_required",
+                "message": "This is an instance-administrator surface.",
+            },
+        )
+    target = await db.get(User, target_id, populate_existing=True)
+    if target is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "user_not_found", "message": "User not found."},
+        )
+    return target
 
 
 # ---------------------------------------------------------------------------
@@ -606,9 +639,12 @@ async def _set_disabled(
         # P2-1: disabling an admin reduces the ENABLED-admin count. Serialize
         # + refuse if this would disable the last enabled admin (a disabled
         # admin can't log in, so it would lock out instance administration).
-        await serialize_admin_mutation(db)
+        if await serialize_admin_mutation(db):
+            target = await _reload_after_lock(db, admin, user_id)
+            if target.disabled:
+                return AdminActionResult(ok=True, id=str(target.id), disabled=True)
         ensure_active_admin_remains(
-            target_is_active_admin=True,
+            target_is_active_admin=target.is_instance_admin,
             active_admin_count=await _active_admin_count(db),
         )
 
@@ -717,9 +753,34 @@ async def revoke_admin(
 
     # P2-1: serialize so two concurrent revokes can't both pass the
     # last-admin check and strand the instance with zero admins.
-    await serialize_admin_mutation(db)
+    if await serialize_admin_mutation(db):
+        target = await _reload_after_lock(db, admin, user_id)
+        if not target.is_instance_admin:
+            return AdminActionResult(ok=True, id=str(target.id), is_instance_admin=False)
     total_admins = await _admin_count(db)
     ensure_admin_remains(target_is_admin=True, total_admin_count=total_admins)
+    # ownchart#86: the total count includes disabled admins, so "B disables A,
+    # then A's queued revoke of B" passed the check above and left zero enabled
+    # admins. Require another enabled admin.
+    other_active_admins = int((await db.execute(
+        select(func.count())
+        .select_from(User)
+        .where(User.is_instance_admin.is_(True))
+        .where(User.disabled.is_(False))
+        .where(User.id != target.id)
+    )).scalar_one())
+    if other_active_admins == 0:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "last_active_admin",
+                "message": (
+                    "No other enabled instance administrator would remain. "
+                    "Enable or grant admin to another account before "
+                    "revoking this one."
+                ),
+            },
+        )
 
     target.is_instance_admin = False
     db.add(AuditEvent(

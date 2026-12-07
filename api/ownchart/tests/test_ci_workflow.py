@@ -537,3 +537,95 @@ def test_mypy_step_survives_findings_and_fails_on_a_crash(
     assert (result.returncode == 0) is ok, result.stdout + result.stderr
     if ok:
         assert (runner_temp / "lint" / "mypy-base.txt").read_text().startswith("ownchart/a.py")
+
+
+# --- ownchart#86: live-Postgres advisory-lock race tests -----------------------
+
+PG_LOCK_STEP = "Live-Postgres advisory-lock race tests"
+PG_LOCK_TESTS = "ownchart/tests/test_pg_advisory_locks.py"
+
+
+def test_pg_lock_races_run_after_the_migration_gates(ci: Yaml) -> None:
+    job = ci["jobs"]["alembic-check"]
+    names = [step.get("name") for step in job["steps"]]
+    assert names[-1] == PG_LOCK_STEP
+    assert names.index("alembic upgrade head") < names.index(PG_LOCK_STEP)
+    assert names.index("alembic current is the single head") < names.index(PG_LOCK_STEP)
+    # Same job, so the same migrated pgvector service and database URL.
+    assert job["env"]["OWNCHART_DATABASE_URL"].startswith("postgresql+asyncpg://")
+    assert job["permissions"] == {"contents": "read"}
+
+
+def test_pg_lock_step_enables_the_live_tests_and_fails_on_a_skip(ci: Yaml) -> None:
+    step = _step(ci["jobs"]["alembic-check"], PG_LOCK_STEP)
+    assert step["env"]["OWNCHART_LIVE_PG_TESTS"] == "1"
+    assert "OWNCHART_SESSION_SECRET" not in step["env"]  # generated per run
+    script = step["run"]
+    assert "set -euo pipefail" in script
+    assert f"tests={PG_LOCK_TESTS}" in script
+    assert 'pytest "${tests}" --collect-only -q' in script
+    assert 'pytest "${tests}" -v -rs' in script
+    assert "openssl rand -hex 32" in script
+    assert "${{" not in script
+    test_file = (API_ROOT / PG_LOCK_TESTS).read_text()
+    assert 'os.environ.get("OWNCHART_LIVE_PG_TESTS") == "1"' in test_file
+    assert 'os.environ.get("OWNCHART_DATABASE_URL", "")' in test_file
+
+
+PYTEST_PASSED = (
+    "ownchart/tests/test_pg_advisory_locks.py::test_a PASSED\n"
+    "============================== 15 passed in 4.10s ==============================\n"
+)
+PYTEST_SKIPPED = (
+    "ownchart/tests/test_pg_advisory_locks.py::test_a SKIPPED (live Postgres race tests need)\n"
+    "SKIPPED [15] ownchart/tests/test_pg_advisory_locks.py: live Postgres race tests need\n"
+    "============================== 15 skipped in 0.10s =============================\n"
+)
+PYTEST_PARTLY_SKIPPED = (
+    "======================== 14 passed, 1 skipped in 4.00s ========================\n"
+)
+PYTEST_FAILED = "===== 1 failed, 14 passed in 4.00s =====\n"
+PYTEST_NOTHING = "===== no tests ran in 0.01s =====\n"
+
+
+@pytest.mark.parametrize(
+    ("output", "exit_code", "collected", "ok"),
+    [
+        (PYTEST_PASSED, 0, 15, True),
+        (PYTEST_PASSED, 0, 16, False),  # a collected test did not pass
+        (PYTEST_PASSED, 0, 0, False),  # nothing collected
+        (PYTEST_SKIPPED, 0, 15, False),
+        (PYTEST_PARTLY_SKIPPED, 0, 15, False),
+        (PYTEST_FAILED, 1, 15, False),
+        (PYTEST_NOTHING, 0, 15, False),
+    ],
+)
+def test_pg_lock_step_gate(
+    ci: Yaml, tmp_path: Path, output: str, exit_code: int, collected: int, ok: bool
+) -> None:
+    bash = shutil.which("bash")
+    if bash is None or shutil.which("openssl") is None:
+        pytest.skip("bash and openssl needed")
+    script = _step(ci["jobs"]["alembic-check"], PG_LOCK_STEP)["run"]
+    (tmp_path / "out.txt").write_text(output)
+    (tmp_path / "collect.txt").write_text(f"{PG_LOCK_TESTS}::test_a\n" * collected)
+    stub = tmp_path / "uv"
+    stub.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in *--collect-only*) cat "'
+        + str(tmp_path / "collect.txt")
+        + '"; exit 0;; esac\n'
+        f'cat "{tmp_path / "out.txt"}"\nexit {exit_code}\n'
+    )
+    stub.chmod(0o755)
+    runner_temp = tmp_path / "rt"
+    runner_temp.mkdir()
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "RUNNER_TEMP": str(runner_temp),
+    }
+    result = subprocess.run(  # noqa: S603 - bash running the ci.yml step under test
+        [bash, "-e", "-c", script], env=env, capture_output=True, text=True
+    )
+    assert (result.returncode == 0) is ok, result.stdout + result.stderr
