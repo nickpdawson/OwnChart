@@ -1,7 +1,13 @@
-# Dependabot — weekly dependency updates for the three ecosystems OwnChart
-# ships from. Minor/patch bumps are grouped into a single PR per ecosystem to
+# Dependabot — weekly dependency updates for the ecosystems OwnChart ships
+# from. Minor/patch bumps are grouped into a single PR per ecosystem to
 # keep review noise low; majors open individually so breaking changes get a
-# dedicated review. Security updates always open regardless of schedule.
+# dedicated review. Actions and the two image ecosystems group everything
+# that is allowed through (an image bump is often digest-only, with no
+# semver step to sort by). The image entries ignore the version jumps CI
+# would not catch: ci.yml builds no images, so a python 3.12 -> 3.13
+# runtime under the 3.12 uv builder venv would pass CI and break the api
+# at import on the next deploy. Those bumps are made by hand.
+# Security updates always open regardless of schedule.
 #
 # The `pip` ecosystem understands uv projects (pyproject.toml + uv.lock).
 version: 2
@@ -47,5 +53,54 @@ updates:
       prefix: "ci(actions)"
     groups:
       actions-all:
+        patterns:
+          - "*"
+
+  # Base images — the tag + sha256 digest pins in api/Dockerfile and
+  # web/Dockerfile (ownchart#47). Without this the digests never move.
+  - package-ecosystem: docker
+    directories:
+      - /api
+      - /web
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(docker)"
+    ignore:
+      # Runtime and builder (uv ...-python3.12) must move together.
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # Dependabot names it without the registry.
+      - dependency-name: astral-sh/uv
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
+    groups:
+      docker-images:
+        patterns:
+          - "*"
+
+  # Stack images — postgres and redis pins in infra/docker-compose*.yml.
+  # .github/workflows/ci.yml (alembic-check) pins the same postgres ref and
+  # test_ci_workflow.py fails until it matches, so a postgres bump PR needs
+  # that one line edited by hand before it goes green.
+  - package-ecosystem: docker-compose
+    directory: /infra
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(compose)"
+    ignore:
+      # Redis 8 changes the licence; a pgvector major is a deliberate move.
+      - dependency-name: redis
+        update-types: ["version-update:semver-major"]
+      - dependency-name: pgvector/pgvector
+        update-types: ["version-update:semver-major"]
+    groups:
+      compose-images:
         patterns:
           - "*"

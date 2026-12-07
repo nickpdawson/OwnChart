@@ -153,10 +153,16 @@ def test_order_build_backup_migrate_up(deploy: Deploy) -> None:
     assert sum(e.startswith("COMPOSE_UP") for e in ev) == 1
     for flag in ("--rm", "-T", "--no-deps", "migrate"):
         assert flag in ev[migrate].split()
-    # postgres is brought up on its own, without recreation, right before
-    # the migration
+    # postgres is brought up on its own right before the migration, after
+    # the backup. It may be recreated there (ownchart#103): compose does that
+    # only when its config or networks changed, e.g. the move onto the
+    # internal data network.
     assert ev[migrate - 1].startswith("PG_ONLY_UP")
-    assert "--no-recreate" in ev[migrate - 1] and "--wait" in ev[migrate - 1]
+    assert check < migrate - 1
+    pg_up = ev[migrate - 1].split()
+    assert "--wait" in pg_up and pg_up[-1] == "postgres"
+    assert "--no-recreate" not in pg_up
+    assert "--force-recreate" not in pg_up
     # the rollout does not rebuild
     assert "--build" not in ev[up]
 
@@ -271,8 +277,15 @@ def test_demo_deploy_migrates_before_up(tmp_path: Path) -> None:
     r = d.run_demo()
     assert r.returncode == 0, r.stderr
     ev = d.events()
-    assert _first(ev, "COMPOSE_BUILD") < _first(ev, "MIGRATE") < _first(ev, "COMPOSE_UP")
+    migrate = _first(ev, "MIGRATE")
+    assert _first(ev, "COMPOSE_BUILD") < migrate < _first(ev, "COMPOSE_UP")
     assert "--build" not in ev[_first(ev, "COMPOSE_UP")]
+    # Same as deploy.sh: postgres alone, allowed to recreate (ownchart#103).
+    assert ev[migrate - 1].startswith("PG_ONLY_UP")
+    pg_up = ev[migrate - 1].split()
+    assert "--wait" in pg_up and pg_up[-1] == "postgres"
+    assert "--no-recreate" not in pg_up
+    assert "--force-recreate" not in pg_up
 
 
 def test_demo_migration_failure_aborts_before_up(tmp_path: Path) -> None:
