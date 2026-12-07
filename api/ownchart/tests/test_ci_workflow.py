@@ -11,8 +11,15 @@ block is looked up under both keys.
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import shutil
+import subprocess
+import sys
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -20,6 +27,9 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CI_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 RELEASE_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
+
+# A parsed workflow, job or step mapping.
+Yaml = dict[Any, Any]  # keys are Any: PyYAML reads a bare `on` as True
 
 SHA_PIN = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 
@@ -29,13 +39,13 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _load(path: Path) -> dict:
-    data = yaml.safe_load(path.read_text())
+def _load(path: Path) -> Yaml:
+    data: Yaml = yaml.safe_load(path.read_text())
     assert isinstance(data, dict), f"{path.name} did not parse to a mapping"
     return data
 
 
-def _triggers(workflow: dict) -> dict:
+def _triggers(workflow: Yaml) -> Yaml:
     triggers = workflow.get("on", workflow.get(True))
     assert isinstance(triggers, dict), "workflow `on:` must be a mapping"
     return triggers
@@ -61,7 +71,7 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     return re.compile("^" + "".join(out) + "$")
 
 
-def _push_runs_for_branch(push: dict, branch: str) -> bool:
+def _push_runs_for_branch(push: Yaml, branch: str) -> bool:
     """Evaluate a push trigger's branch filters for one branch name."""
     if "branches" in push:
         return any(_glob_to_regex(p).match(branch) for p in push["branches"])
@@ -73,7 +83,7 @@ def _push_runs_for_branch(push: dict, branch: str) -> bool:
     return True
 
 
-def _push_runs_for_tag(push: dict, tag: str) -> bool:
+def _push_runs_for_tag(push: Yaml, tag: str) -> bool:
     """Evaluate a push trigger's tag filters for one tag name."""
     if "tags" in push:
         return any(_glob_to_regex(p).match(tag) for p in push["tags"])
@@ -86,18 +96,18 @@ def _push_runs_for_tag(push: dict, tag: str) -> bool:
 
 
 @pytest.fixture(scope="module")
-def ci() -> dict:
+def ci() -> Yaml:
     return _load(CI_PATH)
 
 
 @pytest.fixture(scope="module")
-def push(ci: dict) -> dict:
+def push(ci: Yaml) -> Yaml:
     push = _triggers(ci).get("push")
     assert isinstance(push, dict), "ci.yml must define a push trigger with filters"
     return push
 
 
-def test_ci_yaml_parses_with_jobs(ci: dict) -> None:
+def test_ci_yaml_parses_with_jobs(ci: Yaml) -> None:
     assert ci.get("name") == "CI"
     assert set(ci["jobs"]) >= {"api-tests", "web-build", "dep-audit"}
 
@@ -114,21 +124,21 @@ def test_ci_yaml_parses_with_jobs(ci: dict) -> None:
         "beta-3",
     ],
 )
-def test_push_runs_on_any_branch(push: dict, branch: str) -> None:
+def test_push_runs_on_any_branch(push: Yaml, branch: str) -> None:
     assert _push_runs_for_branch(push, branch), f"push to {branch!r} would not run CI"
 
 
-def test_push_is_not_limited_to_dev_and_main(push: dict) -> None:
+def test_push_is_not_limited_to_dev_and_main(push: Yaml) -> None:
     assert push.get("branches") != ["dev", "main"]
     assert "branches-ignore" not in push
 
 
 @pytest.mark.parametrize("tag", ["v0.1.0-beta3", "v1.0.0", "backup/main-pre-beta3-20261206"])
-def test_tag_push_does_not_run_ci(push: dict, tag: str) -> None:
+def test_tag_push_does_not_run_ci(push: Yaml, tag: str) -> None:
     assert not _push_runs_for_tag(push, tag), f"tag {tag!r} would double-run CI"
 
 
-def test_pull_request_targets_dev_and_main_only(ci: dict) -> None:
+def test_pull_request_targets_dev_and_main_only(ci: Yaml) -> None:
     pr = _triggers(ci).get("pull_request")
     assert isinstance(pr, dict)
     assert sorted(pr["branches"]) == ["dev", "main"]
@@ -145,7 +155,7 @@ def test_filter_helper_rejects_a_dev_main_only_trigger() -> None:
     assert _push_runs_for_tag({}, "v1.0.0")
 
 
-def test_permissions_are_read_only(ci: dict) -> None:
+def test_permissions_are_read_only(ci: Yaml) -> None:
     assert ci["permissions"] == {"contents": "read"}
     for name, job in ci["jobs"].items():
         perms = job.get("permissions", {})
@@ -154,7 +164,7 @@ def test_permissions_are_read_only(ci: dict) -> None:
             assert level in ("read", "none"), f"job {name} grants {scope}: {level}"
 
 
-def test_concurrency_cancels_per_ref_except_dev_and_main(ci: dict) -> None:
+def test_concurrency_cancels_per_ref_except_dev_and_main(ci: Yaml) -> None:
     conc = ci["concurrency"]
     assert "github.ref" in conc["group"]
     cancel = conc["cancel-in-progress"]
@@ -163,7 +173,7 @@ def test_concurrency_cancels_per_ref_except_dev_and_main(ci: dict) -> None:
     assert cancel == ("${{ github.ref != 'refs/heads/dev' && github.ref != 'refs/heads/main' }}")
 
 
-def test_all_actions_pinned_by_sha(ci: dict) -> None:
+def test_all_actions_pinned_by_sha(ci: Yaml) -> None:
     uses = [
         step["uses"]
         for job in ci["jobs"].values()
@@ -182,3 +192,310 @@ def test_release_verify_ci_still_queries_ci_yml_by_sha() -> None:
     script = release["jobs"]["verify-ci"]["steps"][0]["run"]
     assert "actions/workflows/ci.yml/runs?head_sha=${SHA}" in script
     assert CI_PATH.name == "ci.yml"
+
+
+# --- ownchart#6: quality and migration gates ---------------------------------
+
+COMPOSE_PATH = REPO_ROOT / "infra" / "docker-compose.yml"
+API_ROOT = REPO_ROOT / "api"
+
+
+def _step_runs(job: Yaml) -> list[str]:
+    return [step.get("run", "") for step in job.get("steps", [])]
+
+
+def _step(job: Yaml, name: str) -> Yaml:
+    steps: list[Yaml] = job.get("steps", [])
+    for step in steps:
+        if step.get("name") == name:
+            return step
+    raise AssertionError(f"no step named {name!r}")
+
+
+def test_quality_and_migration_jobs_exist(ci: Yaml) -> None:
+    assert set(ci["jobs"]) >= {"api-lint", "alembic-check"}
+
+
+def test_no_job_or_step_is_allowed_to_fail(ci: Yaml) -> None:
+    for name, job in ci["jobs"].items():
+        assert "continue-on-error" not in job, f"job {name} may not soft-fail"
+        for step in job.get("steps", []):
+            assert "continue-on-error" not in step, f"{name}: {step.get('name')} soft-fails"
+
+
+def test_web_build_lints_and_typechecks_before_building(ci: Yaml) -> None:
+    runs = [r.strip() for r in _step_runs(ci["jobs"]["web-build"]) if r]
+    assert runs == ["npm ci", "npm run lint", "npm run typecheck", "npm run build"]
+    scripts = json.loads((REPO_ROOT / "web" / "package.json").read_text())["scripts"]
+    assert scripts["lint"] == "next lint"
+    assert scripts["typecheck"] == "tsc --noEmit"
+
+
+def test_alembic_check_uses_the_compose_postgres_image(ci: Yaml) -> None:
+    job = ci["jobs"]["alembic-check"]
+    assert job["permissions"] == {"contents": "read"}
+    service = job["services"]["postgres"]
+    compose = yaml.safe_load(COMPOSE_PATH.read_text())
+    assert service["image"] == compose["services"]["postgres"]["image"] == "pgvector/pgvector:pg16"
+    options = service["options"]
+    assert "--health-cmd" in options and "pg_isready" in options
+    assert "--health-retries" in options
+
+
+def test_alembic_check_database_url_matches_the_service(ci: Yaml) -> None:
+    job = ci["jobs"]["alembic-check"]
+    env = job["services"]["postgres"]["env"]
+    url = job["env"]["OWNCHART_DATABASE_URL"]
+    expected = (
+        f"postgresql+asyncpg://{env['POSTGRES_USER']}:{env['POSTGRES_PASSWORD']}"
+        f"@127.0.0.1:5432/{env['POSTGRES_DB']}"
+    )
+    assert url == expected
+    assert "5432:5432" in job["services"]["postgres"]["ports"]
+    # env.py replaces alembic.ini's URL with Settings.database_url.
+    env_py = (API_ROOT / "alembic" / "env.py").read_text()
+    assert 'set_main_option("sqlalchemy.url", get_settings().database_url)' in env_py
+
+
+def test_alembic_check_steps_gate_heads_upgrade_and_current(ci: Yaml) -> None:
+    job = ci["jobs"]["alembic-check"]
+    heads = _step(job, "Require exactly one alembic head")["run"]
+    assert "alembic heads" in heads
+    assert "grep -c '(head)'" in heads
+    assert "-ne 1 ]" in heads
+    assert "alembic current" in _step(job, "Database starts empty")["run"]
+    assert (
+        _step(job, "alembic upgrade head")["run"].strip() == "uv run --frozen alembic upgrade head"
+    )
+    current = _step(job, "alembic current is the single head")["run"]
+    assert "awk 'NR == 1 {print $1}'" in current
+    assert '[ "${rev}" != "${ALEMBIC_HEAD}" ]' in current
+    assert '[ "${lines}" -ne 1 ]' in current
+
+
+def test_migration_graph_has_one_head_today() -> None:
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    cfg = Config(str(API_ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(API_ROOT / "alembic"))
+    heads = ScriptDirectory.from_config(cfg).get_heads()
+    assert len(heads) == 1, f"alembic has {len(heads)} heads: {heads}"
+
+
+def test_api_lint_checks_out_full_history_and_runs_both_tools(ci: Yaml) -> None:
+    job = ci["jobs"]["api-lint"]
+    assert job["permissions"] == {"contents": "read"}
+    checkout = job["steps"][0]
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert checkout["with"]["fetch-depth"] == 0
+    ruff = _step(job, "Ruff (head + base)")["run"]
+    assert ruff.count("check . --output-format=json --exit-zero") == 2
+    mypy = _step(job, "Mypy (head + base)")["run"]
+    assert '"${mypy}" ownchart' in mypy
+    assert "-gt 1 ]" in mypy  # a mypy crash (exit 2) fails the job
+    assert _step(job, "Fail on new ruff or mypy findings")["shell"] == "python {0}"
+    # The runner resolves a shell program on PATH only; the venv goes there first.
+    names = [step.get("name") for step in job["steps"]]
+    assert names.index("Put the api venv on PATH") < names.index(
+        "Fail on new ruff or mypy findings"
+    )
+    path_step = _step(job, "Put the api venv on PATH")["run"]
+    assert path_step.strip() == 'echo "${GITHUB_WORKSPACE}/api/.venv/bin" >> "${GITHUB_PATH}"'
+
+
+def test_api_lint_base_resolution_covers_each_event(ci: Yaml) -> None:
+    script = _step(ci["jobs"]["api-lint"], "Resolve base commit")["run"]
+    assert "pull_request)" in script and "git rev-parse HEAD^1" in script
+    assert "0000000000000000000000000000000000000000" in script
+    assert 'git cat-file -e "${BEFORE}^{commit}"' in script
+    assert "git merge-base HEAD origin/dev" in script
+    assert 'git worktree add --detach "${RUNNER_TEMP}/base"' in script
+    # Event fields arrive through env, never interpolated into the script.
+    assert "${{" not in script
+
+
+# The comparison step is a Python program inside ci.yml. Run the real thing
+# against a throwaway git repo and hand-made tool output.
+
+
+GIT = shutil.which("git") or "git"
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(  # noqa: S603 - fixed git binary, test-owned args
+        [GIT, "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _ruff_json(root: Path, items: Findings) -> str:
+    return json.dumps([{"filename": str(root / f), "code": c} for f, c in items])
+
+
+def _mypy_txt(items: Findings) -> str:
+    lines = [f"{f}:{i + 1}: error: Something is wrong  [{c}]" for i, (f, c) in enumerate(items)]
+    lines.append("ownchart/a.py:9: note: See https://example.invalid for more")
+    return "\n".join(lines) + "\n"
+
+
+Findings = Sequence[tuple[str, str | None]]
+
+
+class Ratchet:
+    """Runs the comparison step against hand-made tool output."""
+
+    def __init__(self, repo: Path, run: Callable[..., subprocess.CompletedProcess[str]]) -> None:
+        self.repo = repo
+        self._run = run
+
+    def __call__(
+        self,
+        base_ruff: Findings,
+        head_ruff: Findings,
+        base_mypy: Findings | None = None,
+        head_mypy: Findings | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        return self._run(base_ruff, head_ruff, base_mypy, head_mypy)
+
+
+@pytest.fixture
+def ratchet(ci: Yaml, tmp_path: Path) -> Ratchet:
+    script = _step(ci["jobs"]["api-lint"], "Fail on new ruff or mypy findings")["run"]
+    repo = tmp_path / "ws"
+    (repo / "api" / "ownchart").mkdir(parents=True)
+    (repo / "api" / "ownchart" / "a.py").write_text("x = 1\n")
+    (repo / "api" / "ownchart" / "gone.py").write_text("y = 2\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "base")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+    runner_temp = tmp_path / "rt"
+    (runner_temp / "lint").mkdir(parents=True)
+    (runner_temp / "base" / "api").mkdir(parents=True)
+
+    def run(
+        base_ruff: Findings,
+        head_ruff: Findings,
+        base_mypy: Findings | None,
+        head_mypy: Findings | None,
+    ) -> subprocess.CompletedProcess[str]:
+        lint = runner_temp / "lint"
+        (lint / "ruff-base.json").write_text(_ruff_json(runner_temp / "base" / "api", base_ruff))
+        (lint / "ruff-head.json").write_text(_ruff_json(repo / "api", head_ruff))
+        (lint / "mypy-base.txt").write_text(_mypy_txt(base_mypy or []))
+        (lint / "mypy-head.txt").write_text(_mypy_txt(head_mypy or []))
+        env = {
+            **os.environ,
+            "GITHUB_WORKSPACE": str(repo),
+            "RUNNER_TEMP": str(runner_temp),
+            "BASE_SHA": base_sha,
+        }
+        return subprocess.run(  # noqa: S603 - the ci.yml step under test
+            [sys.executable, "-c", script], cwd=repo, env=env, capture_output=True, text=True
+        )
+
+    return Ratchet(repo, run)
+
+
+def test_ratchet_passes_when_nothing_changes(ratchet: Ratchet) -> None:
+    debt = [("ownchart/a.py", "E501"), ("ownchart/a.py", "E501")]
+    result = ratchet(debt, debt, debt, debt)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "No new ruff or mypy findings" in result.stdout
+
+
+def test_ratchet_fails_on_a_new_ruff_finding(ratchet: Ratchet) -> None:
+    result = ratchet([("ownchart/a.py", "E501")], [("ownchart/a.py", "E501")] * 2)
+    assert result.returncode == 1
+    assert "::error file=api/ownchart/a.py::ruff E501: 1 → 2" in result.stdout
+
+
+def test_ratchet_fails_on_a_new_file_with_findings(ratchet: Ratchet) -> None:
+    result = ratchet([], [("ownchart/new.py", "F401")])
+    assert result.returncode == 1
+    assert "ruff F401: 0 → 1 in api/ownchart/new.py" in result.stdout
+
+
+def test_ratchet_fails_on_a_new_mypy_error(ratchet: Ratchet) -> None:
+    result = ratchet(
+        [],
+        [],
+        [("ownchart/a.py", "no-untyped-def")],
+        [
+            ("ownchart/a.py", "no-untyped-def"),
+            ("ownchart/a.py", "arg-type"),
+        ],
+    )
+    assert result.returncode == 1
+    assert "mypy arg-type: 0 → 1" in result.stdout
+    assert "no-untyped-def:" not in result.stdout
+
+
+def test_ratchet_counts_a_syntax_error_as_new(ratchet: Ratchet) -> None:
+    # ruff 0.15 reports a parse failure as invalid-syntax; older ones used null.
+    result = ratchet([], [("ownchart/a.py", "invalid-syntax")])
+    assert result.returncode == 1
+    assert "ruff invalid-syntax: 0 → 1" in result.stdout
+    result = ratchet([], [("ownchart/a.py", None)])
+    assert result.returncode == 1
+    assert "ruff syntax-error: 0 → 1" in result.stdout
+
+
+def test_ratchet_nets_a_fix_against_a_new_finding_of_the_same_rule(ratchet: Ratchet) -> None:
+    # Same (file, rule) count: one E501 fixed, another added elsewhere in the file.
+    result = ratchet([("ownchart/a.py", "E501")], [("ownchart/a.py", "E501")])
+    assert result.returncode == 0
+
+
+def test_ratchet_follows_renames_and_ignores_deleted_files(ratchet: Ratchet) -> None:
+    repo = ratchet.repo
+    _git(repo, "mv", "api/ownchart/a.py", "api/ownchart/renamed.py")
+    _git(repo, "rm", "-q", "api/ownchart/gone.py")
+    _git(repo, "commit", "-qm", "rename and delete")
+    base_ruff = [("ownchart/a.py", "E501"), ("ownchart/gone.py", "F401")]
+    head_ruff = [("ownchart/renamed.py", "E501")]
+    base_mypy = [("ownchart/a.py", "no-untyped-def")]
+    head_mypy = [("ownchart/renamed.py", "no-untyped-def")]
+    result = ratchet(base_ruff, head_ruff, base_mypy, head_mypy)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_ratchet_follows_a_rename_to_a_non_ascii_path(ratchet: Ratchet) -> None:
+    repo = ratchet.repo
+    _git(repo, "mv", "api/ownchart/a.py", "api/ownchart/héllo.py")
+    _git(repo, "commit", "-qm", "non-ascii rename")
+    result = ratchet([("ownchart/a.py", "E501")], [("ownchart/héllo.py", "E501")])
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+# The alembic `current` gate, run with a stub `uv` that prints canned output.
+
+
+@pytest.mark.parametrize(
+    ("current", "ok"),
+    [
+        ("0057_x (head)", True),
+        ("0057_x (head) (mergepoint)", True),
+        ("0056_y", False),
+        ("0057_x (head)\n0058_z (head)", False),
+        ("", False),
+    ],
+)
+def test_alembic_current_gate(ci: Yaml, tmp_path: Path, current: str, ok: bool) -> None:
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash not available")
+    script = _step(ci["jobs"]["alembic-check"], "alembic current is the single head")["run"]
+    stub = tmp_path / "uv"
+    (tmp_path / "out.txt").write_text(current + ("\n" if current else ""))
+    stub.write_text(f'#!/bin/sh\ncat "{tmp_path / "out.txt"}"\n')
+    stub.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "ALEMBIC_HEAD": "0057_x"}
+    result = subprocess.run(  # noqa: S603 - bash running the ci.yml step under test
+        [bash, "-c", script], env=env, capture_output=True, text=True
+    )
+    assert (result.returncode == 0) is ok, result.stdout + result.stderr
