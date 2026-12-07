@@ -35,11 +35,7 @@ Posture pinned here:
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
-
-import pytest
-
 
 # ---------------------------------------------------------------------------
 # 1. Constants

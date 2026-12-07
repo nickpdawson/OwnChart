@@ -20,8 +20,8 @@ import pytest
 from PIL import Image
 
 from ownchart.ingest import images, limits, pdf
-from .conftest import authed_client
 
+from .conftest import authed_client
 
 # ---------------------------------------------------------------------------
 # Stubs — version-independent stand-ins for UploadFile / Request.
@@ -91,7 +91,9 @@ def test_verify_signature_image_declared_png_but_pdf_rejects():
 def test_verify_signature_image_declared_png_but_jpeg_rejects():
     # Right family, wrong specific type: JPEG bytes declared as PNG.
     with pytest.raises(limits.HTTPException) as ei:
-        limits.verify_upload_signature(b"\xff\xd8\xff\xe0" + b"\x00" * 16, "image/png", kind="image")
+        limits.verify_upload_signature(
+            b"\xff\xd8\xff\xe0" + b"\x00" * 16, "image/png", kind="image"
+        )
     assert ei.value.status_code == 422
     assert ei.value.detail["code"] == limits.CODE_UNSUPPORTED_MEDIA
 
@@ -103,7 +105,9 @@ def test_verify_signature_image_matching_type_ok():
 def test_verify_signature_unknown_bytes_deferred_to_decoder():
     # An unsniffable-but-plausible image body is allowed through — the decoder
     # is the final authority. Must not raise.
-    limits.verify_upload_signature(b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c", "image/heic", kind="image")
+    limits.verify_upload_signature(
+        b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c", "image/heic", kind="image"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -130,7 +134,8 @@ def test_declared_length_within_slack_passes():
 def test_declared_length_absent_or_garbage_passes():
     limits.reject_if_declared_length_over(_FakeRequest([]), 1024)  # type: ignore[arg-type]
     limits.reject_if_declared_length_over(
-        _FakeRequest([], headers={"content-length": "not-a-number"}), 1024,  # type: ignore[arg-type]
+        _FakeRequest([], headers={"content-length": "not-a-number"}),  # type: ignore[arg-type]
+        1024,
     )
 
 
@@ -328,7 +333,10 @@ def test_auto_export_file_oversized_returns_413(app_fixture, monkeypatch):
 def test_ccda_too_many_files_returns_413(app_fixture, monkeypatch):
     monkeypatch.setattr(limits, "max_files_per_request", lambda: 2)
     client = authed_client(app_fixture, role="caregiver")
-    files = [("files", (f"c{i}.xml", b"<?xml ?><ClinicalDocument/>", "application/xml")) for i in range(3)]
+    files = [
+        ("files", (f"c{i}.xml", b"<?xml ?><ClinicalDocument/>", "application/xml"))
+        for i in range(3)
+    ]
     resp = client.post("/api/sources/ccda", files=files)
     assert resp.status_code == 413
     assert resp.json()["detail"]["code"] == limits.CODE_TOO_MANY_FILES

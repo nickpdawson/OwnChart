@@ -254,8 +254,13 @@ async def get_directory(vendor: str, force_refresh: bool = False) -> list[Direct
     if not force_refresh and _is_fresh(cache):
         try:
             return _deserialize(json.loads(cache.read_text()))
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            # A corrupt cache falls through to a fresh download.
+            log.warning(
+                "provider_directory_cache_unreadable",
+                vendor=vendor,
+                error_type=type(e).__name__,
+            )
     entries = await _download(vendor)
     cache.parent.mkdir(parents=True, exist_ok=True)
     cache.write_text(json.dumps(_serialize(entries)))

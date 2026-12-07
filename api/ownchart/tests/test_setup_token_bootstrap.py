@@ -28,7 +28,6 @@ from ownchart.core.app_config import AppConfig, AuthConfig, InstanceConfig
 from ownchart.models.base import new_uuid
 from ownchart.routes import auth as auth_routes
 
-
 # ---------------------------------------------------------------------------
 # Shared fakes
 

@@ -22,12 +22,12 @@ from __future__ import annotations
 
 import inspect
 import uuid
-from typing import Callable
+from collections.abc import Callable
+from datetime import UTC
 
 import pytest
 
 from ownchart.tests.conftest import authed_client, denied_client
-
 
 # ---------------------------------------------------------------------------
 # /api/timeline
@@ -39,7 +39,10 @@ TIMELINE_ENDPOINTS: list[tuple[str, str, Callable[[], str]]] = [
      lambda: "/api/timeline/period?start=2024-01-01T00:00:00Z&end=2025-01-01T00:00:00Z"),
     ("notable-events", "GET", lambda: "/api/timeline/notable-events"),
     ("period-cluster-facts", "GET",
-     lambda: "/api/timeline/period/cluster/facts?start=2024-01-01T00:00:00Z&end=2025-01-01T00:00:00Z&cluster_id=abc123"),
+     lambda: (
+         "/api/timeline/period/cluster/facts"
+         "?start=2024-01-01T00:00:00Z&end=2025-01-01T00:00:00Z&cluster_id=abc123"
+     )),
 ]
 
 
@@ -67,6 +70,7 @@ def test_timeline_403_on_no_memberships(
 
 def test_timeline_handler_signatures_include_auth_context():
     from typing import get_type_hints
+
     from ownchart.core.auth_context import AuthContext
     from ownchart.routes.timeline import (
         get_notable_events,
@@ -138,6 +142,7 @@ def test_home_refresh_403_insufficient_role_for_viewer(app_fixture):
 
 def test_home_handler_signatures_include_auth_context():
     from typing import get_type_hints
+
     from ownchart.core.auth_context import AuthContext
     from ownchart.routes.home_ai import (
         get_home_ai_partner,
@@ -177,15 +182,16 @@ def test_home_insight_cache_key_has_three_dimensions():
     day_iso). Two records under the same user must cache
     independently — same user switching records should NOT see
     the same body."""
+    from datetime import datetime
+
     from ownchart.routes.home_ai import _INSIGHT_CACHE, HomeInsight
-    from datetime import datetime, timezone
 
     user_id = uuid.uuid4()
     rec_a = uuid.uuid4()
     rec_b = uuid.uuid4()
     day = "2026-05-18"
-    a = HomeInsight(body="A", generated_at=datetime.now(timezone.utc))
-    b = HomeInsight(body="B", generated_at=datetime.now(timezone.utc))
+    a = HomeInsight(body="A", generated_at=datetime.now(UTC))
+    b = HomeInsight(body="B", generated_at=datetime.now(UTC))
     _INSIGHT_CACHE[(user_id, rec_a, day)] = a
     _INSIGHT_CACHE[(user_id, rec_b, day)] = b
     try:
@@ -209,8 +215,8 @@ DISCOVER_READ_ENDPOINTS: list[tuple[str, str, Callable[[], str]]] = [
 ]
 
 DISCOVER_WRITE_ENDPOINTS: list[tuple[str, str, Callable[[], str]]] = [
-    ("dismiss", "POST", lambda: f"/api/discover/dense_period:2024/dismiss"),
-    ("undismiss", "POST", lambda: f"/api/discover/dense_period:2024/undismiss"),
+    ("dismiss", "POST", lambda: "/api/discover/dense_period:2024/dismiss"),
+    ("undismiss", "POST", lambda: "/api/discover/dense_period:2024/undismiss"),
 ]
 
 
@@ -244,6 +250,7 @@ def test_discover_write_403_on_denial(
 
 def test_discover_handler_signatures_include_auth_context():
     from typing import get_type_hints
+
     from ownchart.core.auth_context import AuthContext
     from ownchart.routes.discover import (
         dismiss_discover_item,

@@ -277,7 +277,14 @@ _FACT_TYPE_SYNONYMS: dict[str, tuple[str, ...]] = {
     ),
     "lab_result": ("lab", "labs", "labwork", "bloodwork"),
     "imaging_study": ("imaging", "scan", "scans", "xray", "x-ray", "mri", "ct"),
-    "provider_relationship": ("provider", "providers", "doctor", "doctors", "physician", "physicians"),
+    "provider_relationship": (
+        "provider",
+        "providers",
+        "doctor",
+        "doctors",
+        "physician",
+        "physicians",
+    ),
     # 2026-05-16: vision-extracted vaccination cards produce facts
     # with brand-name labels (`COMIRNATY 2025-2026 PFIZER ...`,
     # `FLUARIX 2025-2026 GSK ...`) that don't contain the tokens

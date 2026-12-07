@@ -31,7 +31,7 @@ in batches.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field
@@ -161,7 +161,7 @@ async def create_push_token(
         label=body.label.strip()[:128],
         token_hash=hash_token(raw),
         scopes=scopes,
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
     )
     db.add(row)
     await db.commit()
@@ -224,7 +224,7 @@ async def revoke_push_token(
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
     if row.revoked_at is None:
-        row.revoked_at = datetime.now(timezone.utc)
+        row.revoked_at = datetime.now(UTC)
         await db.commit()
     return None
 
@@ -294,7 +294,7 @@ async def push_auto_export(
 
         blob = await storage.write_blob(_stream(), suffix=".json")
 
-        ts = datetime.now(timezone.utc)
+        ts = datetime.now(UTC)
         src_id = uuid.uuid4()
         src = SourceDocument(
             id=src_id,

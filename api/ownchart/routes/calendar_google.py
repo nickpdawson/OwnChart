@@ -45,7 +45,7 @@ Doctrine pins enforced at the route layer:
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
@@ -70,7 +70,6 @@ from ..ingest.google_calendar import (
     build_authorize_url,
     exchange_code_for_token,
     fetch_userinfo,
-    google_event_to_wire,  # re-exported for tests; not used in this module
     granted_scope_is_read_only,
     is_google_calendar_configured,
     list_calendars,
@@ -248,7 +247,7 @@ async def callback(
     access_token = tok["access_token"]
     refresh_token = tok["refresh_token"]
     expires_in = int(tok.get("expires_in") or 3600)
-    expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in)
+    expires_at = datetime.now(UTC) + timedelta(seconds=expires_in)
 
     # Fetch the granting account email so we can dedupe by account.
     try:
@@ -269,7 +268,7 @@ async def callback(
     # re-consent under the same Google account refreshes the row.
     enc_refresh = encrypt(refresh_token)
     enc_access = encrypt(access_token)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     stmt = (
         pg_insert(CalendarOAuthCredential.__table__)
         .values(
@@ -437,7 +436,7 @@ async def bind_calendar(
     if cred is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     stmt = (
         pg_insert(CalendarSource.__table__)
         .values(

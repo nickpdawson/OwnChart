@@ -12,13 +12,17 @@ key-emit logic protect against accidental regressions.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from ownchart.ingest.auto_export import AutoExportIngest, _emit_medication
 
 
 def _ts(iso: str) -> datetime:
-    return datetime.fromisoformat(iso).replace(tzinfo=timezone.utc) if "+" not in iso else datetime.fromisoformat(iso)
+    return (
+        datetime.fromisoformat(iso).replace(tzinfo=UTC)
+        if "+" not in iso
+        else datetime.fromisoformat(iso)
+    )
 
 
 def _emit(displayText: str, status: str, start_iso: str) -> str | None:

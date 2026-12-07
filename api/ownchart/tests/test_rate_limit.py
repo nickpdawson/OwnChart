@@ -22,7 +22,6 @@ from ownchart.core.rate_limit import (
     window_start,
 )
 
-
 # ---------------------------------------------------------------------------
 # Pure window math
 

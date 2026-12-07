@@ -54,7 +54,10 @@ class OpenAIProvider(LlmProvider):
         from openai import AsyncOpenAI
 
         client = AsyncOpenAI(api_key=request.api_key_override or _api_key())
-        messages = [{"role": "system", "content": request.system}, *_translate_messages(request.messages)]
+        messages = [
+            {"role": "system", "content": request.system},
+            *_translate_messages(request.messages),
+        ]
         kwargs: dict[str, Any] = {
             "model": request.model,
             "messages": messages,

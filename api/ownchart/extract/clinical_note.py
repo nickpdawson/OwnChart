@@ -21,7 +21,7 @@ import re
 import unicodedata
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -157,7 +157,7 @@ def _date_from_emit(date_str: str | None) -> datetime | None:
         try:
             dt = datetime.strptime(s, fmt)
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(tzinfo=UTC)
             return dt
         except ValueError:
             continue
@@ -206,7 +206,6 @@ def _read_plaintext(source: SourceDocument) -> str:
     settings = get_settings()
     # storage_uri is "/data/evidence/<hash[:2]>/<hash[2:4]>/<hash>.ext"
     # inside the container; on the host it lives under OWNCHART_DATA_DIR.
-    raw_path = (source.storage_uri or "").lstrip("/")
     # storage_uri stored is the container path "/data/...". Inside the
     # container the prefix IS /data; outside we'd need data_dir +
     # path[len('/data'):]. Try container path first, fall back to
@@ -614,7 +613,7 @@ async def extract_clinical_note(
     # Stamp the source so the backfill / inbox knows we processed it.
     rm = dict(source.raw_metadata or {})
     rm["extraction_status"] = "completed"
-    rm["extraction_run_at"] = datetime.now(timezone.utc).isoformat()
+    rm["extraction_run_at"] = datetime.now(UTC).isoformat()
     rm["extraction_fact_count"] = fact_count
     rm["extraction_method"] = "claude_clinical_note_v1"
     if emitted.get("notes_to_reviewer"):

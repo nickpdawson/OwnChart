@@ -36,7 +36,7 @@ from __future__ import annotations
 import secrets
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from itsdangerous import (
@@ -46,7 +46,6 @@ from itsdangerous import (
 )
 
 from .config import get_settings
-
 
 # Stable salt to keep oauth-state signatures distinct from
 # session-cookie signatures (which share the same SESSION_SECRET).
@@ -111,7 +110,7 @@ def sign_oauth_state(
         "user_id": str(user_id),
         "person_record_id": str(person_record_id),
         "csrf_nonce": csrf_nonce or generate_csrf_nonce(),
-        "started_at": (started_at or datetime.now(timezone.utc)).isoformat(),
+        "started_at": (started_at or datetime.now(UTC)).isoformat(),
     }
     if oauth_session_id is not None:
         payload["oauth_session_id"] = str(oauth_session_id)

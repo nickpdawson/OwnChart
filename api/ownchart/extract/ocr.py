@@ -40,7 +40,11 @@ def ocr_image(image_path: str, page_number: int = 0, lang: str = "eng") -> PageO
         text = pytesseract.image_to_string(img, lang=lang) or ""
         try:
             data = pytesseract.image_to_data(img, lang=lang, output_type=pytesseract.Output.DICT)
-            confs = [int(c) for c in data.get("conf", []) if c not in ("-1", "", None) and str(c).strip().lstrip("-").isdigit()]
+            confs = [
+                int(c)
+                for c in data.get("conf", [])
+                if c not in ("-1", "", None) and str(c).strip().lstrip("-").isdigit()
+            ]
             confs = [c for c in confs if c >= 0]
             mean_conf = (sum(confs) / len(confs)) if confs else None
         except Exception:  # noqa: BLE001

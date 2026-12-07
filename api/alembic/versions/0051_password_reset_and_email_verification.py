@@ -23,8 +23,9 @@ multi-tenant story:
 from __future__ import annotations
 
 import sqlalchemy as sa
-from alembic import op
 from sqlalchemy.dialects import postgresql
+
+from alembic import op
 
 revision = "0051_password_reset_and_email_verification"
 down_revision = "0050_topic_demo_session_scope"

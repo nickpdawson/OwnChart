@@ -23,7 +23,6 @@ from ownchart.models.auto_export_token import AutoExportToken
 
 from .conftest import authed_client
 
-
 # ---------------------------------------------------------------------------
 # CRIT-2 — GET /config role gate + no raw token in the response
 

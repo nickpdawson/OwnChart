@@ -15,6 +15,7 @@ Plus a tiny provider catalog endpoint for the Settings UI:
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime
 from typing import Any
@@ -24,8 +25,6 @@ from pydantic import BaseModel, Field
 from sqlalchemy import or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-
-import re
 
 from ..core.auth_context import AuthContext, get_auth_context, require_role
 from ..core.config import get_settings
@@ -388,8 +387,8 @@ async def create_conversation_route(
         # tripped on 504 / 500 timeouts on Cloudflare and inside the
         # Next.js proxy.
         from ..llm.episode_intelligence import (
-            seed_episode_intelligence_conversation,
             run_episode_intelligence_in_background,
+            seed_episode_intelligence_conversation,
         )
         # Demo-mode visitors get a per-visitor scope stamp so their EI
         # thread doesn't leak into the shared demo account's list.

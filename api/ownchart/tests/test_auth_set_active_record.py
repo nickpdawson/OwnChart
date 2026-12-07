@@ -19,7 +19,7 @@ the classifier + payload composer.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from ownchart.core.auth_context import SESSION_KEY_ACTIVE_RECORD
 from ownchart.models.membership import Membership
@@ -41,8 +41,8 @@ def _record(*, record_id: uuid.UUID, name: str = "Test") -> PersonRecord:
         display_name=name,
         is_self=False,
         created_by_user_id=_u(),
-        created_at=datetime.now(timezone.utc),
-        updated_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
     )
 
 
@@ -52,7 +52,7 @@ def _membership(*, user_id: uuid.UUID, record_id: uuid.UUID) -> Membership:
         user_id=user_id,
         person_record_id=record_id,
         role="caregiver",
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
     )
 
 
@@ -146,7 +146,6 @@ def test_classify_revoked_takes_priority_over_active_lookup_miss():
     """If a membership row exists for the target but isn't in the
     active set (e.g. revoked, or its record is disconnected), the
     response distinguishes it from a never-existed target."""
-    uid = _u()
     target_id = _u()
     # No active memberships at all.
     assert _classify_switch_target(

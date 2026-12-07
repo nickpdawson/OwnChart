@@ -21,7 +21,7 @@ in the integration env.
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from typing import Any
 
 import pytest
@@ -31,7 +31,6 @@ from ownchart.exports.mappers import (
     pictal_health_json_mapper,
 )
 from ownchart.exports.snapshot import ExportSnapshot, _SnapshotFact, _SnapshotRecord
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -68,7 +67,7 @@ def _fact(**overrides) -> _SnapshotFact:
         "extraction_method": "claude_clinical_note_v1",
         "date_provenance": None,
         "historical_status": None,
-        "created_at": datetime(2026, 5, 1, 0, 0, tzinfo=timezone.utc),
+        "created_at": datetime(2026, 5, 1, 0, 0, tzinfo=UTC),
     }
     base.update(overrides)
     return _SnapshotFact(**base)
@@ -76,7 +75,7 @@ def _fact(**overrides) -> _SnapshotFact:
 
 def _snapshot(*, record=None, facts=None) -> ExportSnapshot:
     return ExportSnapshot(
-        generated_at=datetime(2026, 6, 10, 12, 0, tzinfo=timezone.utc),
+        generated_at=datetime(2026, 6, 10, 12, 0, tzinfo=UTC),
         record=record or _record(),
         sources=[],
         facts=facts or [],
@@ -199,11 +198,11 @@ def test_unmapped_fact_type_is_dropped_not_dumped():
 @pytest.mark.parametrize(
     "precision, dt, expected",
     [
-        ("year",       datetime(2018, 1, 1, tzinfo=timezone.utc), "2018"),
-        ("month",      datetime(2018, 3, 1, tzinfo=timezone.utc), "2018-03"),
-        ("day",        datetime(2018, 3, 14, tzinfo=timezone.utc), "2018-03-14"),
-        ("full",       datetime(2018, 3, 14, 9, 30, tzinfo=timezone.utc), "2018-03-14"),
-        (None,         datetime(2018, 3, 14, tzinfo=timezone.utc), "2018-03-14"),
+        ("year",       datetime(2018, 1, 1, tzinfo=UTC), "2018"),
+        ("month",      datetime(2018, 3, 1, tzinfo=UTC), "2018-03"),
+        ("day",        datetime(2018, 3, 14, tzinfo=UTC), "2018-03-14"),
+        ("full",       datetime(2018, 3, 14, 9, 30, tzinfo=UTC), "2018-03-14"),
+        (None,         datetime(2018, 3, 14, tzinfo=UTC), "2018-03-14"),
     ],
 )
 def test_date_precision_preserved(precision, dt, expected):
@@ -245,8 +244,8 @@ def test_status_resolved_when_historical_status_says_so():
 def test_status_resolved_when_date_end_set():
     f = _fact(
         fact_type="condition",
-        date_start=datetime(2020, 1, 1, tzinfo=timezone.utc),
-        date_end=datetime(2022, 6, 1, tzinfo=timezone.utc),
+        date_start=datetime(2020, 1, 1, tzinfo=UTC),
+        date_end=datetime(2022, 6, 1, tzinfo=UTC),
     )
     out = _render(_snapshot(facts=[f]))
     assert out["diagnoses"][0]["status"] == "resolved"
@@ -369,9 +368,9 @@ def test_output_contains_no_credential_or_token_strings():
 
 def test_same_snapshot_yields_byte_identical_output():
     f1 = _fact(fact_type="condition", label="A",
-               date_start=datetime(2024, 1, 1, tzinfo=timezone.utc))
+               date_start=datetime(2024, 1, 1, tzinfo=UTC))
     f2 = _fact(fact_type="condition", label="B",
-               date_start=datetime(2023, 1, 1, tzinfo=timezone.utc))
+               date_start=datetime(2023, 1, 1, tzinfo=UTC))
     snap = _snapshot(facts=[f1, f2])
     a = pictal_health_json_mapper(snap)
     b = pictal_health_json_mapper(snap)
@@ -381,13 +380,13 @@ def test_same_snapshot_yields_byte_identical_output():
 def test_section_ordering_within_is_by_date_then_label():
     """Older first, ties broken by case-insensitive label."""
     f_old = _fact(fact_type="condition", label="Zebra",
-                  date_start=datetime(2020, 1, 1, tzinfo=timezone.utc),
+                  date_start=datetime(2020, 1, 1, tzinfo=UTC),
                   date_precision="day")
     f_mid = _fact(fact_type="condition", label="apple",
-                  date_start=datetime(2022, 1, 1, tzinfo=timezone.utc),
+                  date_start=datetime(2022, 1, 1, tzinfo=UTC),
                   date_precision="day")
     f_new = _fact(fact_type="condition", label="Mango",
-                  date_start=datetime(2024, 1, 1, tzinfo=timezone.utc),
+                  date_start=datetime(2024, 1, 1, tzinfo=UTC),
                   date_precision="day")
     f_undated = _fact(fact_type="condition", label="No date",
                       date_start=None)
@@ -403,6 +402,7 @@ def test_section_ordering_within_is_by_date_then_label():
 
 def test_route_request_literal_includes_pictal_json():
     import inspect
+
     from ownchart.routes import exports as routes_exports
     src = inspect.getsource(routes_exports)
     assert '"pictal_json"' in src, (
@@ -413,6 +413,7 @@ def test_route_request_literal_includes_pictal_json():
 
 def test_route_download_literal_includes_pictal_json():
     import inspect
+
     from ownchart.routes import exports as routes_exports
     src = inspect.getsource(routes_exports)
     assert 'file_type: Literal[' in src and '"pictal_json"' in src, (
@@ -438,6 +439,7 @@ def test_runner_filename_map_includes_pictal_json():
 
 def test_runner_dispatches_pictal_json_branch():
     import inspect
+
     from ownchart.exports import runner
     src = inspect.getsource(runner._text_chunks)
     assert 'file_type == "pictal_json"' in src

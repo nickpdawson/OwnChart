@@ -18,7 +18,6 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from ownchart.llm import anthropic_client as ac

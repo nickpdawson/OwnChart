@@ -27,7 +27,7 @@ filters by `Episode.person_record_id`).
 from __future__ import annotations
 
 import uuid
-from typing import Callable
+from collections.abc import Callable
 
 import pytest
 
@@ -151,6 +151,7 @@ def test_ep_write_403_insufficient_role_for_viewer(
 
 def test_ep_handler_signatures_include_auth_context():
     from typing import get_type_hints
+
     from ownchart.core.auth_context import AuthContext
     from ownchart.routes.episodes import (
         add_episode_alias_route,
@@ -204,7 +205,9 @@ def test_ep_writes_use_caregiver_role_gate():
     require_role('caregiver') is wired. Catches a future refactor
     that accidentally downgrades a write to get_auth_context."""
     import inspect
+
     from fastapi.params import Depends as DependsParam
+
     from ownchart.routes.episodes import (
         add_episode_alias_route,
         attach_candidate_to_episode_route,

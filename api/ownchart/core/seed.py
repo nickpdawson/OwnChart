@@ -10,6 +10,7 @@ is sourced from an env var per row so we don't ship secrets in the seed file.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 
@@ -27,11 +28,11 @@ DEFAULT_SEED_PATH = "/app/infra/connectors.seed.yaml"
 
 async def seed_provider_connectors(db: AsyncSession, path: str | None = None) -> int:
     p = Path(path or os.environ.get("OWNCHART_CONNECTORS_SEED_PATH") or DEFAULT_SEED_PATH)
-    if not p.exists():
+    if not await asyncio.to_thread(p.exists):
         log.info("seed_skipped_missing_file", path=str(p))
         return 0
     try:
-        data = yaml.safe_load(p.read_text())
+        data = yaml.safe_load(await asyncio.to_thread(p.read_text))
     except Exception as e:  # noqa: BLE001
         log.warning("seed_yaml_parse_failed", path=str(p), error=str(e))
         return 0
@@ -57,7 +58,8 @@ async def seed_provider_connectors(db: AsyncSession, path: str | None = None) ->
                 name=row.get("name", slug),
                 ehr_vendor=row.get("ehr_vendor"),
                 fhir_base=row["fhir_base"],
-                scopes=row.get("scopes") or "openid fhirUser launch/patient patient/*.rs offline_access",
+                scopes=row.get("scopes")
+                or "openid fhirUser launch/patient patient/*.rs offline_access",
                 enabled=row.get("enabled", True),
                 client_id=client_id,
             )

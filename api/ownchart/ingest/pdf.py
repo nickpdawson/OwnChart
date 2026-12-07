@@ -232,7 +232,11 @@ async def apply_pdf_pipeline_result(
     """
     ingest = result.ingest
 
-    if refine_source_type and not ingest.pdf_metadata.get("any_page_has_text") and src.source_type == "pdf":
+    if (
+        refine_source_type
+        and not ingest.pdf_metadata.get("any_page_has_text")
+        and src.source_type == "pdf"
+    ):
         src.source_type = "fax_pdf"
 
     existing_q = await db.execute(

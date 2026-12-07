@@ -33,7 +33,6 @@ from unittest.mock import patch
 
 from ownchart.tests.conftest import authed_client, denied_client
 
-
 # ---------------------------------------------------------------------------
 # 1. Route-level 403 propagation
 
@@ -113,7 +112,6 @@ def test_ask_passes_person_record_id_to_search_facts(app_fixture):
         # The route will try to call the LLM after search_facts; we
         # short-circuit by also patching call_with_tool to return a
         # bare empty result so the test stays pure-function.
-        from ownchart.routes.ask import call_with_tool as _real_cwt
         async def _fake_call_with_tool(*a, **kw):
             class _R:
                 tool_input = {"answer": None, "citations": []}
@@ -145,6 +143,7 @@ def test_ask_passes_person_record_id_to_search_facts(app_fixture):
 
 def test_search_facts_signature_includes_person_record_id():
     import inspect
+
     from ownchart.retrieval.topics import search_facts
 
     sig = inspect.signature(search_facts)

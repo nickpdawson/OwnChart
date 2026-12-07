@@ -28,6 +28,7 @@ Down-migration drops both columns and the CHECK constraint.
 from __future__ import annotations
 
 import sqlalchemy as sa
+
 from alembic import op
 
 revision = "0041_calendar_source_sync_status"

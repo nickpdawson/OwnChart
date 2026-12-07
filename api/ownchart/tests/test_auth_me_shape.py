@@ -22,14 +22,12 @@ What this pins:
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from ownchart.models.membership import Membership
 from ownchart.models.person_record import PersonRecord
 from ownchart.models.user import User
 from ownchart.routes.auth import (
-    ActiveRecordOut,
-    MembershipOut,
     _compose_me_response,
 )
 
@@ -61,8 +59,8 @@ def _record(*, record_id: uuid.UUID, name: str, is_self: bool = False) -> Person
         display_name=name,
         is_self=is_self,
         created_by_user_id=_u(),
-        created_at=datetime.now(timezone.utc),
-        updated_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
     )
 
 
@@ -74,7 +72,7 @@ def _membership(
         user_id=user_id,
         person_record_id=record_id,
         role=role,
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
     )
 
 

@@ -56,12 +56,12 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Any, Iterable
+from datetime import UTC, datetime
+from typing import Any
 
 from ..canonical.equivalence import daily_metric_key_from_auto_export
-
 from ..core.logger import get_logger
 
 log = get_logger("ownchart.ingest.auto_export")
@@ -77,29 +77,62 @@ log = get_logger("ownchart.ingest.auto_export")
 # (display label template, HealthKit identifier) tuples; the label
 # template uses Python str.format() with `value` and `units`.
 _DAILY_METRICS: dict[str, tuple[str, str]] = {
-    "step_count":            ("Daily steps: {value:,.0f}",                "HKQuantityTypeIdentifierStepCount"),
-    "active_energy":         ("Active energy: {value:,.0f} {units}",      "HKQuantityTypeIdentifierActiveEnergyBurned"),
-    "basal_energy_burned":   ("Resting energy: {value:,.0f} {units}",     "HKQuantityTypeIdentifierBasalEnergyBurned"),
-    "apple_exercise_time":   ("Exercise time: {value:.0f} {units}",       "HKQuantityTypeIdentifierAppleExerciseTime"),
-    "apple_stand_hours":     ("Stand hours: {value:.0f}",                 "HKCategoryTypeIdentifierAppleStandHour"),
-    "apple_stand_time":      ("Stand time: {value:.0f} {units}",          "HKQuantityTypeIdentifierAppleStandTime"),
-    "flights_climbed":       ("Flights climbed: {value:.0f}",             "HKQuantityTypeIdentifierFlightsClimbed"),
-    "walking_running_distance": ("Walking + running: {value:.2f} {units}", "HKQuantityTypeIdentifierDistanceWalkingRunning"),
-    "heart_rate":            ("Heart rate avg/min/max",                   "HKQuantityTypeIdentifierHeartRate"),
-    "resting_heart_rate":    ("Resting HR: {value:.0f} {units}",          "HKQuantityTypeIdentifierRestingHeartRate"),
-    "heart_rate_variability": ("HRV (SDNN): {value:.0f} {units}",         "HKQuantityTypeIdentifierHeartRateVariabilitySDNN"),
-    "vo2_max":               ("VO₂ max: {value:.1f} {units}",             "HKQuantityTypeIdentifierVO2Max"),
-    "respiratory_rate":      ("Respiratory rate: {value:.1f} {units}",    "HKQuantityTypeIdentifierRespiratoryRate"),
-    "blood_oxygen_saturation": ("SpO₂: {value:.1%}",                      "HKQuantityTypeIdentifierOxygenSaturation"),
-    "body_temperature":      ("Body temp: {value:.1f} {units}",           "HKQuantityTypeIdentifierBodyTemperature"),
+    "step_count": ("Daily steps: {value:,.0f}", "HKQuantityTypeIdentifierStepCount"),
+    "active_energy": (
+        "Active energy: {value:,.0f} {units}",
+        "HKQuantityTypeIdentifierActiveEnergyBurned",
+    ),
+    "basal_energy_burned": (
+        "Resting energy: {value:,.0f} {units}",
+        "HKQuantityTypeIdentifierBasalEnergyBurned",
+    ),
+    "apple_exercise_time": (
+        "Exercise time: {value:.0f} {units}",
+        "HKQuantityTypeIdentifierAppleExerciseTime",
+    ),
+    "apple_stand_hours": ("Stand hours: {value:.0f}", "HKCategoryTypeIdentifierAppleStandHour"),
+    "apple_stand_time": (
+        "Stand time: {value:.0f} {units}",
+        "HKQuantityTypeIdentifierAppleStandTime",
+    ),
+    "flights_climbed": ("Flights climbed: {value:.0f}", "HKQuantityTypeIdentifierFlightsClimbed"),
+    "walking_running_distance": (
+        "Walking + running: {value:.2f} {units}",
+        "HKQuantityTypeIdentifierDistanceWalkingRunning",
+    ),
+    "heart_rate": ("Heart rate avg/min/max", "HKQuantityTypeIdentifierHeartRate"),
+    "resting_heart_rate": (
+        "Resting HR: {value:.0f} {units}",
+        "HKQuantityTypeIdentifierRestingHeartRate",
+    ),
+    "heart_rate_variability": (
+        "HRV (SDNN): {value:.0f} {units}",
+        "HKQuantityTypeIdentifierHeartRateVariabilitySDNN",
+    ),
+    "vo2_max": ("VO₂ max: {value:.1f} {units}", "HKQuantityTypeIdentifierVO2Max"),
+    "respiratory_rate": (
+        "Respiratory rate: {value:.1f} {units}",
+        "HKQuantityTypeIdentifierRespiratoryRate",
+    ),
+    "blood_oxygen_saturation": ("SpO₂: {value:.1%}", "HKQuantityTypeIdentifierOxygenSaturation"),
+    "body_temperature": (
+        "Body temp: {value:.1f} {units}",
+        "HKQuantityTypeIdentifierBodyTemperature",
+    ),
     # Body metrics — these are typically infrequent (weekly+) so we
     # still write one fact per measurement. Treated as daily here for
     # simplicity; the data array usually has one entry per day max.
-    "weight_body_mass":      ("Weight: {value:.1f} {units}",              "HKQuantityTypeIdentifierBodyMass"),
-    "body_mass_index":       ("BMI: {value:.1f}",                         "HKQuantityTypeIdentifierBodyMassIndex"),
-    "body_fat_percentage":   ("Body fat: {value:.1%}",                    "HKQuantityTypeIdentifierBodyFatPercentage"),
-    "lean_body_mass":        ("Lean body mass: {value:.1f} {units}",      "HKQuantityTypeIdentifierLeanBodyMass"),
-    "waist_circumference":   ("Waist: {value:.1f} {units}",               "HKQuantityTypeIdentifierWaistCircumference"),
+    "weight_body_mass": ("Weight: {value:.1f} {units}", "HKQuantityTypeIdentifierBodyMass"),
+    "body_mass_index": ("BMI: {value:.1f}", "HKQuantityTypeIdentifierBodyMassIndex"),
+    "body_fat_percentage": ("Body fat: {value:.1%}", "HKQuantityTypeIdentifierBodyFatPercentage"),
+    "lean_body_mass": (
+        "Lean body mass: {value:.1f} {units}",
+        "HKQuantityTypeIdentifierLeanBodyMass",
+    ),
+    "waist_circumference": (
+        "Waist: {value:.1f} {units}",
+        "HKQuantityTypeIdentifierWaistCircumference",
+    ),
 }
 
 # Sleep metric — sessions, not daily totals.
@@ -188,7 +221,7 @@ def _parse_dt(s: Any) -> datetime | None:
         try:
             d = datetime.strptime(s, fmt)
             if d.tzinfo is None:
-                d = d.replace(tzinfo=timezone.utc)
+                d = d.replace(tzinfo=UTC)
             return d
         except ValueError:
             continue
@@ -196,7 +229,7 @@ def _parse_dt(s: Any) -> datetime | None:
     try:
         d = datetime.fromisoformat(s.replace("Z", "+00:00"))
         if d.tzinfo is None:
-            d = d.replace(tzinfo=timezone.utc)
+            d = d.replace(tzinfo=UTC)
         return d
     except ValueError:
         return None
@@ -573,7 +606,9 @@ def parse_health_auto_export(payload: Any) -> AutoExportIngest:
     return out
 
 
-def parse_health_auto_export_csv(metric_name: str, rows: Iterable[dict[str, Any]]) -> AutoExportIngest:
+def parse_health_auto_export_csv(
+    metric_name: str, rows: Iterable[dict[str, Any]]
+) -> AutoExportIngest:
     """Parse one CSV file from Health Auto Export.
 
     Each app-emitted CSV holds a single metric, with `date` + `qty`

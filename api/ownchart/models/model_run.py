@@ -52,7 +52,9 @@ class ModelRun(Base, TimestampMixin):
     input_source_ids: Mapped[list[uuid.UUID]] = mapped_column(
         ARRAY(UUID(as_uuid=True)), default=list, nullable=False
     )
-    input_hash: Mapped[str | None] = mapped_column(String(128))         # sha256 of the rendered prompt+inputs
+    input_hash: Mapped[str | None] = mapped_column(
+        String(128)
+    )  # sha256 of the rendered prompt+inputs
     output_hash: Mapped[str | None] = mapped_column(String(128))
 
     # `<prompt_id>@<version>` from prompts/*.yaml

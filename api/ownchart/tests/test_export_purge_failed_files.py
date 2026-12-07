@@ -14,7 +14,7 @@ SQL + FS behavior is exercised without a live Postgres.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -74,7 +74,7 @@ def _seed_file(data_dir: Path, job_id: uuid.UUID, name: str) -> Path:
 
 
 async def test_purge_removes_expired_completed_and_failed_partials(tmp_path):
-    now = datetime(2026, 7, 11, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 7, 11, 12, 0, tzinfo=UTC)
     completed = _job(
         "completed", expires_at=now - timedelta(hours=1),  # already expired
     )
@@ -98,7 +98,7 @@ async def test_purge_removes_expired_completed_and_failed_partials(tmp_path):
 
 
 async def test_purge_noop_when_nothing_expired(tmp_path):
-    now = datetime(2026, 7, 11, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 7, 11, 12, 0, tzinfo=UTC)
     db = _FakeSession([], [])
     cleaned = await purge_expired_exports(db, data_dir=tmp_path, now=now)
     assert cleaned == 0
@@ -109,7 +109,7 @@ async def test_purge_failed_job_with_no_files_not_counted(tmp_path):
     """A failed job whose dir was already cleaned (or never wrote a
     file) isn't re-counted or re-audited — so repeated hourly runs
     don't spam the audit log."""
-    now = datetime(2026, 7, 11, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 7, 11, 12, 0, tzinfo=UTC)
     failed = _job("failed")  # no file seeded
     db = _FakeSession([], [failed])
     cleaned = await purge_expired_exports(db, data_dir=tmp_path, now=now)

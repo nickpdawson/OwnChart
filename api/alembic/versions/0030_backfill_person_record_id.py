@@ -41,15 +41,16 @@ This step has zero schema change; pure DML. Reversible by
 
 from __future__ import annotations
 
-from typing import Sequence, Union
+from collections.abc import Sequence
 
 import sqlalchemy as sa
+
 from alembic import op
 
 revision: str = "0030_backfill_person_record_id"
-down_revision: Union[str, None] = "0029_person_record_id_columns"
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
+down_revision: str | None = "0029_person_record_id_columns"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
@@ -74,7 +75,7 @@ def upgrade() -> None:
             WHERE pr.created_by_user_id = t.{user_col}
               AND pr.is_self = true
               AND t.person_record_id IS NULL
-            """
+            """  # noqa: S608 - table/column names from the constant lists above
         )
 
     # --- audit_events: user_id is nullable today --------------------------
@@ -164,7 +165,7 @@ def upgrade() -> None:
     ]
     for table in _required_filled:
         result = op.get_bind().execute(
-            sa.text(f"SELECT COUNT(*) FROM {table} WHERE person_record_id IS NULL")
+            sa.text(f"SELECT COUNT(*) FROM {table} WHERE person_record_id IS NULL")  # noqa: S608 - table/column names from the constant lists above
         ).scalar()
         if result and result > 0:
             raise RuntimeError(
@@ -189,4 +190,4 @@ def downgrade() -> None:
         "extracted_facts", "health_events",
     ]
     for table in _all:
-        op.execute(f"UPDATE {table} SET person_record_id = NULL")
+        op.execute(f"UPDATE {table} SET person_record_id = NULL")  # noqa: S608 - table/column names from the constant lists above

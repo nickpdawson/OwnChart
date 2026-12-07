@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel
@@ -193,7 +193,9 @@ async def list_facts(
     review_state: str | None = Query(default=None),
     fact_type: str | None = Query(default=None),
     q: str | None = Query(default=None, description="free-text label/description filter"),
-    source_id: uuid.UUID | None = Query(default=None, description="filter by evidence anchor's source_document"),
+    source_id: uuid.UUID | None = Query(
+        default=None, description="filter by evidence anchor's source_document"
+    ),
     significance: str | None = Query(default=None, description="filter by significance value"),
     include_source_only: bool = Query(
         default=False,
@@ -228,7 +230,9 @@ async def list_facts(
         ))
     if q:
         pattern = f"%{q}%"
-        stmt = stmt.where(or_(ExtractedFact.label.ilike(pattern), ExtractedFact.description.ilike(pattern)))
+        stmt = stmt.where(
+            or_(ExtractedFact.label.ilike(pattern), ExtractedFact.description.ilike(pattern))
+        )
     if source_id is not None:
         # Resolve anchor ids for the source, then filter facts whose
         # evidence_anchor_ids array overlaps. Two-step is fine for V1.
@@ -400,7 +404,9 @@ def _what_this_is(c: ExtractedFact) -> str:
         return f"A lab result: {label}" + (f" on {when}." if when else ".")
     if c.fact_type == "provider_relationship":
         return f"A provider / contact recorded as “{label}”."
-    return f"{c.fact_type.replace('_', ' ').capitalize()}: {label}" + (f" ({when})." if when else ".")
+    return f"{c.fact_type.replace('_', ' ').capitalize()}: {label}" + (
+        f" ({when})." if when else "."
+    )
 
 
 async def _related_facts(
@@ -718,7 +724,9 @@ async def correct_fact(
     if c is None or c.person_record_id != ctx.active_record_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
     if body.assertion_type not in {"confirm", "correct", "reject", "annotate"}:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid assertion_type")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid assertion_type"
+        )
 
     ua = UserAssertion(
         user_id=user.id,
@@ -835,7 +843,8 @@ async def significance_backfill(
     M02 perimeter: scoped to the active person_record so a
     caregiver's backfill only touches that record's rows.
     """
-    from datetime import datetime, timezone as _tz
+    from datetime import datetime
+
     from ..canonical.significance import compute as _compute
 
     rows = list((await db.execute(
@@ -850,7 +859,7 @@ async def significance_backfill(
     )).scalars().all())
     assigned = 0
     skipped = 0
-    now = datetime.now(_tz.utc)
+    now = datetime.now(UTC)
     for r in rows:
         if r.significance_source in {"user", "llm"}:
             skipped += 1
@@ -887,7 +896,8 @@ async def set_fact_significance(
     """User override of a fact's significance. Always wins over the
     heuristic or LLM. Audited via `audit_events` so the user can ask
     later why a fact is or isn't surfacing."""
-    from datetime import datetime, timezone as _tz
+    from datetime import datetime
+
     from ..canonical.significance import RANK
     from ..models.audit_event import AuditEvent
 
@@ -905,7 +915,7 @@ async def set_fact_significance(
     prev = c.significance
     c.significance = body.significance
     c.significance_source = "user"
-    c.significance_set_at = datetime.now(_tz.utc)
+    c.significance_set_at = datetime.now(UTC)
 
     db.add(AuditEvent(
         user_id=user.id,

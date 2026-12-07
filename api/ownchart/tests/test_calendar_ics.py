@@ -112,8 +112,9 @@ def test_validate_rejects_metadata_service_by_name(fake_resolver):
     # The link_local check fires first; this test confirms the
     # explicit pin exists in the validator source so a refactor
     # can't accidentally drop it.
-    from ownchart.ingest import calendar_ics
     import inspect
+
+    from ownchart.ingest import calendar_ics
     src = inspect.getsource(calendar_ics.validate_ics_url)
     assert "169.254.169.254" in src
     assert "metadata_service" in src

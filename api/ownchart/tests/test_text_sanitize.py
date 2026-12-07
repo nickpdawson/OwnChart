@@ -12,10 +12,9 @@ from types import SimpleNamespace
 
 import pymupdf
 
-from ownchart.ingest.text_sanitize import strip_nul
 from ownchart.ingest import fhir_attachments
 from ownchart.ingest import pdf as pdf_ingest
-
+from ownchart.ingest.text_sanitize import strip_nul
 
 # ---------------------------------------------------------------------------
 # strip_nul

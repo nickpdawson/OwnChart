@@ -40,8 +40,9 @@ Why NULLABLE:
 from __future__ import annotations
 
 import sqlalchemy as sa
-from alembic import op
 from sqlalchemy.dialects import postgresql
+
+from alembic import op
 
 # Alembic revision identifiers.
 revision = "0035_extracted_fact_raw_metadata"

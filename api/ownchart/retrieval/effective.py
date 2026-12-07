@@ -221,4 +221,5 @@ async def evidence_revision(db: AsyncSession, person_record_id: uuid.UUID) -> st
         f"{facts[0]}:{facts[1].isoformat() if facts[1] else ''}:"
         f"{assertions[0]}:{assertions[1].isoformat() if assertions[1] else ''}"
     )
-    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+    # A change-detection stamp, not a security hash.
+    return hashlib.sha1(raw.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]

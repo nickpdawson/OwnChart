@@ -73,8 +73,9 @@ privacy_mode_applied, external_id, external_modified_at on events.
 from __future__ import annotations
 
 import sqlalchemy as sa
-from alembic import op
 from sqlalchemy.dialects import postgresql
+
+from alembic import op
 
 # Alembic revision identifiers.
 revision = "0036_calendar_tables"

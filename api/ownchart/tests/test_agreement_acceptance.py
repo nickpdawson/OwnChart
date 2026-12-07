@@ -12,7 +12,7 @@ Three layers:
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from ownchart.core.agreements import (
     build_agreement_acceptance,
@@ -22,7 +22,6 @@ from ownchart.core.agreements import (
 from ownchart.models.agreement_acceptance import AgreementAcceptance
 from ownchart.models.user import User
 from ownchart.routes.auth import _compose_me_response
-
 
 # ---------------------------------------------------------------------------
 # 1. Pure helpers
@@ -46,7 +45,7 @@ def test_normalize_consent_flags_coerces_non_string_keys():
 
 def test_build_agreement_acceptance_sets_fields_and_strips_version():
     uid = uuid.uuid4()
-    now = datetime(2026, 7, 12, tzinfo=timezone.utc)
+    now = datetime(2026, 7, 12, tzinfo=UTC)
     row = build_agreement_acceptance(
         user_id=uid,
         agreement_version="  tester-agreement-2026-07-01  ",
@@ -121,7 +120,7 @@ def _user() -> User:
 
 
 def test_me_exposes_latest_agreement_when_present():
-    now = datetime(2026, 7, 12, 10, 30, tzinfo=timezone.utc)
+    now = datetime(2026, 7, 12, 10, 30, tzinfo=UTC)
     latest = AgreementAcceptance(
         user_id=uuid.uuid4(),
         agreement_version="tester-agreement-2026-07-01",

@@ -16,11 +16,10 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from ownchart.core.upload_audit import (
+    stamp_raw_metadata,
     upload_audit_dep,
     upload_audit_from_request,
-    stamp_raw_metadata,
 )
-
 
 # ---------------------------------------------------------------------------
 # upload_audit_from_request — used by the catch-all error handler.

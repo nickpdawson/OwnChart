@@ -67,7 +67,7 @@ _REDACT_KEYS = {
 # scrubbed instead (core/error_sanitize.py). P1-13.
 _SCRUB_KEYS = {"error", "exc", "detail", "reason", "message", "msg"}
 
-_REDACT_TOKEN = "[REDACTED-PHI]"
+_REDACT_TOKEN = "[REDACTED-PHI]"  # noqa: S105 - redaction marker, not a secret
 
 
 def _redact_phi(_logger: Any, _name: str, event_dict: dict[str, Any]) -> dict[str, Any]:

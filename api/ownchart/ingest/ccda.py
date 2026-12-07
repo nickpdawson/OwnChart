@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from lxml import etree
@@ -96,13 +96,13 @@ def _parse_hl7_date(s: str | None) -> tuple[datetime | None, str | None]:
         s = s.split("-")[0].split("+")[0]
     try:
         if len(s) >= 14:
-            return datetime.strptime(s[:14], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc), "day"
+            return datetime.strptime(s[:14], "%Y%m%d%H%M%S").replace(tzinfo=UTC), "day"
         if len(s) >= 8:
-            return datetime.strptime(s[:8], "%Y%m%d").replace(tzinfo=timezone.utc), "day"
+            return datetime.strptime(s[:8], "%Y%m%d").replace(tzinfo=UTC), "day"
         if len(s) >= 6:
-            return datetime.strptime(s[:6], "%Y%m").replace(tzinfo=timezone.utc), "month"
+            return datetime.strptime(s[:6], "%Y%m").replace(tzinfo=UTC), "month"
         if len(s) >= 4:
-            return datetime.strptime(s[:4], "%Y").replace(tzinfo=timezone.utc), "year"
+            return datetime.strptime(s[:4], "%Y").replace(tzinfo=UTC), "year"
     except ValueError:
         return None, None
     return None, None
@@ -168,7 +168,9 @@ def parse_ccda(xml_bytes: bytes) -> CcdaIngest:
     sec = _section(root, TEMPLATE["problems_section"])
     if sec is not None:
         for entry in _x(sec, ".//h:observation"):
-            label = _attr(entry, "./h:value", "displayName") or _text_or_none(entry, "./h:text/text()")
+            label = _attr(entry, "./h:value", "displayName") or _text_or_none(
+                entry, "./h:text/text()"
+            )
             if not label:
                 continue
             d_low = _attr(entry, ".//h:effectiveTime/h:low", "value")
@@ -193,10 +195,14 @@ def parse_ccda(xml_bytes: bytes) -> CcdaIngest:
     sec = _section(root, TEMPLATE["procedures_section"])
     if sec is not None:
         for entry in _x(sec, ".//h:procedure"):
-            label = _attr(entry, "./h:code", "displayName") or _text_or_none(entry, "./h:text/text()")
+            label = _attr(entry, "./h:code", "displayName") or _text_or_none(
+                entry, "./h:text/text()"
+            )
             if not label:
                 continue
-            d_low = _attr(entry, ".//h:effectiveTime", "value") or _attr(entry, ".//h:effectiveTime/h:low", "value")
+            d_low = _attr(entry, ".//h:effectiveTime", "value") or _attr(
+                entry, ".//h:effectiveTime/h:low", "value"
+            )
             ds, dp = _parse_hl7_date(d_low)
             out.facts.append(
                 CcdaFact(
@@ -216,9 +222,9 @@ def parse_ccda(xml_bytes: bytes) -> CcdaIngest:
     sec = _section(root, TEMPLATE["medications_section"])
     if sec is not None:
         for entry in _x(sec, ".//h:substanceAdministration"):
-            label = _attr(entry, ".//h:manufacturedMaterial/h:code", "displayName") or _text_or_none(
-                entry, ".//h:text/text()"
-            )
+            label = _attr(
+                entry, ".//h:manufacturedMaterial/h:code", "displayName"
+            ) or _text_or_none(entry, ".//h:text/text()")
             if not label:
                 continue
             d_low = _attr(entry, ".//h:effectiveTime/h:low", "value")
@@ -243,8 +249,14 @@ def parse_ccda(xml_bytes: bytes) -> CcdaIngest:
     sec = _section(root, TEMPLATE["encounters_section"])
     if sec is not None:
         for entry in _x(sec, ".//h:encounter"):
-            label = _attr(entry, "./h:code", "displayName") or _text_or_none(entry, "./h:text/text()") or "Encounter"
-            d_low = _attr(entry, ".//h:effectiveTime", "value") or _attr(entry, ".//h:effectiveTime/h:low", "value")
+            label = (
+                _attr(entry, "./h:code", "displayName")
+                or _text_or_none(entry, "./h:text/text()")
+                or "Encounter"
+            )
+            d_low = _attr(entry, ".//h:effectiveTime", "value") or _attr(
+                entry, ".//h:effectiveTime/h:low", "value"
+            )
             ds, dp = _parse_hl7_date(d_low)
             out.facts.append(
                 CcdaFact(

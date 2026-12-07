@@ -18,7 +18,6 @@ import pytest
 
 from ownchart.routes import connectors
 
-
 # ---------------------------------------------------------------------------
 # Stranded-note predicate (pure)
 

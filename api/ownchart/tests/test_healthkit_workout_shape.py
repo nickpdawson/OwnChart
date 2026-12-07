@@ -18,12 +18,9 @@ from pydantic import ValidationError
 
 from ownchart.ingest.healthkit_workout import (
     HKWorkoutSample,
-    HKSource,
-    HKDevice,
     is_known_workout_type,
     workout_sample_to_fact_shape,
 )
-
 
 # ---------------------------------------------------------------------------
 # Fixture: a canonical running workout in the new wire shape.
@@ -186,7 +183,8 @@ def test_backfill_and_incremental_produce_identical_shape():
     # coded_concepts is mode-agnostic.
     assert backfill_c == incr_c
     # raw_metadata.healthkit differs ONLY on sync_mode.
-    bf = dict(backfill_r); inc = dict(incr_r)
+    bf = dict(backfill_r)
+    inc = dict(incr_r)
     assert bf.pop("sync_mode") == "backfill"
     assert inc.pop("sync_mode") == "incremental"
     assert bf == inc

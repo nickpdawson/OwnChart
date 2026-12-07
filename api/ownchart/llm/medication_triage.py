@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -42,7 +42,9 @@ def _normalize_med_label(label: str) -> str:
     "Creatine 10g" and "Creatine" into one pattern."""
     s = (label or "").strip().lower()
     s = _DOSE_RE.sub("", s)
-    s = re.sub(r"\s*\b(oral|tablet|capsule|cream|gel|patch|injection|po|im|iv|subcut|topical)\b", "", s)
+    s = re.sub(
+        r"\s*\b(oral|tablet|capsule|cream|gel|patch|injection|po|im|iv|subcut|topical)\b", "", s
+    )
     s = re.sub(r"\s+", " ", s).strip()
     return s
 
@@ -69,7 +71,7 @@ async def triage_medication_patterns(
     None for legacy in-process callers (workers, scripts); the route
     layer always passes ctx.active_record_id.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     job = SensemakingJob(
         user_id=user.id,
         person_record_id=person_record_id,
@@ -290,7 +292,7 @@ async def triage_medication_patterns(
         created += 1
 
     job.status = "completed"
-    job.completed_at = datetime.now(timezone.utc)
+    job.completed_at = datetime.now(UTC)
     db.add(AuditEvent(
         user_id=user.id,
         person_record_id=person_record_id,

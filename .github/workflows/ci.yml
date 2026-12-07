@@ -13,14 +13,14 @@
 #                `npm run lint` (next lint) and `npm run typecheck` (tsc
 #                --noEmit), then the Next.js production build, the same steps
 #                the web Dockerfile's deps+builder stages run.
-#   api-lint   — ruff + mypy ratchet. Both carry inherited debt repo-wide
-#                (2026-12-06: ruff 1409 findings, mypy 3064 errors in 202
-#                files; cleanup tracked in GitLab), so a repo-wide blocking run
-#                would be red forever. Instead the job runs both tools on the
+#   api-lint   — blocking repo-wide `ruff check .` (ruff debt cleared in
+#                ownchart#91; any finding fails the job), then a mypy ratchet.
+#                mypy still carries inherited debt (2026-12-07: ~2900 errors;
+#                cleanup tracked in ownchart#92), so the job runs it on the
 #                head tree and on a base commit and fails if any
-#                (file, rule) count goes up. New debt cannot merge; old debt
-#                can only shrink. When a tool reaches zero, replace its ratchet
-#                with a plain repo-wide blocking run.
+#                (file, error code) count goes up. New debt cannot merge; old
+#                debt can only shrink. When mypy reaches zero, replace the
+#                ratchet with a plain blocking run.
 #   alembic-check — against an empty pgvector/pgvector service pinned to the
 #                same tag and digest as infra/docker-compose.yml: the
 #                migration graph has exactly one head, `alembic upgrade head`
@@ -172,7 +172,7 @@ jobs:
         run: npm --prefix web audit --omit=dev --audit-level=high
 
   api-lint:
-    name: API — ruff + mypy (no new findings vs base)
+    name: API — ruff (blocking) + mypy (no new findings vs base)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -196,7 +196,11 @@ jobs:
       - name: Install locked dependencies
         run: uv sync --frozen
 
-      # Base per event:
+      # No ratchet: ruff is clean repo-wide, so any finding fails the job.
+      - name: Ruff
+        run: uv run --frozen ruff check .
+
+      # Base per event (for the mypy ratchet):
       #   pull_request      → HEAD^1 (GitHub's merge commit; parent 1 is the
       #                       target branch tip, so the diff is the PR itself)
       #   push to dev/main  → the push's `before` SHA; HEAD^1 when `before` is
@@ -205,7 +209,7 @@ jobs:
       #                       feature branch is judged on the whole branch, and
       #                       a first push (zero `before`) needs no special case
       # The base tree is checked out next to the workspace as a detached
-      # worktree; the lint tools always come from the head venv.
+      # worktree; mypy always comes from the head venv.
       - name: Resolve base commit
         env:
           EVENT: ${{ github.event_name }}
@@ -240,17 +244,6 @@ jobs:
           git worktree add --detach "${RUNNER_TEMP}/base" "${base}"
           mkdir -p "${RUNNER_TEMP}/lint"
 
-      # --exit-zero: findings are compared below; ruff still exits 2 on a
-      # crash or bad config, which fails the step.
-      - name: Ruff (head + base)
-        run: |
-          set -euo pipefail
-          ruff="${GITHUB_WORKSPACE}/api/.venv/bin/ruff"
-          "${ruff}" --version
-          "${ruff}" check . --output-format=json --exit-zero > "${RUNNER_TEMP}/lint/ruff-head.json"
-          cd "${RUNNER_TEMP}/base/api"
-          "${ruff}" check . --output-format=json --exit-zero > "${RUNNER_TEMP}/lint/ruff-base.json"
-
       # mypy exits 1 when it reports errors (expected while the debt lasts)
       # and 2 on a crash or usage error, which must fail the job. mypy puts
       # the directories of command-line sources ahead of site-packages, so the
@@ -275,12 +268,12 @@ jobs:
           cd "${RUNNER_TEMP}/base/api" || exit 1
           run_mypy "${RUNNER_TEMP}/lint/mypy-base.txt"
 
-      # Counts are keyed by (file relative to api/, rule code). A file renamed
+      # Counts are keyed by (file relative to api/, error code). A file renamed
       # between base and head keeps its base counts under the new name; a
       # deleted file simply drops out. Fixing one finding and adding another
-      # of the same rule in the same file nets to zero and passes.
-      # Known gaps, left to review: a new `# noqa` / `# type: ignore` or a
-      # looser [tool.ruff]/[tool.mypy] in the head lowers its counts; a
+      # of the same code in the same file nets to zero and passes.
+      # Known gaps, left to review: a new `# type: ignore` or a looser
+      # [tool.mypy] in the head lowers its counts; a
       # module split into two files reads as delete + add; a force push to
       # dev/main (unreachable `before`) is judged on HEAD^1 only.
       # The runner looks up a custom shell on PATH only (a relative path is
@@ -289,10 +282,9 @@ jobs:
       - name: Put the api venv on PATH
         run: echo "${GITHUB_WORKSPACE}/api/.venv/bin" >> "${GITHUB_PATH}"
 
-      - name: Fail on new ruff or mypy findings
+      - name: Fail on new mypy findings
         shell: python {0}
         run: |
-          import json
           import os
           import re
           import subprocess
@@ -302,27 +294,10 @@ jobs:
 
           workspace = Path(os.environ["GITHUB_WORKSPACE"])
           lint = Path(os.environ["RUNNER_TEMP"]) / "lint"
-          roots = {
-              "head": (workspace / "api").resolve(),
-              "base": (Path(os.environ["RUNNER_TEMP"]) / "base" / "api").resolve(),
-          }
           base_sha = os.environ["BASE_SHA"]
           mypy_line = re.compile(
               r"^(?P<file>[^:\s][^:]*):\d+(?::\d+)?: error: .*?(?:\s+\[(?P<code>[a-z0-9-]+)\])?$"
           )
-
-
-          def ruff_counts(tree: str) -> Counter:
-              counts: Counter = Counter()
-              text = (lint / f"ruff-{tree}.json").read_text().strip() or "[]"
-              for item in json.loads(text):
-                  path = Path(item["filename"]).resolve()
-                  try:
-                      rel = path.relative_to(roots[tree]).as_posix()
-                  except ValueError:
-                      rel = path.as_posix()
-                  counts[(rel, item.get("code") or "syntax-error")] += 1
-              return counts
 
 
           def mypy_counts(tree: str) -> Counter:
@@ -370,12 +345,11 @@ jobs:
 
 
           moved = renames()
-          new = grown("ruff", remap(ruff_counts("base"), moved), ruff_counts("head"))
-          new += grown("mypy", remap(mypy_counts("base"), moved), mypy_counts("head"))
+          new = grown("mypy", remap(mypy_counts("base"), moved), mypy_counts("head"))
           if new:
               print(f"{new} new finding(s) versus {base_sha}. Fix them; do not add ignores.")
               sys.exit(1)
-          print(f"No new ruff or mypy findings versus {base_sha}.")
+          print(f"No new mypy findings versus {base_sha}.")
 
   alembic-check:
     name: Migrations — single head + upgrade head on pgvector pg16

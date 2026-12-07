@@ -55,7 +55,26 @@ ignore = ["S101"]  # asserts in tests are fine
 
 [tool.ruff.lint.per-file-ignores]
 "alembic/*" = ["E501"]
-"tests/*" = ["S"]
+# Tests live in ownchart/tests/. Their fake credentials (S105/S106/S107) and
+# subprocess/temp-file use are fixtures, not secrets; production code keeps
+# every S rule.
+"ownchart/tests/**" = ["S"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI dependency and parameter markers are evaluated once by design.
+extend-immutable-calls = [
+  "fastapi.Depends",
+  "fastapi.Query",
+  "fastapi.File",
+  "fastapi.Form",
+  "fastapi.Header",
+  "fastapi.Body",
+  "fastapi.Cookie",
+  "fastapi.Path",
+  "fastapi.Security",
+  # Builds a role-checking dependency once per route at import time.
+  "ownchart.core.auth_context.require_role",
+]
 
 [tool.mypy]
 python_version = "3.12"

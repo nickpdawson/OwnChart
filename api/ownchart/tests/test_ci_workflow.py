@@ -356,19 +356,44 @@ def test_api_lint_checks_out_full_history_and_runs_both_tools(ci: Yaml) -> None:
     checkout = job["steps"][0]
     assert checkout["uses"].startswith("actions/checkout@")
     assert checkout["with"]["fetch-depth"] == 0
-    ruff = _step(job, "Ruff (head + base)")["run"]
-    assert ruff.count("check . --output-format=json --exit-zero") == 2
     mypy = _step(job, "Mypy (head + base)")["run"]
     assert '"${mypy}" ownchart' in mypy
     assert "-gt 1 ]" in mypy  # a mypy crash (exit 2) fails the job
-    assert _step(job, "Fail on new ruff or mypy findings")["shell"] == "python {0}"
+    assert _step(job, "Fail on new mypy findings")["shell"] == "python {0}"
     # The runner resolves a shell program on PATH only; the venv goes there first.
     names = [step.get("name") for step in job["steps"]]
-    assert names.index("Put the api venv on PATH") < names.index(
-        "Fail on new ruff or mypy findings"
-    )
+    assert names.index("Put the api venv on PATH") < names.index("Fail on new mypy findings")
     path_step = _step(job, "Put the api venv on PATH")["run"]
     assert path_step.strip() == 'echo "${GITHUB_WORKSPACE}/api/.venv/bin" >> "${GITHUB_PATH}"'
+
+
+def test_api_lint_runs_ruff_blocking_repo_wide(ci: Yaml) -> None:
+    # ownchart#91 cleared the ruff debt: a plain repo-wide run, no ratchet.
+    job = ci["jobs"]["api-lint"]
+    assert job["defaults"]["run"]["working-directory"] == "api"
+    ruff = _step(job, "Ruff")
+    assert ruff["run"].strip() == "uv run --frozen ruff check ."
+    assert "continue-on-error" not in ruff
+    names = [step.get("name") for step in job["steps"]]
+    assert names.index("Install locked dependencies") < names.index("Ruff")
+    # Nothing may soften the run or keep comparing ruff against a base.
+    for step in job["steps"]:
+        run = step.get("run", "")
+        assert "--exit-zero" not in run
+        assert "ruff-base" not in run and "ruff-head" not in run
+        if "ruff" in run:
+            assert step is ruff
+
+
+def test_ruff_config_keeps_security_rules_on_production_code() -> None:
+    import tomllib
+
+    cfg = tomllib.loads((REPO_ROOT / "api" / "pyproject.toml").read_text())["tool"]["ruff"]["lint"]
+    assert {"S", "B", "ASYNC", "F"} <= set(cfg["select"])
+    assert cfg["ignore"] == ["S101"]
+    per_file = cfg["per-file-ignores"]
+    # Only tests (fixtures with fake credentials) may drop the S rules.
+    assert per_file == {"alembic/*": ["E501"], "ownchart/tests/**": ["S"]}
 
 
 def test_api_lint_base_resolution_covers_each_event(ci: Yaml) -> None:
@@ -399,10 +424,6 @@ def _git(repo: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def _ruff_json(root: Path, items: Findings) -> str:
-    return json.dumps([{"filename": str(root / f), "code": c} for f, c in items])
-
-
 def _mypy_txt(items: Findings) -> str:
     lines = [f"{f}:{i + 1}: error: Something is wrong  [{c}]" for i, (f, c) in enumerate(items)]
     lines.append("ownchart/a.py:9: note: See https://example.invalid for more")
@@ -419,19 +440,13 @@ class Ratchet:
         self.repo = repo
         self._run = run
 
-    def __call__(
-        self,
-        base_ruff: Findings,
-        head_ruff: Findings,
-        base_mypy: Findings | None = None,
-        head_mypy: Findings | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        return self._run(base_ruff, head_ruff, base_mypy, head_mypy)
+    def __call__(self, base: Findings, head: Findings) -> subprocess.CompletedProcess[str]:
+        return self._run(base, head)
 
 
 @pytest.fixture
 def ratchet(ci: Yaml, tmp_path: Path) -> Ratchet:
-    script = _step(ci["jobs"]["api-lint"], "Fail on new ruff or mypy findings")["run"]
+    script = _step(ci["jobs"]["api-lint"], "Fail on new mypy findings")["run"]
     repo = tmp_path / "ws"
     (repo / "api" / "ownchart").mkdir(parents=True)
     (repo / "api" / "ownchart" / "a.py").write_text("x = 1\n")
@@ -444,17 +459,10 @@ def ratchet(ci: Yaml, tmp_path: Path) -> Ratchet:
     (runner_temp / "lint").mkdir(parents=True)
     (runner_temp / "base" / "api").mkdir(parents=True)
 
-    def run(
-        base_ruff: Findings,
-        head_ruff: Findings,
-        base_mypy: Findings | None,
-        head_mypy: Findings | None,
-    ) -> subprocess.CompletedProcess[str]:
+    def run(base: Findings, head: Findings) -> subprocess.CompletedProcess[str]:
         lint = runner_temp / "lint"
-        (lint / "ruff-base.json").write_text(_ruff_json(runner_temp / "base" / "api", base_ruff))
-        (lint / "ruff-head.json").write_text(_ruff_json(repo / "api", head_ruff))
-        (lint / "mypy-base.txt").write_text(_mypy_txt(base_mypy or []))
-        (lint / "mypy-head.txt").write_text(_mypy_txt(head_mypy or []))
+        (lint / "mypy-base.txt").write_text(_mypy_txt(base))
+        (lint / "mypy-head.txt").write_text(_mypy_txt(head))
         env = {
             **os.environ,
             "GITHUB_WORKSPACE": str(repo),
@@ -469,52 +477,39 @@ def ratchet(ci: Yaml, tmp_path: Path) -> Ratchet:
 
 
 def test_ratchet_passes_when_nothing_changes(ratchet: Ratchet) -> None:
-    debt = [("ownchart/a.py", "E501"), ("ownchart/a.py", "E501")]
-    result = ratchet(debt, debt, debt, debt)
+    debt = [("ownchart/a.py", "arg-type"), ("ownchart/a.py", "arg-type")]
+    result = ratchet(debt, debt)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "No new ruff or mypy findings" in result.stdout
-
-
-def test_ratchet_fails_on_a_new_ruff_finding(ratchet: Ratchet) -> None:
-    result = ratchet([("ownchart/a.py", "E501")], [("ownchart/a.py", "E501")] * 2)
-    assert result.returncode == 1
-    assert "::error file=api/ownchart/a.py::ruff E501: 1 → 2" in result.stdout
-
-
-def test_ratchet_fails_on_a_new_file_with_findings(ratchet: Ratchet) -> None:
-    result = ratchet([], [("ownchart/new.py", "F401")])
-    assert result.returncode == 1
-    assert "ruff F401: 0 → 1 in api/ownchart/new.py" in result.stdout
+    assert "No new mypy findings" in result.stdout
 
 
 def test_ratchet_fails_on_a_new_mypy_error(ratchet: Ratchet) -> None:
     result = ratchet(
-        [],
-        [],
         [("ownchart/a.py", "no-untyped-def")],
-        [
-            ("ownchart/a.py", "no-untyped-def"),
-            ("ownchart/a.py", "arg-type"),
-        ],
+        [("ownchart/a.py", "no-untyped-def"), ("ownchart/a.py", "arg-type")],
     )
     assert result.returncode == 1
-    assert "mypy arg-type: 0 → 1" in result.stdout
+    assert "::error file=api/ownchart/a.py::mypy arg-type: 0 → 1 in api/ownchart/a.py" in (
+        result.stdout
+    )
     assert "no-untyped-def:" not in result.stdout
 
 
-def test_ratchet_counts_a_syntax_error_as_new(ratchet: Ratchet) -> None:
-    # ruff 0.15 reports a parse failure as invalid-syntax; older ones used null.
-    result = ratchet([], [("ownchart/a.py", "invalid-syntax")])
+def test_ratchet_fails_on_a_new_file_with_errors(ratchet: Ratchet) -> None:
+    result = ratchet([], [("ownchart/new.py", "attr-defined")])
     assert result.returncode == 1
-    assert "ruff invalid-syntax: 0 → 1" in result.stdout
+    assert "mypy attr-defined: 0 → 1 in api/ownchart/new.py" in result.stdout
+
+
+def test_ratchet_counts_an_uncoded_error_as_misc(ratchet: Ratchet) -> None:
     result = ratchet([], [("ownchart/a.py", None)])
     assert result.returncode == 1
-    assert "ruff syntax-error: 0 → 1" in result.stdout
+    assert "mypy misc: 0 → 1" in result.stdout
 
 
-def test_ratchet_nets_a_fix_against_a_new_finding_of_the_same_rule(ratchet: Ratchet) -> None:
-    # Same (file, rule) count: one E501 fixed, another added elsewhere in the file.
-    result = ratchet([("ownchart/a.py", "E501")], [("ownchart/a.py", "E501")])
+def test_ratchet_nets_a_fix_against_a_new_error_of_the_same_code(ratchet: Ratchet) -> None:
+    # Same (file, code) count: one arg-type fixed, another added elsewhere in the file.
+    result = ratchet([("ownchart/a.py", "arg-type")], [("ownchart/a.py", "arg-type")])
     assert result.returncode == 0
 
 
@@ -523,11 +518,9 @@ def test_ratchet_follows_renames_and_ignores_deleted_files(ratchet: Ratchet) -> 
     _git(repo, "mv", "api/ownchart/a.py", "api/ownchart/renamed.py")
     _git(repo, "rm", "-q", "api/ownchart/gone.py")
     _git(repo, "commit", "-qm", "rename and delete")
-    base_ruff = [("ownchart/a.py", "E501"), ("ownchart/gone.py", "F401")]
-    head_ruff = [("ownchart/renamed.py", "E501")]
-    base_mypy = [("ownchart/a.py", "no-untyped-def")]
-    head_mypy = [("ownchart/renamed.py", "no-untyped-def")]
-    result = ratchet(base_ruff, head_ruff, base_mypy, head_mypy)
+    base = [("ownchart/a.py", "no-untyped-def"), ("ownchart/gone.py", "arg-type")]
+    head = [("ownchart/renamed.py", "no-untyped-def")]
+    result = ratchet(base, head)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -535,7 +528,7 @@ def test_ratchet_follows_a_rename_to_a_non_ascii_path(ratchet: Ratchet) -> None:
     repo = ratchet.repo
     _git(repo, "mv", "api/ownchart/a.py", "api/ownchart/héllo.py")
     _git(repo, "commit", "-qm", "non-ascii rename")
-    result = ratchet([("ownchart/a.py", "E501")], [("ownchart/héllo.py", "E501")])
+    result = ratchet([("ownchart/a.py", "arg-type")], [("ownchart/héllo.py", "arg-type")])
     assert result.returncode == 0, result.stdout + result.stderr
 
 

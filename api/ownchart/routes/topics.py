@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -14,10 +14,9 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.auth_context import AuthContext, get_auth_context, require_role
+from ..core.config import get_settings
 from ..core.consent import require_phi_consent
 from ..core.db import get_session
-from ..core.logger import get_logger
-from ..core.config import get_settings
 from ..core.demo_session import (
     demo_scope_visible,
     demo_seeded_or_owned_clause,
@@ -25,6 +24,7 @@ from ..core.demo_session import (
     get_demo_session_id,
     require_demo_session_id,
 )
+from ..core.logger import get_logger
 from ..llm import call_with_tool, get_registry
 from ..models.brief_message import BriefMessage
 from ..models.evidence_anchor import EvidenceAnchor
@@ -290,7 +290,9 @@ async def _fact_readouts(db: AsyncSession, facts: list[ExtractedFact]) -> list[F
             all_anchor_ids.append(first)
     anchors_by_id: dict[uuid.UUID, EvidenceAnchor] = {}
     if all_anchor_ids:
-        anc_q = await db.execute(select(EvidenceAnchor).where(EvidenceAnchor.id.in_(all_anchor_ids)))
+        anc_q = await db.execute(
+            select(EvidenceAnchor).where(EvidenceAnchor.id.in_(all_anchor_ids))
+        )
         for a in anc_q.scalars().all():
             anchors_by_id[a.id] = a
 
@@ -493,7 +495,8 @@ def _cluster_id_for(fact_type: str, normalized_label: str) -> str:
     label whitespace-normalized.
     """
     raw = f"{fact_type}|{normalized_label}"
-    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+    # cluster_id appears in URLs; keep sha1 so existing ids stay valid.
+    return hashlib.sha1(raw.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
 
 
 def _clean_cluster_header(rep_label: str) -> str:
@@ -562,7 +565,9 @@ async def get_topic_dossier(
             ExtractedFact.fact_type,
             norm_expr.label("norm_label"),
             func.count().label("fact_count"),
-            func.count().filter(ExtractedFact.review_state == "needs_review").label("needs_review_count"),
+            func.count()
+            .filter(ExtractedFact.review_state == "needs_review")
+            .label("needs_review_count"),
             func.min(ExtractedFact.date_start).label("dmin"),
             func.max(ExtractedFact.date_start).label("dmax"),
             # Representative label = the longest non-null one in the group.
@@ -971,7 +976,9 @@ def _format_brief_for_prompt(brief: TopicBrief | None) -> str:
     if well:
         parts.append("Well-supported (from the brief):")
         for w in well:
-            parts.append(f"  - {w.get('statement', '')} [fact_ids: {', '.join(w.get('fact_ids', []) or [])}]")
+            parts.append(
+                f"  - {w.get('statement', '')} [fact_ids: {', '.join(w.get('fact_ids', []) or [])}]"
+            )
     if unc:
         parts.append("Uncertain (from the brief):")
         for u in unc:
@@ -1075,6 +1082,7 @@ async def list_topic_conversations(
     Topic — the explicit person_record_id filter blocks that.
     """
     from sqlalchemy import text as _text
+
     from ..models.conversation import Conversation
     user = ctx.user
     topic = await _resolve_topic_or_404(
@@ -1229,7 +1237,8 @@ async def attach_conversation_to_topic_route(
     SaveMenu picker that confused Event and Dossier left no audit
     trail to distinguish the two).
     """
-    from datetime import datetime, timezone as _tz
+    from datetime import datetime
+
     from ..models.audit_event import AuditEvent
     from ..models.conversation import Conversation
 
@@ -1261,7 +1270,7 @@ async def attach_conversation_to_topic_route(
         new_scope = {
             "type": "topic",
             "topic_slug": topic.slug,
-            "attached_at": datetime.now(_tz.utc).isoformat(),
+            "attached_at": datetime.now(UTC).isoformat(),
         }
         # Keep the visitor stamp through the re-scope; dropping it would
         # leave the thread unowned and hidden from its own creator.

@@ -50,7 +50,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta, timezone
+from datetime import UTC, datetime, time, timedelta
 
 
 @dataclass(frozen=True)
@@ -111,10 +111,10 @@ def parse_temporal_window(
     if not question or not isinstance(question, str):
         return None
     q = question.lower()
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     # Strip timezone awareness off for date-math; reattach UTC at end.
     if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
+        now = now.replace(tzinfo=UTC)
 
     for pat, semantics in _PATTERNS:
         m = pat.search(q)
@@ -215,12 +215,12 @@ def _monday_of(dt: datetime) -> datetime:
     """Return Monday 00:00 UTC of the week containing ``dt``."""
     # weekday(): Monday=0, Sunday=6
     monday_date = dt.date() - timedelta(days=dt.weekday())
-    return datetime.combine(monday_date, time(0, 0), tzinfo=timezone.utc)
+    return datetime.combine(monday_date, time(0, 0), tzinfo=UTC)
 
 
 def _single_day(d, phrase: str, semantics: str) -> TemporalWindow:
-    start = datetime.combine(d, time(0, 0), tzinfo=timezone.utc)
-    end = datetime.combine(d, time(23, 59, 59, 999_999), tzinfo=timezone.utc)
+    start = datetime.combine(d, time(0, 0), tzinfo=UTC)
+    end = datetime.combine(d, time(23, 59, 59, 999_999), tzinfo=UTC)
     return TemporalWindow(
         time_min=start, time_max=end, phrase=phrase, semantics=semantics,
     )

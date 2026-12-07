@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import inspect
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from ownchart.extract import clinical_note as clinical_note_mod
@@ -40,9 +40,8 @@ from ownchart.routes import discover as discover_route
 from ownchart.routes import home_ai as home_ai_route
 from ownchart.routes import sources as sources_route
 
-
-_NOTE_DATE_2024 = datetime(2024, 6, 1, tzinfo=timezone.utc)
-_ACL_ONSET_2003 = datetime(2003, 9, 1, tzinfo=timezone.utc)
+_NOTE_DATE_2024 = datetime(2024, 6, 1, tzinfo=UTC)
+_ACL_ONSET_2003 = datetime(2003, 9, 1, tzinfo=UTC)
 
 
 _MIGRATION_PATH = (

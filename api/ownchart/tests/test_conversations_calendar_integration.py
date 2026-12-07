@@ -22,10 +22,8 @@ Two related fixes pinned here:
 from __future__ import annotations
 
 import inspect
-import re
 
 import pytest
-
 
 # ---------------------------------------------------------------------------
 # 1. Conversations path wires calendar context
@@ -430,6 +428,7 @@ def test_fetch_calendar_life_context_accepts_time_window_override():
     keyword args so callers (chat + ask) can override the default
     rolling window."""
     import inspect as _inspect
+
     from ownchart.retrieval.calendar_life_context import (
         fetch_calendar_life_context,
     )

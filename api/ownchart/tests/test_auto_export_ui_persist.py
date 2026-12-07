@@ -13,6 +13,7 @@ the shared builder preserves every per-fact override.
 from __future__ import annotations
 
 import uuid
+from datetime import UTC
 
 from ownchart.ingest.auto_export import AutoExportIngest, _emit_medication
 from ownchart.ingest.auto_export_persist import build_anchor_and_fact
@@ -61,14 +62,15 @@ def test_medication_anchor_type_is_medication_lane():
 def test_metric_fact_defaults_are_wearable_confirmed():
     """A plain metric AutoExportFact (no overrides) keeps the wearable
     defaults through the shared builder."""
-    from datetime import datetime, timezone
+    from datetime import datetime
+
     from ownchart.ingest.auto_export import AutoExportFact
 
     f = AutoExportFact(
         fact_type="observation",
         label="Daily steps: 8,523",
         description=None,
-        date_start=datetime(2026, 5, 13, tzinfo=timezone.utc),
+        date_start=datetime(2026, 5, 13, tzinfo=UTC),
         date_end=None,
         coded_concepts={"hkquantitytype": ["HKQuantityTypeIdentifierStepCount"]},
     )

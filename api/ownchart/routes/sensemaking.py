@@ -15,7 +15,7 @@ source-only) is a separate explicit step the UI will add later.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
@@ -302,10 +302,9 @@ async def patch_candidate_disposition(
     if body.disposition not in {"accepted", "edited", "dismissed", "rejected"}:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="invalid disposition")
 
-    from datetime import timezone as _tz
     prev = cand.disposition
     cand.disposition = body.disposition
-    cand.disposition_at = datetime.now(_tz.utc)
+    cand.disposition_at = datetime.now(UTC)
     if body.user_edit is not None:
         cand.user_edit = body.user_edit
 
@@ -338,8 +337,9 @@ async def patch_candidate_disposition(
         and cand.candidate_type in _PATTERN_TYPES
         and cand.fact_ids
     ):
-        from ..models.extracted_fact import ExtractedFact
         from sqlalchemy import select as _select
+
+        from ..models.extracted_fact import ExtractedFact
         members = list((await db.execute(
             _select(ExtractedFact)
             .where(ExtractedFact.id.in_(cand.fact_ids))

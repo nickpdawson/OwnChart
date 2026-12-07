@@ -28,7 +28,7 @@ in ``core/device_auth.py``). See that module and ``routes/auth.py`` login.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -412,7 +412,7 @@ def _invite_status(invite: Invitation, *, now: datetime) -> str:
 
 
 def build_invite_out(invite: Invitation, *, now: datetime | None = None) -> AdminInviteOut:
-    n = now or datetime.now(timezone.utc)
+    n = now or datetime.now(UTC)
     return AdminInviteOut(
         id=str(invite.id),
         invited_email=invite.invited_email,
@@ -608,7 +608,7 @@ async def get_user_detail(
         .where(DeviceToken.revoked_at.is_(None))
     )).scalar_one())
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     start = month_start_utc(now)
     runs = list((await db.execute(
         select(ModelRun)
@@ -843,7 +843,7 @@ async def list_invitations(
     """Every invitation on the instance, newest first. With
     ``include_terminal=false`` only outstanding (active) invites are
     returned — the ones an operator might still want to revoke."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     rows = (await db.execute(
         select(Invitation).order_by(Invitation.created_at.desc())
     )).scalars().all()
@@ -877,7 +877,7 @@ async def revoke_invitation(
             },
         )
     if invite.revoked_at is None:
-        invite.revoked_at = datetime.now(timezone.utc)
+        invite.revoked_at = datetime.now(UTC)
         db.add(AuditEvent(
             user_id=admin.id,
             person_record_id=invite.target_person_record_id,
@@ -907,7 +907,7 @@ async def instance_usage(
     this is the cross-user admin view it deferred. Users with zero
     spend this month are included (0.0) so the operator sees everyone.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     spend_by_user = await month_to_date_spend_by_user(db, now=now)
     users = list((await db.execute(
         select(User).order_by(User.email.asc())
@@ -943,7 +943,7 @@ async def overview(
     """Headline counts for the instance dashboard: users (+ admins +
     disabled), person records, active memberships, pending invites, and
     month-to-date instance spend."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     user_count = int((await db.execute(
         select(func.count()).select_from(User)

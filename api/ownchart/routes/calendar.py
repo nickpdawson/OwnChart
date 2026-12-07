@@ -37,12 +37,12 @@ scheduling is a separate wiring concern handled outside this slice.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -178,7 +178,7 @@ async def create_source(
     Settings UI is a no-op upsert that reactivates the source if it
     was previously disconnected.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     stmt = (
         pg_insert(CalendarSource.__table__)
         .values(
@@ -292,7 +292,7 @@ async def patch_source(
         # fetch_calendar_life_context (per-source clamp). No
         # destructive UPDATE here — narrowing is reversible.
         src.history_window_back = body.history_window_back
-    src.updated_at = datetime.now(timezone.utc)
+    src.updated_at = datetime.now(UTC)
 
     if tightening_to is not None:
         await _redact_events_for_tightening(db, src.id, tightening_to)
@@ -335,7 +335,7 @@ async def _redact_events_for_tightening(
                 title=None, location=None, notes=None,
                 attendees_count=None,
                 privacy_mode_applied="busy_only",
-                updated_at=datetime.now(timezone.utc),
+                updated_at=datetime.now(UTC),
             )
         )
     elif new_mode == "title_and_time":
@@ -350,7 +350,7 @@ async def _redact_events_for_tightening(
             .values(
                 location=None, notes=None, attendees_count=None,
                 privacy_mode_applied="title_and_time",
-                updated_at=datetime.now(timezone.utc),
+                updated_at=datetime.now(UTC),
             )
         )
     # full_details cannot be a tightening; caller's rank check
@@ -381,7 +381,7 @@ async def disconnect_source(
     if src is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND)
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     src.disconnected_at = now
     src.updated_at = now
     await db.execute(
@@ -422,7 +422,7 @@ async def ingest_events(
     try:
         source_uuid = uuid.UUID(body.calendar_source_id)
     except ValueError:
-        raise HTTPException(status.HTTP_404_NOT_FOUND)
+        raise HTTPException(status.HTTP_404_NOT_FOUND) from None
 
     src = (await db.execute(
         select(CalendarSource)
@@ -436,7 +436,7 @@ async def ingest_events(
 
     accepted = 0
     tombstoned_count = 0
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     for ev in body.events:
         redacted = redact_event_for_storage(

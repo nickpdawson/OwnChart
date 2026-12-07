@@ -9,10 +9,9 @@ back to ehr_summary (the Round-3 trust bug Nick caught).
 """
 
 from ownchart.llm.conversations import (
-    _source_quality_tier,
     _TIER_RANK,
+    _source_quality_tier,
 )
-
 
 # ---------------------------------------------------------------------------
 # Tier 1: primary_event

@@ -13,13 +13,12 @@ Two layers, matching the codebase's classifier-plus-route-contract pattern:
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from fastapi.testclient import TestClient
 
 from ownchart.models.password_reset_token import PasswordResetToken
 from ownchart.routes import auth_recovery as rec
-
 
 # ---------------------------------------------------------------------------
 # Fakes
@@ -80,7 +79,7 @@ def _override_session(app, session):
 
 
 def _active_token(user_id):
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     return PasswordResetToken(
         user_id=user_id,
         token_hash="argon2-hash",
@@ -106,7 +105,7 @@ def _user(email="user@example.com", pw_hash="OLDHASH", stv=0):
 
 
 def test_classify_reset_token_states():
-    now = datetime(2026, 7, 12, tzinfo=timezone.utc)
+    now = datetime(2026, 7, 12, tzinfo=UTC)
     assert rec.classify_reset_token(None, now=now) == "not_found"
 
     active = PasswordResetToken(
@@ -262,7 +261,7 @@ def test_reset_consumes_token_and_rotates_password(app_fixture, monkeypatch):
 
 def test_reset_rejects_expired_token(app_fixture, monkeypatch):
     user = _user()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     expired = PasswordResetToken(
         user_id=user.id, token_hash="h", token_lookup_prefix="p",
         expires_at=now - timedelta(minutes=1), created_at=now,

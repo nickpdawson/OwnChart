@@ -44,6 +44,7 @@ single-column index is updated in the same change to target
 from __future__ import annotations
 
 import sqlalchemy as sa
+
 from alembic import op
 
 revision = "0048_client_sample_key_per_record"

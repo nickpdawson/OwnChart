@@ -23,7 +23,7 @@ Design contract:
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -59,7 +59,7 @@ def build_agreement_acceptance(
         agreement_version=agreement_version.strip(),
         consent_flags=normalize_consent_flags(consent_flags),
         context=context,
-        accepted_at=now or datetime.now(timezone.utc),
+        accepted_at=now or datetime.now(UTC),
     )
 
 

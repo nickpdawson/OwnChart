@@ -21,7 +21,7 @@ The Settings UI calls these via Settings → Providers.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -182,7 +182,7 @@ async def create_credential(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="local_endpoint auth_kind requires `endpoint_url`",
         )
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     encrypted_secret: bytes | None = None
     if body.secret:
         encrypted_secret = encrypt(body.secret)
@@ -230,7 +230,7 @@ async def revoke_credential(
         raise HTTPException(status.HTTP_404_NOT_FOUND)
     if row.revoked_at is not None:
         return  # idempotent
-    row.revoked_at = datetime.now(timezone.utc)
+    row.revoked_at = datetime.now(UTC)
     db.add(AuditEvent(
         user_id=user.id,
         event_type="llm_credential_revoked",
@@ -358,9 +358,6 @@ async def get_usage(
     browsers prompt a download.
     """
     from datetime import datetime as _dt
-    from fastapi.responses import Response
-
-    from ..models.model_run import ModelRun
 
     # Date parsing — accept YYYY-MM-DD or full ISO datetimes. For a
     # date-only `date_to`, treat the value as end-of-day inclusive
@@ -369,6 +366,10 @@ async def get_usage(
     # `date_to=2026-05-15`. Without this we'd silently exclude every
     # row from "today" — the bug Nick caught on usage 2026-05-15.
     from datetime import timedelta as _td
+
+    from fastapi.responses import Response
+
+    from ..models.model_run import ModelRun
     df: _dt | None = None
     dt_: _dt | None = None
     dt_is_date_only = False
@@ -377,14 +378,14 @@ async def get_usage(
             df = _dt.fromisoformat(date_from)
         except ValueError:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
-                                detail=f"date_from must be ISO, got {date_from!r}")
+                                detail=f"date_from must be ISO, got {date_from!r}") from None
     if date_to:
         try:
             dt_ = _dt.fromisoformat(date_to)
             dt_is_date_only = len(date_to) == 10  # 'YYYY-MM-DD' is 10 chars
         except ValueError:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
-                                detail=f"date_to must be ISO, got {date_to!r}")
+                                detail=f"date_to must be ISO, got {date_to!r}") from None
 
     # MED-5: every query in this endpoint is scoped to the caller.
     stmt = (
@@ -460,8 +461,12 @@ async def get_usage(
             billed_credential_label=cred_label_by_id.get(cid) if cid else None,
             input_tokens=u.get("input_tokens") if isinstance(u, dict) else None,
             output_tokens=u.get("output_tokens") if isinstance(u, dict) else None,
-            cache_read_input_tokens=u.get("cache_read_input_tokens") if isinstance(u, dict) else None,
-            cache_creation_input_tokens=u.get("cache_creation_input_tokens") if isinstance(u, dict) else None,
+            cache_read_input_tokens=u.get("cache_read_input_tokens")
+            if isinstance(u, dict)
+            else None,
+            cache_creation_input_tokens=u.get("cache_creation_input_tokens")
+            if isinstance(u, dict)
+            else None,
             latency_ms=u.get("latency_ms") if isinstance(u, dict) else None,
             estimated_usd_cost=cost,
             error=r.error,
@@ -481,6 +486,7 @@ async def get_usage(
     if format == "csv":
         import csv
         import io
+
         buf = io.StringIO()
         w = csv.writer(buf)
         w.writerow([
@@ -490,21 +496,30 @@ async def get_usage(
             "cache_read_input_tokens", "cache_creation_input_tokens",
             "latency_ms", "estimated_usd_cost", "error",
         ])
-        for r in out_rows:
-            w.writerow([
-                r.id, r.created_at.isoformat(),
-                r.provider, r.model, r.purpose, r.prompt_version or "",
-                r.billed_to or "", r.billed_credential_id or "",
-                r.billed_credential_label or "",
-                r.input_tokens if r.input_tokens is not None else "",
-                r.output_tokens if r.output_tokens is not None else "",
-                r.cache_read_input_tokens if r.cache_read_input_tokens is not None else "",
-                r.cache_creation_input_tokens if r.cache_creation_input_tokens is not None else "",
-                r.latency_ms if r.latency_ms is not None else "",
-                r.estimated_usd_cost if r.estimated_usd_cost is not None else "",
-                (r.error or "").replace("\n", " ").replace("\r", " "),
-            ])
-        filename = f"ownchart-llm-usage-{datetime.now(timezone.utc).date().isoformat()}.csv"
+        for row in out_rows:
+            w.writerow(
+                [
+                    row.id,
+                    row.created_at.isoformat(),
+                    row.provider,
+                    row.model,
+                    row.purpose,
+                    row.prompt_version or "",
+                    row.billed_to or "",
+                    row.billed_credential_id or "",
+                    row.billed_credential_label or "",
+                    row.input_tokens if row.input_tokens is not None else "",
+                    row.output_tokens if row.output_tokens is not None else "",
+                    row.cache_read_input_tokens if row.cache_read_input_tokens is not None else "",
+                    row.cache_creation_input_tokens
+                    if row.cache_creation_input_tokens is not None
+                    else "",
+                    row.latency_ms if row.latency_ms is not None else "",
+                    row.estimated_usd_cost if row.estimated_usd_cost is not None else "",
+                    (row.error or "").replace("\n", " ").replace("\r", " "),
+                ]
+            )
+        filename = f"ownchart-llm-usage-{datetime.now(UTC).date().isoformat()}.csv"
         return Response(
             content=buf.getvalue(),
             media_type="text/csv",
@@ -527,7 +542,7 @@ async def _month_to_date_scope(db: AsyncSession, user: User) -> MonthToDateScope
 
     from ..models.model_run import ModelRun
 
-    now = _dt.now(timezone.utc)
+    now = _dt.now(UTC)
     start = month_start_utc(now)
     resets = next_month_start_utc(now)
 

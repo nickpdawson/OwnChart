@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import UTC, date, datetime, time, timedelta
 from random import Random
 
 from sqlalchemy import select
@@ -41,11 +41,12 @@ _NAMESPACE = "ownchart.demo.calendar.v1"
 
 
 def _ical_uid(seed: str) -> str:
-    return hashlib.sha1(f"{_NAMESPACE}|{seed}".encode()).hexdigest()
+    # A stable event UID, not a security hash; existing UIDs depend on sha1.
+    return hashlib.sha1(f"{_NAMESPACE}|{seed}".encode(), usedforsecurity=False).hexdigest()
 
 
 def _utc(d: date, t: time) -> datetime:
-    return datetime.combine(d, t, tzinfo=timezone.utc)
+    return datetime.combine(d, t, tzinfo=UTC)
 
 
 # ---------------------------------------------------------------------------
@@ -215,7 +216,8 @@ def _generate_events(
     record_id: uuid.UUID,
     anchor_today: date,
 ) -> list[CalendarEvent]:
-    rng = Random(f"{_NAMESPACE}|{anchor_today.isoformat()}")
+    # Seeded on purpose: the synthetic calendar must be reproducible per day.
+    rng = Random(f"{_NAMESPACE}|{anchor_today.isoformat()}")  # noqa: S311
     start_date = anchor_today - timedelta(days=_HISTORY_DAYS)
     end_date = anchor_today
 
@@ -429,7 +431,7 @@ async def _ensure_demo_record(db: AsyncSession, user: User) -> uuid.UUID | None:
     if membership is not None:
         return membership.person_record_id
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     record = PersonRecord(
         display_name="Me",
         is_self=True,
@@ -492,7 +494,7 @@ async def seed_demo_calendar_if_needed(db: AsyncSession) -> int:
     if existing is not None:
         return 0
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     source = CalendarSource(
         person_record_id=record_id,
         user_id=demo_user.id,

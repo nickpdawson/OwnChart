@@ -9,14 +9,14 @@ fake-session idiom as test_invite_preview_post.py.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 
 from ownchart.models.model_run import ModelRun
 from ownchart.routes.model_runs import receipt_status
 from ownchart.tests.conftest import authed_client, denied_client
 
-_NOW = datetime(2026, 7, 20, 12, 0, tzinfo=timezone.utc)
+_NOW = datetime(2026, 7, 20, 12, 0, tzinfo=UTC)
 
 
 class _Scalars:

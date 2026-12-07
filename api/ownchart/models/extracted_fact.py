@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import ARRAY, Boolean, DateTime, ForeignKey, Integer, SmallInteger, String, event
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -85,7 +85,9 @@ class ExtractedFact(Base, TimestampMixin):
     body_site: Mapped[str | None] = mapped_column(String(128))
     laterality: Mapped[str | None] = mapped_column(String(16))     # left | right | bilateral
 
-    coded_concepts: Mapped[dict | None] = mapped_column(JSONB)     # {snomed:[...], icd10:[...], rxnorm:[...]}
+    coded_concepts: Mapped[dict | None] = mapped_column(
+        JSONB
+    )  # {snomed:[...], icd10:[...], rxnorm:[...]}
 
     # Sample-level numeric / structured payload that does not belong
     # in coded_concepts. Added by migration 0035 (Slice 2). First
@@ -191,4 +193,4 @@ def _assign_default_significance(_mapper, _connection, target: ExtractedFact) ->
     from ..canonical.significance import compute as _compute_significance
     target.significance = _compute_significance(target)
     target.significance_source = "heuristic"
-    target.significance_set_at = datetime.now(timezone.utc)
+    target.significance_set_at = datetime.now(UTC)

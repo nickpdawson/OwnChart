@@ -26,7 +26,7 @@ import re
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 
 from fastapi import (
@@ -39,24 +39,23 @@ from fastapi import (
     status,
 )
 from pydantic import BaseModel, Field
-from sqlalchemy import case, func, select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..canonical.significance import MAJOR
 from ..core.auth_context import AuthContext, get_auth_context, require_role
 from ..core.config import get_settings
 from ..core.db import get_session
-from ..core.logger import get_logger
 from ..core.demo_session import (
     demo_seeded_or_owned_clause,
     demo_topic_clause_for_sid,
     get_demo_session_id,
 )
+from ..core.logger import get_logger
 from ..core.rate_limit import enforce_demo_ai_budget
 from ..llm.providers import available_providers
 from ..models.conversation import Conversation
 from ..models.episode import Episode
-from ..models.evidence_anchor import EvidenceAnchor
 from ..models.extracted_fact import ExtractedFact
 from ..models.sensemaking_candidate import SensemakingCandidate
 from ..models.source_document import SourceDocument
@@ -178,7 +177,7 @@ async def get_home_ai_partner(
     derive from the active record only."""
     user = ctx.user
     out = HomeAiPartnerResponse(providers=available_providers())
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     # Demo per-visitor isolation (HIGH-8): computed once up front so
     # every visitor-writable reader below (topics, conversations,
     # episodes, insight cache) can gate consistently. Both are inert
@@ -379,7 +378,6 @@ async def get_home_ai_partner(
     ))
 
     # d. Recent dossiers with new evidence (last 14 days).
-    cutoff_14 = now - timedelta(days=14)
     # Topics that have at least one recent fact through their normal
     # membership clause. Cheap approximation: topics with the most
     # recent fact-text matches via Topic.created_at + a count subquery
@@ -432,7 +430,6 @@ async def get_home_ai_partner(
     # f. Unopened imports — sources ingested in the last 30 days that
     #    have NO conversation thread scoped to them. Crude but useful.
     if recent_sources:
-        recent_ids = [s.id for s in recent_sources]
         # Count conversations whose scope.source_ids JSON array
         # intersects the recent set. JSON containment is expensive on
         # large tables; for V1 we approximate by listing recent
@@ -549,7 +546,7 @@ async def _background_build_home_insight(
             # Use today's UTC date — not the request's `now`, since
             # the request and the background fire are separated by
             # at most a few ms but the request's `now` is in scope.
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             # If the request thought today was day_iso but the
             # background ran past midnight UTC, we still build for
             # today's date — the cache key uses `now.date()`.
@@ -833,7 +830,7 @@ async def refresh_home_insight(
     # cache and forces a billed LLM call — bound it on the shared public
     # demo (per visitor session + per IP / day). No-op outside demo mode.
     await enforce_demo_ai_budget(request)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     demo_sid = (
         get_demo_session_id(request) if get_settings().demo_mode else None
     )

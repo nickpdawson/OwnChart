@@ -66,8 +66,9 @@ Forward-only migration. Reversible via drop_table.
 from __future__ import annotations
 
 import sqlalchemy as sa
-from alembic import op
 from sqlalchemy.dialects import postgresql
+
+from alembic import op
 
 # Alembic revision identifiers.
 revision = "0040_export_jobs_and_files"

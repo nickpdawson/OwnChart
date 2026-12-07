@@ -33,8 +33,9 @@ revoked / accepted rows.
 from __future__ import annotations
 
 import sqlalchemy as sa
-from alembic import op
 from sqlalchemy.dialects import postgresql
+
+from alembic import op
 
 revision = "0043_invitations"
 down_revision = "0042_calendar_google_and_history_window"

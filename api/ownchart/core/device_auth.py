@@ -13,7 +13,7 @@ per token to avoid a write per request.
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy import select
@@ -66,7 +66,7 @@ async def get_user_from_device_token_or_session(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or revoked device token",
             )
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         # Throttled write — avoid a DB hit on every authenticated
         # request. last_used_at is purely informational (Devices page).
         if (

@@ -104,7 +104,6 @@ import socket
 from typing import NamedTuple
 from urllib.parse import urlsplit, urlunsplit
 
-
 # Hard size cap for one fetched ICS feed.
 MAX_BYTES: int = 10 * 1024 * 1024  # 10 MB
 
@@ -177,7 +176,7 @@ def validate_ics_url(raw_url: str) -> ICSValidatedUrl:
     try:
         ip = ipaddress.ip_address(resolved)
     except ValueError:
-        raise ICSUrlValidationError("ics_url_resolved_ip_unparseable")
+        raise ICSUrlValidationError("ics_url_resolved_ip_unparseable") from None
 
     # Reject every category of "not a public destination" the route
     # could be pointed at. Order matters: ``is_private`` in stdlib

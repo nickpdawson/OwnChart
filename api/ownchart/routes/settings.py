@@ -13,7 +13,7 @@ shape is ready for them later.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -120,7 +120,7 @@ async def patch_user_setting(
         .values(user_id=user.id, key=body.key, value=coerced)
         .on_conflict_do_update(
             index_elements=["user_id", "key"],
-            set_={"value": coerced, "updated_at": datetime.now(timezone.utc)},
+            set_={"value": coerced, "updated_at": datetime.now(UTC)},
         )
     )
     await db.execute(stmt)

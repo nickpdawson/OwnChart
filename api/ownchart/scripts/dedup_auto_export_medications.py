@@ -31,7 +31,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import delete, select
@@ -113,7 +113,7 @@ async def main() -> None:
                     delete(ExtractedFact).where(ExtractedFact.id.in_(chunk))
                 )
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         # Audit summary — attribute to the first survivor's user.
         if kept > 0:
             sample_user_id = rows[0].id  # placeholder; not all facts carry user_id directly

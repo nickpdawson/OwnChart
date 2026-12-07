@@ -13,7 +13,7 @@ no Postgres. Pins:
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -79,14 +79,14 @@ def test_ceiling_positive_cases():
 
 
 def test_month_start_and_reset():
-    now = datetime(2026, 7, 12, 14, 30, tzinfo=timezone.utc)
-    assert month_start_utc(now) == datetime(2026, 7, 1, tzinfo=timezone.utc)
-    assert next_month_start_utc(now) == datetime(2026, 8, 1, tzinfo=timezone.utc)
+    now = datetime(2026, 7, 12, 14, 30, tzinfo=UTC)
+    assert month_start_utc(now) == datetime(2026, 7, 1, tzinfo=UTC)
+    assert next_month_start_utc(now) == datetime(2026, 8, 1, tzinfo=UTC)
 
 
 def test_reset_rolls_over_december():
-    now = datetime(2026, 12, 20, tzinfo=timezone.utc)
-    assert next_month_start_utc(now) == datetime(2027, 1, 1, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 20, tzinfo=UTC)
+    assert next_month_start_utc(now) == datetime(2027, 1, 1, tzinfo=UTC)
 
 
 def test_month_start_normalizes_non_utc():
@@ -94,7 +94,7 @@ def test_month_start_normalizes_non_utc():
     tz = timezone(timedelta(hours=-5))
     # 2026-07-01 02:00 -05:00 == 2026-07-01 07:00 UTC → still July.
     now = datetime(2026, 7, 1, 2, 0, tzinfo=tz)
-    assert month_start_utc(now) == datetime(2026, 7, 1, tzinfo=timezone.utc)
+    assert month_start_utc(now) == datetime(2026, 7, 1, tzinfo=UTC)
 
 
 # ---------------------------------------------------------------------------
@@ -134,7 +134,7 @@ async def test_under_budget_proceeds():
 
 
 async def test_over_budget_raises_coded_402():
-    now = datetime(2026, 7, 12, tzinfo=timezone.utc)
+    now = datetime(2026, 7, 12, tzinfo=UTC)
     session = _ScriptedSession([
         _Result(scalar=SimpleNamespace(value=25)),   # ceiling = $25
         _Result(scalar=30.0),                         # spent $30

@@ -22,13 +22,12 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-
 
 # ---------------------------------------------------------------------------
 # Section D — request-time filter envelope. Pure-function resolver
@@ -79,7 +78,7 @@ def resolve_filters(
         defaults to `now` if absent. If start > end, the window is
         swapped so the snapshot doesn't return zero rows.
     """
-    now_dt = now or datetime.now(timezone.utc)
+    now_dt = now or datetime.now(UTC)
     if not isinstance(raw, dict):
         return ResolvedFilters(
             date_start=None,
@@ -131,7 +130,7 @@ def _parse_iso(v: object) -> datetime | None:
         return None
     # Treat naive timestamps as UTC so downstream comparisons are sane.
     if out.tzinfo is None:
-        out = out.replace(tzinfo=timezone.utc)
+        out = out.replace(tzinfo=UTC)
     return out
 
 
@@ -291,7 +290,6 @@ async def build_export_snapshot(
         collections are pulled. Omitted domains yield empty lists,
         not missing keys, so JSON shape stays stable.
     """
-    from datetime import timezone as _tz
 
     from ..models.calendar_event import CalendarEvent
     from ..models.calendar_source import CalendarSource
@@ -381,7 +379,7 @@ async def build_export_snapshot(
     )
 
     return ExportSnapshot(
-        generated_at=(now or datetime.now(_tz.utc)),
+        generated_at=(now or datetime.now(UTC)),
         record=_SnapshotRecord(
             id=str(record.id),
             display_name=record.display_name,

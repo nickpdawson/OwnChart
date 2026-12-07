@@ -15,17 +15,13 @@ All tests freeze ``now`` at 2026-05-22 (UTC, a Friday) per PM.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-
-import pytest
+from datetime import UTC, datetime, timedelta
 
 from ownchart.retrieval.temporal import (
-    TemporalWindow,
     parse_temporal_window,
 )
 
-
-FROZEN_NOW = datetime(2026, 5, 22, 15, 30, tzinfo=timezone.utc)  # Friday
+FROZEN_NOW = datetime(2026, 5, 22, 15, 30, tzinfo=UTC)  # Friday
 
 
 # ---------------------------------------------------------------------------
@@ -41,7 +37,7 @@ def test_last_week_resolves_to_trailing_7_days_past_only():
     assert w.time_max == FROZEN_NOW
     assert w.time_min == FROZEN_NOW - timedelta(days=7)
     # And future days are NOT in the window.
-    next_monday = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    next_monday = datetime(2026, 5, 25, tzinfo=UTC)
     assert next_monday > w.time_max
 
 
@@ -186,7 +182,7 @@ def test_last_month():
 def test_this_month_starts_at_first_of_month():
     w = parse_temporal_window("this month total steps", now=FROZEN_NOW)
     assert w is not None and w.semantics == "calendar_month_current"
-    assert w.time_min == datetime(2026, 5, 1, tzinfo=timezone.utc)
+    assert w.time_min == datetime(2026, 5, 1, tzinfo=UTC)
     # Last microsecond of May 31.
     assert w.time_max.date() == datetime(2026, 5, 31).date()
 
@@ -194,7 +190,7 @@ def test_this_month_starts_at_first_of_month():
 def test_year_to_date():
     w = parse_temporal_window("year to date workouts", now=FROZEN_NOW)
     assert w is not None and w.semantics == "year_to_date"
-    assert w.time_min == datetime(2026, 1, 1, tzinfo=timezone.utc)
+    assert w.time_min == datetime(2026, 1, 1, tzinfo=UTC)
     assert w.time_max == FROZEN_NOW
 
 
@@ -227,7 +223,7 @@ def test_compare_sleep_hrv_last_week_resolves_to_trailing_7_days():
     assert w is not None
     assert w.semantics == "trailing_7_days"
     # Future is excluded.
-    next_monday = datetime(2026, 5, 25, tzinfo=timezone.utc)
+    next_monday = datetime(2026, 5, 25, tzinfo=UTC)
     assert next_monday > w.time_max
     # Past 7 days is included.
     six_days_ago = FROZEN_NOW - timedelta(days=6)
@@ -243,5 +239,5 @@ def test_this_week_calendar_question_includes_future_through_sunday():
     assert w is not None
     assert w.semantics == "calendar_week_current"
     # Sun 2026-05-24 falls in the window (forward of Fri).
-    sunday = datetime(2026, 5, 24, 12, tzinfo=timezone.utc)
+    sunday = datetime(2026, 5, 24, 12, tzinfo=UTC)
     assert w.time_min <= sunday <= w.time_max

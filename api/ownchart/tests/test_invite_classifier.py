@@ -15,7 +15,7 @@ What this pins:
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from ownchart.models.invitation import Invitation
 from ownchart.routes.invitations import _classify_invite_state
@@ -31,7 +31,7 @@ def _invite(
     accepted_at: datetime | None = None,
     revoked_at: datetime | None = None,
 ) -> Invitation:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     return Invitation(
         id=_u(),
         invited_email="b@example.com",
@@ -50,13 +50,13 @@ def _invite(
 
 
 def test_active_when_future_expiry_and_unused():
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     inv = _invite(expires_at=now + timedelta(days=7))
     assert _classify_invite_state(inv, now=now) == "active"
 
 
 def test_expired_when_past_expiry():
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     inv = _invite(expires_at=now - timedelta(seconds=1))
     assert _classify_invite_state(inv, now=now) == "expired"
 
@@ -64,7 +64,7 @@ def test_expired_when_past_expiry():
 def test_accepted_priority_over_expired():
     """Once accepted, the invite is terminal. Expiry no longer
     matters — we don't 'un-accept' an old invite."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     inv = _invite(
         expires_at=now - timedelta(days=1),
         accepted_at=now - timedelta(days=2),
@@ -73,7 +73,7 @@ def test_accepted_priority_over_expired():
 
 
 def test_revoked_priority_over_expired():
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     inv = _invite(
         expires_at=now - timedelta(days=1),
         revoked_at=now - timedelta(days=2),
@@ -85,7 +85,7 @@ def test_accepted_priority_over_revoked():
     """If a row somehow has both (shouldn't happen in practice;
     the schema doesn't prevent it but the route does), accepted
     wins. Pinning the order so we don't flip-flop on it."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     inv = _invite(
         expires_at=now + timedelta(days=7),
         accepted_at=now - timedelta(hours=1),
@@ -96,6 +96,6 @@ def test_accepted_priority_over_revoked():
 
 def test_at_exact_expiry_is_expired():
     """A boundary check: `expires_at <= now` is the inclusive cut."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     inv = _invite(expires_at=now)
     assert _classify_invite_state(inv, now=now) == "expired"

@@ -25,7 +25,8 @@ the dossier-promotion path all feed off. The acceptance bar PM set:
 from __future__ import annotations
 
 import uuid
-from typing import Callable
+from collections.abc import Callable
+from datetime import UTC
 from unittest.mock import patch
 
 import pytest
@@ -195,7 +196,9 @@ def test_save_as_topic_dep_is_caregiver_role_gate():
     """save-as-topic creates a record-level Topic; require_role
     must be wired so viewers cannot. Inspect the Depends() default."""
     import inspect
+
     from fastapi.params import Depends as DependsParam
+
     from ownchart.routes.conversations import save_as_topic_route
 
     sig = inspect.signature(save_as_topic_route)
@@ -229,6 +232,7 @@ def test_save_as_topic_dep_is_caregiver_role_gate():
 
 def test_create_conversation_helper_accepts_person_record_id():
     import inspect
+
     from ownchart.llm.conversations import create_conversation
     sig = inspect.signature(create_conversation)
     assert "person_record_id" in sig.parameters, (
@@ -239,6 +243,7 @@ def test_create_conversation_helper_accepts_person_record_id():
 
 def test_seed_ei_conversation_accepts_person_record_id():
     import inspect
+
     from ownchart.llm.episode_intelligence import (
         seed_episode_intelligence_conversation,
     )
@@ -249,6 +254,7 @@ def test_seed_ei_conversation_accepts_person_record_id():
 
 def test_run_ei_background_accepts_person_record_id():
     import inspect
+
     from ownchart.llm.episode_intelligence import (
         run_episode_intelligence_in_background,
     )
@@ -259,6 +265,7 @@ def test_run_ei_background_accepts_person_record_id():
 
 def test_gather_evidence_accepts_person_record_id():
     import inspect
+
     from ownchart.llm.conversations import _gather_evidence
     sig = inspect.signature(_gather_evidence)
     assert "person_record_id" in sig.parameters
@@ -266,6 +273,7 @@ def test_gather_evidence_accepts_person_record_id():
 
 def test_facts_for_topic_accepts_person_record_id():
     import inspect
+
     from ownchart.retrieval.topics import facts_for_topic
     sig = inspect.signature(facts_for_topic)
     assert "person_record_id" in sig.parameters
@@ -298,8 +306,9 @@ def test_create_conversation_route_passes_active_record_id(app_fixture):
             starred = False
             archived = False
             last_message_at = None
-            from datetime import datetime, timezone as _tz
-            created_at = datetime.now(_tz.utc)
+            from datetime import datetime
+            from datetime import timezone as _tz
+            created_at = datetime.now(UTC)
         return _Conv()
 
     active_record = uuid.uuid4()
@@ -310,7 +319,7 @@ def test_create_conversation_route_passes_active_record_id(app_fixture):
         "ownchart.routes.conversations.create_conversation",
         new=_fake_create_conversation,
     ):
-        r = c.post(
+        c.post(
             "/api/conversations",
             json={"kind": "ask"},
         )
@@ -350,7 +359,8 @@ def test_conversation_models_carry_person_record_id():
     the column from the model, the route would silently insert with
     a default of None on a NOT NULL column."""
     from ownchart.models.conversation import (
-        Conversation, ConversationMessage,
+        Conversation,
+        ConversationMessage,
     )
     assert "person_record_id" in Conversation.__table__.columns
     assert "person_record_id" in ConversationMessage.__table__.columns
@@ -359,8 +369,8 @@ def test_conversation_models_carry_person_record_id():
 def test_sensemaking_models_carry_person_record_id():
     """SensemakingJob + SensemakingCandidate also must register the
     column so the EI background path doesn't insert with NULL."""
-    from ownchart.models.sensemaking_job import SensemakingJob
     from ownchart.models.sensemaking_candidate import SensemakingCandidate
+    from ownchart.models.sensemaking_job import SensemakingJob
     assert "person_record_id" in SensemakingJob.__table__.columns
     assert "person_record_id" in SensemakingCandidate.__table__.columns
 

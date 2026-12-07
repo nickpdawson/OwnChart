@@ -16,7 +16,7 @@ Endpoints:
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
@@ -403,10 +403,16 @@ def _summary(e: Episode) -> EpisodeSummary:
 @router.get("", response_model=list[EpisodeSummary])
 async def list_episodes_route(
     request: Request,
-    q: str | None = Query(default=None, description="Match against title, display_title, or any alias (ILIKE)."),
+    q: str | None = Query(
+        default=None, description="Match against title, display_title, or any alias (ILIKE)."
+    ),
     kind: str | None = Query(default=None),
-    date_from: str | None = Query(default=None, description="ISO date — only include events on/after this date."),
-    date_to: str | None = Query(default=None, description="ISO date — only include events on/before this date."),
+    date_from: str | None = Query(
+        default=None, description="ISO date — only include events on/after this date."
+    ),
+    date_to: str | None = Query(
+        default=None, description="ISO date — only include events on/before this date."
+    ),
     limit: int = Query(default=100, ge=1, le=500),
     ctx: AuthContext = Depends(get_auth_context),
     db: AsyncSession = Depends(get_session),
@@ -456,7 +462,7 @@ async def list_episodes_route(
             raise HTTPException(
                 status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=f"date_from must be ISO date, got {date_from!r}",
-            )
+            ) from None
     if date_to:
         try:
             d = datetime.fromisoformat(date_to)
@@ -465,7 +471,7 @@ async def list_episodes_route(
             raise HTTPException(
                 status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=f"date_to must be ISO date, got {date_to!r}",
-            )
+            ) from None
 
     rows = list((await db.execute(stmt)).scalars().all())
     return [_summary(e) for e in rows]
@@ -528,7 +534,6 @@ async def patch_episode_route(
     Fact Context, and the notable feed all pick it up without a
     separate Episode-significance column.
     """
-    from datetime import timezone as _tz
     from ..canonical.significance import RANK
     from ..models.extracted_fact import ExtractedFact
 
@@ -539,7 +544,7 @@ async def patch_episode_route(
         # shared by every visitor (fact writes are refused in demo).
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail=DEMO_READ_ONLY_DETAIL)
 
-    now = datetime.now(_tz.utc)
+    now = datetime.now(UTC)
     detail: dict[str, Any] = {}
     if body.title is not None and body.title.strip():
         detail["from_title"] = ep.title
@@ -627,7 +632,7 @@ async def add_episode_alias_route(
         )
     existing.append(new_alias[:128])
     ep.aliases = existing
-    ep.updated_at = datetime.now(timezone.utc)
+    ep.updated_at = datetime.now(UTC)
     db.add(AuditEvent(
         user_id=user.id,
         person_record_id=ctx.active_record_id,
@@ -660,7 +665,7 @@ async def remove_episode_alias_route(
     after = [a for a in before if a.lower() != target]
     if after != before:
         ep.aliases = after
-        ep.updated_at = datetime.now(timezone.utc)
+        ep.updated_at = datetime.now(UTC)
         db.add(AuditEvent(
             user_id=user.id,
             person_record_id=ctx.active_record_id,
@@ -834,7 +839,7 @@ async def promote_candidate_route(
         )
     demo_stamp = _demo_stamp_or_refuse(request)
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     planner = (cand.payload or {}).get("planner") or {}
     anchor = planner.get("anchor") or {}
     structured = (cand.payload or {}).get("structured") or {}
@@ -1007,7 +1012,7 @@ async def attach_candidate_to_episode_route(
             detail=f"candidate_type must be 'episode', got '{cand.candidate_type}'",
         )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     planner = (cand.payload or {}).get("planner") or {}
     anchor = planner.get("anchor") or {}
 
@@ -1100,8 +1105,11 @@ class SaveAsEventResponse(BaseModel):
     episode_id: str
 
 
-@router.post("/from-conversation/{conv_id}", response_model=SaveAsEventResponse,
-             status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/from-conversation/{conv_id}",
+    response_model=SaveAsEventResponse,
+    status_code=status.HTTP_201_CREATED,
+)
 async def save_conversation_as_event_route(
     conv_id: uuid.UUID,
     body: SaveAsEventRequest,
@@ -1158,9 +1166,9 @@ async def save_conversation_as_event_route(
             raise HTTPException(
                 status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=f"date_start must be ISO date, got {body.date_start!r}",
-            )
+            ) from None
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     # Demo-mode: stamp the visitor's session id so they (and only
     # they) can see/edit this saved event later.
     payload: dict[str, Any] = dict(demo_stamp)
@@ -1254,7 +1262,7 @@ async def attach_conversation_to_episode_route(
         .where(EpisodeMember.member_type == "conversation")
         .where(EpisodeMember.subject_id == conv.id)
     )).scalar_one_or_none()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if existing is None:
         db.add(EpisodeMember(
             episode_id=ep.id,
@@ -1279,6 +1287,7 @@ async def attach_conversation_to_episode_route(
 
 # ---------------------------------------------------------------------------
 # Merge: collapse two duplicate Events.
+
 
 @router.post(
     "/{source_episode_id}/merge-into/{target_episode_id}",
@@ -1336,7 +1345,7 @@ async def merge_episodes_route(
             detail="target is itself merged — pick the canonical Event",
         )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     # Copy source's members to target (deduped on
     # uq_episode_members_unique).
@@ -1403,6 +1412,7 @@ async def merge_episodes_route(
 # have changed since the last save (e.g. clinical-note backfill added
 # new facts in the window).
 
+
 @router.post(
     "/{episode_id}/refresh-intelligence",
     response_model=EpisodeDetail,
@@ -1459,6 +1469,6 @@ async def refresh_episode_intelligence_route(
         detail={},
     ))
     ep.intelligence_stale_after = None
-    ep.updated_at = datetime.now(timezone.utc)
+    ep.updated_at = datetime.now(UTC)
     await db.commit()
     return await _episode_detail(ep, ctx, db, request)

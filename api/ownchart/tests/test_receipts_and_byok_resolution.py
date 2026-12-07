@@ -16,7 +16,6 @@ from ownchart.llm.providers import registry
 from ownchart.llm.providers.base import ProviderUnavailable
 from ownchart.routes.home_ai import _insight_cache_key
 
-
 # ---------------------------------------------------------------------------
 # Prompt registry
 
@@ -89,7 +88,9 @@ async def test_call_with_tool_retries_resolution_with_user_keys(monkeypatch):
         return LlmResponse(raw_text="ok", tool_input={"a": 1}, stop_reason="end_turn",
                            usage={"input_tokens": 1}, provider="openai", model=request.model)
 
-    openai = SimpleNamespace(key="openai", label="OpenAI", is_configured=lambda: False, call=_provider_call)
+    openai = SimpleNamespace(
+        key="openai", label="OpenAI", is_configured=lambda: False, call=_provider_call
+    )
 
     def _resolve(pref=None, *, extra_configured=frozenset()):
         if "openai" in extra_configured:

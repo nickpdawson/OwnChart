@@ -10,7 +10,7 @@ statement-routing fake so no Postgres is needed.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from ownchart.routes.data_map import (
     evidence_bytes_on_disk,
@@ -19,7 +19,7 @@ from ownchart.routes.data_map import (
 )
 from ownchart.tests.conftest import authed_client, denied_client
 
-_NOW = datetime(2026, 7, 20, 12, 0, tzinfo=timezone.utc)
+_NOW = datetime(2026, 7, 20, 12, 0, tzinfo=UTC)
 
 
 # ---------------------------------------------------------------------------
