@@ -186,6 +186,9 @@ async def _window_unshown_count(
         .where(ExtractedFact.date_start >= start)
         .where(ExtractedFact.date_start <= end)
         .where(ExtractedFact.extraction_method.notin_(_WEARABLE_METHODS))
+        # Same rule as the planner's window: rejected facts are never shown,
+        # so they are not "unshown" either.
+        .where(ExtractedFact.review_state != "rejected")
     )
     if shown:
         stmt = stmt.where(ExtractedFact.id.notin_(shown))

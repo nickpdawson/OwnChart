@@ -907,7 +907,7 @@ async def test_demo_healthkit_deletions_refused_by_the_route(demo: None) -> None
     db: Any = FakeDB()
     body = hk.DeletionsRequest(identifier="HKQuantityTypeIdentifierStepCount",
                                client_sample_keys=["k"])
-    assert await _status(hk.post_deletions(body, _ctx().user, db)) == 403
+    assert await _status(hk.post_deletions(body, _ctx(), db)) == 403
 
 
 async def test_full_mode_healthkit_sync_unchanged(full: None, inner_spy: list[Any]) -> None:
@@ -919,8 +919,19 @@ async def test_full_mode_healthkit_sync_unchanged(full: None, inner_spy: list[An
 async def test_full_mode_healthkit_deletions_unchanged(full: None) -> None:
     body = hk.DeletionsRequest(identifier="HKQuantityTypeIdentifierStepCount",
                                client_sample_keys=["k"])
-    out = await hk.post_deletions(body, _ctx().user, FakeDB())  # type: ignore[arg-type]
+    calls: list[Any] = []
+
+    class _DB:
+        async def execute(self, stmt: Any) -> Any:
+            calls.append(stmt)
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+
+        async def commit(self) -> None:
+            calls.append("commit")
+
+    out = await hk.post_deletions(body, _ctx(), _DB())  # type: ignore[arg-type]
     assert out.tombstoned == 0
+    assert len(calls) == 2 and calls[-1] == "commit"
 
 
 def _hk_write_paths() -> list[str]:
