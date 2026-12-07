@@ -24,7 +24,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import select
+
 from ..core.db import SessionLocal
+from ..core.error_sanitize import safe_error_summary
 from ..core.logger import get_logger
 from ..ingest import auto_export as auto_export_ingest
 from ..ingest.auto_export_persist import (
@@ -47,12 +50,18 @@ async def process_auto_export_push(ctx: dict[str, Any], source_id: str) -> dict[
     """
     src_uuid = uuid.UUID(source_id)
     async with SessionLocal() as db:
-        src = await db.get(SourceDocument, src_uuid)
+        # Claim under a row lock (P1-6): a recovery requeue and arq's own
+        # retry can both deliver this job, and a second run would insert
+        # every fact again. Only a pending push is taken.
+        src = (await db.execute(
+            select(SourceDocument).where(SourceDocument.id == src_uuid).with_for_update()
+        )).scalar_one_or_none()
         if src is None:
             log.warning("auto_export_source_missing", source_id=source_id)
             return {"error": "source missing"}
         meta = dict(src.raw_metadata or {})
-        if meta.get("processing_status") in ("completed", "failed"):
+        if meta.get("processing_status") not in (None, "pending"):
+            await db.rollback()
             log.info("auto_export_already_processed", source_id=source_id, status=meta.get("processing_status"))
             return {"status": meta.get("processing_status")}
 
@@ -73,7 +82,7 @@ async def process_auto_export_push(ctx: dict[str, Any], source_id: str) -> dict[
             if row is not None:
                 m = dict(row.raw_metadata or {})
                 m["processing_status"] = "failed"
-                m["processing_error"] = f"bundle missing on disk: {bundle_path}"
+                m["processing_error"] = "BundleMissing"
                 m["processing_completed_at"] = datetime.now(timezone.utc).isoformat()
                 row.raw_metadata = m
                 await db.commit()
@@ -88,12 +97,14 @@ async def process_auto_export_push(ctx: dict[str, Any], source_id: str) -> dict[
             if row is not None:
                 m = dict(row.raw_metadata or {})
                 m["processing_status"] = "failed"
-                m["processing_error"] = f"json parse failed: {type(e).__name__}: {e}"
+                # raw_metadata is returned to clients; the parser message
+                # can quote the payload.
+                m["processing_error"] = safe_error_summary(e, code="json_parse_failed")
                 m["processing_completed_at"] = datetime.now(timezone.utc).isoformat()
                 row.raw_metadata = m
                 await db.commit()
         log.warning("auto_export_parse_failed", source_id=source_id, error=str(e))
-        return {"status": "failed", "error": str(e)}
+        return {"status": "failed", "error": safe_error_summary(e, code="json_parse_failed")}
 
     parsed = auto_export_ingest.parse_health_auto_export(payload)
 

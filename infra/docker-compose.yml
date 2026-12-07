@@ -21,6 +21,60 @@
 
 name: ownchart
 
+# One environment for api, migrate and worker, so every process resolves
+# the same settings (P1-2). api and migrate add the setup token on top.
+x-app-environment: &app_environment
+  OWNCHART_ENV: ${OWNCHART_ENV:-prod}
+  OWNCHART_DEBUG_PAYLOADS: ${OWNCHART_DEBUG_PAYLOADS:-false}
+  OWNCHART_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ownchart}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ownchart}
+  OWNCHART_REDIS_URL: redis://redis:6379/0
+  OWNCHART_SESSION_SECRET: ${SESSION_SECRET:?set in infra/.env}
+  OWNCHART_DATA_DIR: /data
+  OWNCHART_ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  OWNCHART_SMTP_PASSWORD: ${OWNCHART_SMTP_PASSWORD:-}
+  OWNCHART_ANTHROPIC_DEFAULT_MODEL: ${ANTHROPIC_DEFAULT_MODEL:-claude-opus-4-7}
+  OWNCHART_ANTHROPIC_VISION_MODEL: ${ANTHROPIC_VISION_MODEL:-claude-opus-4-7}
+  OWNCHART_TOKEN_DEK: ${OWNCHART_TOKEN_DEK:?set in infra/.env}
+  OWNCHART_PUBLIC_BASE_URL: ${OWNCHART_PUBLIC_BASE_URL:-http://localhost:8080}
+  # Bearer token for the Health Auto Export iOS app's REST push.
+  # Configure the iOS app's Automations → REST API tab with the
+  # same token. When unset, /api/auto-export/push returns 503.
+  OWNCHART_AUTO_EXPORT_TOKEN: ${OWNCHART_AUTO_EXPORT_TOKEN:-}
+  # Demo mode forces read-only at the API; pairs with the front-end
+  # demo banner. See infra/docker-compose.demo.yml.
+  OWNCHART_DEMO_MODE: ${OWNCHART_DEMO_MODE:-false}
+  # Single Epic registration covers federated patient-app launches
+  # across every Epic-on-FHIR organization the user authorizes.
+  OWNCHART_EPIC_CLIENT_ID: ${OWNCHART_EPIC_CLIENT_ID:-}
+  OWNCHART_EPIC_CLIENT_ID_SANDBOX: ${OWNCHART_EPIC_CLIENT_ID_SANDBOX:-}
+  # Optional. Epic issues refresh tokens only to confidential
+  # clients; set this (from a "frontend confidential client" Epic
+  # registration) and Epic connections renew themselves. Unset,
+  # they expire one hour after connecting and show "expired".
+  # Read by connectors.py::_client_secret_for("epic").
+  OWNCHART_EPIC_CLIENT_SECRET: ${OWNCHART_EPIC_CLIENT_SECRET:-}
+  OWNCHART_ATHENA_CLIENT_ID: ${OWNCHART_ATHENA_CLIENT_ID:-}
+  # ModMed: Drummond-certified FHIR R4, per-practice fhir_base.
+  # Public client (PKCE), no secret needed. Read by
+  # connectors.py::_client_id_env_for("modmed").
+  OWNCHART_MODMED_CLIENT_ID: ${OWNCHART_MODMED_CLIENT_ID:-}
+  # Cerner / Oracle Health Millennium: public client (PKCE
+  # S256, no client secret). Per-tenant fhir_base under
+  # fhir-myrecord.cerner.com/r4/<tenant>/. Read by
+  # connectors.py::_client_id_env_for("cerner").
+  OWNCHART_CERNER_CLIENT_ID: ${OWNCHART_CERNER_CLIENT_ID:-}
+  # Google Calendar OAuth (Beta 1 calendar lane,
+  # FU-CAL-GOOGLE-OAUTH). Operator-only secrets: set in
+  # infra/.env on the host. When unset, the connect-start
+  # route returns 503 "not configured by this OwnChart
+  # operator" rather than failing open. Redirect URI must
+  # match what's registered in the Google Cloud OAuth client.
+  OWNCHART_GOOGLE_CALENDAR_CLIENT_ID: ${OWNCHART_GOOGLE_CALENDAR_CLIENT_ID:-}
+  OWNCHART_GOOGLE_CALENDAR_CLIENT_SECRET: ${OWNCHART_GOOGLE_CALENDAR_CLIENT_SECRET:-}
+  OWNCHART_GOOGLE_CALENDAR_REDIRECT_URI: ${OWNCHART_GOOGLE_CALENDAR_REDIRECT_URI:-}
+  OWNCHART_CONNECTORS_SEED_PATH: /app/infra/connectors.seed.yaml
+  OWNCHART_CONFIG_PATH: /app/infra/config.yaml
+
 services:
   postgres:
     # The plain pg16 tag is bookworm today; name it so a base-OS switch
@@ -61,7 +115,16 @@ services:
   redis:
     image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     restart: unless-stopped
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    # arq queue, rate-limit and demo-budget counters. Append-only file with
+    # a once-a-second fsync, so a Redis restart keeps queued jobs (P1-6);
+    # no RDB snapshots. Postgres stays the ledger: every job lane is
+    # re-enqueued from its row by the worker's startup and periodic sweeps,
+    # so even a lost volume only delays work. Queue entries hold row ids
+    # only, and rate-limit keys are hashed (core/rate_limit.py), so the
+    # file carries no PHI.
+    command: ["redis-server", "--save", "", "--appendonly", "yes", "--appendfsync", "everysec", "--dir", "/data"]
+    volumes:
+      - redis_data:/data
     # arq queue only. No maxmemory: evicting queued jobs would lose work.
     mem_limit: 512m
     pids_limit: 128
@@ -101,61 +164,14 @@ services:
       migrate:
         condition: service_completed_successfully
     environment: &api_environment
-      OWNCHART_ENV: ${OWNCHART_ENV:-prod}
-      OWNCHART_DEBUG_PAYLOADS: ${OWNCHART_DEBUG_PAYLOADS:-false}
-      OWNCHART_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ownchart}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ownchart}
-      OWNCHART_REDIS_URL: redis://redis:6379/0
-      OWNCHART_SESSION_SECRET: ${SESSION_SECRET:?set in infra/.env}
-      OWNCHART_DATA_DIR: /data
-      OWNCHART_ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      OWNCHART_SMTP_PASSWORD: ${OWNCHART_SMTP_PASSWORD:-}
-      OWNCHART_ANTHROPIC_DEFAULT_MODEL: ${ANTHROPIC_DEFAULT_MODEL:-claude-opus-4-7}
-      OWNCHART_ANTHROPIC_VISION_MODEL: ${ANTHROPIC_VISION_MODEL:-claude-opus-4-7}
-      OWNCHART_TOKEN_DEK: ${OWNCHART_TOKEN_DEK:?set in infra/.env}
-      OWNCHART_PUBLIC_BASE_URL: ${OWNCHART_PUBLIC_BASE_URL:-http://localhost:8080}
-      # Bearer token for the Health Auto Export iOS app's REST push.
-      # Configure the iOS app's Automations → REST API tab with the
-      # same token. When unset, /api/auto-export/push returns 503.
-      OWNCHART_AUTO_EXPORT_TOKEN: ${OWNCHART_AUTO_EXPORT_TOKEN:-}
+      # Shared with the worker; the setup token is for api (and migrate,
+      # which runs with exactly the api's settings) only.
+      <<: *app_environment
       # Optional first-owner setup token (user-docs/INSTALL.md step 5).
       # Unset or empty: api generates one per boot into data/setup_token.
       # Set: api uses this value until the owner exists. Remove it from
       # infra/.env after setup. Read by core/setup_token.py.
       OWNCHART_SETUP_TOKEN: ${OWNCHART_SETUP_TOKEN:-}
-      # Demo mode forces read-only at the API; pairs with the front-end
-      # demo banner. See infra/docker-compose.demo.yml.
-      OWNCHART_DEMO_MODE: ${OWNCHART_DEMO_MODE:-false}
-      # Single Epic registration covers federated patient-app launches
-      # across every Epic-on-FHIR organization the user authorizes.
-      OWNCHART_EPIC_CLIENT_ID: ${OWNCHART_EPIC_CLIENT_ID:-}
-      OWNCHART_EPIC_CLIENT_ID_SANDBOX: ${OWNCHART_EPIC_CLIENT_ID_SANDBOX:-}
-      # Optional. Epic issues refresh tokens only to confidential
-      # clients; set this (from a "frontend confidential client" Epic
-      # registration) and Epic connections renew themselves. Unset,
-      # they expire one hour after connecting and show "expired".
-      # Read by connectors.py::_client_secret_for("epic").
-      OWNCHART_EPIC_CLIENT_SECRET: ${OWNCHART_EPIC_CLIENT_SECRET:-}
-      OWNCHART_ATHENA_CLIENT_ID: ${OWNCHART_ATHENA_CLIENT_ID:-}
-      # ModMed: Drummond-certified FHIR R4, per-practice fhir_base.
-      # Public client (PKCE), no secret needed. Read by
-      # connectors.py::_client_id_env_for("modmed").
-      OWNCHART_MODMED_CLIENT_ID: ${OWNCHART_MODMED_CLIENT_ID:-}
-      # Cerner / Oracle Health Millennium: public client (PKCE
-      # S256, no client secret). Per-tenant fhir_base under
-      # fhir-myrecord.cerner.com/r4/<tenant>/. Read by
-      # connectors.py::_client_id_env_for("cerner").
-      OWNCHART_CERNER_CLIENT_ID: ${OWNCHART_CERNER_CLIENT_ID:-}
-      # Google Calendar OAuth (Beta 1 calendar lane,
-      # FU-CAL-GOOGLE-OAUTH). Operator-only secrets: set in
-      # infra/.env on the host. When unset, the connect-start
-      # route returns 503 "not configured by this OwnChart
-      # operator" rather than failing open. Redirect URI must
-      # match what's registered in the Google Cloud OAuth client.
-      OWNCHART_GOOGLE_CALENDAR_CLIENT_ID: ${OWNCHART_GOOGLE_CALENDAR_CLIENT_ID:-}
-      OWNCHART_GOOGLE_CALENDAR_CLIENT_SECRET: ${OWNCHART_GOOGLE_CALENDAR_CLIENT_SECRET:-}
-      OWNCHART_GOOGLE_CALENDAR_REDIRECT_URI: ${OWNCHART_GOOGLE_CALENDAR_REDIRECT_URI:-}
-      OWNCHART_CONNECTORS_SEED_PATH: /app/infra/connectors.seed.yaml
-      OWNCHART_CONFIG_PATH: /app/infra/config.yaml
     volumes: &api_volumes
       - ../data:/data
       # Connector seed read by api startup; bind-mounting (vs COPY) means
@@ -234,19 +250,10 @@ services:
         condition: service_completed_successfully
       api:
         condition: service_started
-    environment:
-      OWNCHART_ENV: ${OWNCHART_ENV:-prod}
-      OWNCHART_DEBUG_PAYLOADS: ${OWNCHART_DEBUG_PAYLOADS:-false}
-      OWNCHART_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ownchart}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ownchart}
-      OWNCHART_REDIS_URL: redis://redis:6379/0
-      OWNCHART_SESSION_SECRET: ${SESSION_SECRET:?set in infra/.env}
-      OWNCHART_DATA_DIR: /data
-      OWNCHART_ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      OWNCHART_SMTP_PASSWORD: ${OWNCHART_SMTP_PASSWORD:-}
-      OWNCHART_ANTHROPIC_DEFAULT_MODEL: ${ANTHROPIC_DEFAULT_MODEL:-claude-opus-4-7}
-      OWNCHART_ANTHROPIC_VISION_MODEL: ${ANTHROPIC_VISION_MODEL:-claude-opus-4-7}
-      OWNCHART_TOKEN_DEK: ${OWNCHART_TOKEN_DEK:?set in infra/.env}
-      OWNCHART_CONFIG_PATH: /app/infra/config.yaml
+    # The api's environment minus the setup token, so the worker resolves
+    # the same settings (P1-2): Google Calendar sync needs the OAuth
+    # client, the demo purge needs demo mode, email links need the URL.
+    environment: *app_environment
     volumes:
       - ../data:/data
       - ./config.yaml:/app/infra/config.yaml:ro
@@ -288,3 +295,6 @@ networks:
   edge: {}
   data:
     internal: true
+
+volumes:
+  redis_data: {}

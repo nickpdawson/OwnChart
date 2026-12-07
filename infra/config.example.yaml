@@ -4,8 +4,21 @@
 # has a reasonable default. Secrets do NOT live here; they go in infra/.env
 # (see .env.example).
 #
-# Loaded at api startup via api/ownchart/core/app_config.py. The path can
-# be overridden with the OWNCHART_CONFIG_PATH env var.
+# Loaded by the api and the worker at startup via
+# api/ownchart/core/app_config.py. The path can be overridden with the
+# OWNCHART_CONFIG_PATH env var.
+#
+# Precedence, highest first: an OWNCHART_* environment variable set to a
+# non-default value, then this file, then the built-in default. The keys
+# that also exist as environment variables are instance.public_base_url,
+# auth.session_*, llm.*_model and privacy.debug_payloads_default. The api
+# logs one `effective_config` line at startup with every value and its
+# source.
+#
+# With OWNCHART_ENV=prod the api and worker refuse to start when this file
+# is malformed, when public_base_url is an example host, when it disagrees
+# with OWNCHART_PUBLIC_BASE_URL, or when debug payload logging is on.
+# Unknown keys are ignored and named in the startup log.
 
 instance:
   # Display name in the sidebar header and HTML <title>. Leave as "OwnChart"
@@ -14,9 +27,8 @@ instance:
   # Public URL where this instance is reachable. Used to compose the OAuth
   # redirect_uri registered with EHRs (Epic, Athena, etc.). MUST match what
   # you registered with each vendor.
+  # OWNCHART_PUBLIC_BASE_URL wins when set.
   public_base_url: https://your-instance.example.com
-  # Optional. Surfaced in /tos as the legal/abuse contact.
-  owner_contact: you@example.com
 
 server:
   # Reverse proxies allowed to set X-Forwarded-For / CF-Connecting-IP, as
@@ -52,21 +64,17 @@ smtp:
   # Password sourced from OWNCHART_SMTP_PASSWORD env var (infra/.env).
 
 llm:
-  # Anthropic is the only provider in V1. Claude is a research partner;
-  # consent must be granted by the user before any byte ships.
-  provider: anthropic
+  # Claude is a research partner; consent must be granted by the user
+  # before any byte ships. OWNCHART_ANTHROPIC_DEFAULT_MODEL /
+  # OWNCHART_ANTHROPIC_VISION_MODEL win when set.
   default_model: claude-opus-4-7
   vision_model: claude-opus-4-7
-  max_concurrent_calls: 4
 
 privacy:
   # If true, raw request/response bodies may appear in logs. PHI risk.
-  # Operational override: setting OWNCHART_DEBUG_PAYLOADS=true env var
-  # also flips this on regardless of yaml.
+  # Refused when OWNCHART_ENV=prod. OWNCHART_DEBUG_PAYLOADS=true also
+  # turns it on.
   debug_payloads_default: false
-  # V1.1 feature flag. Default off because lossless preservation is the
-  # current doctrine; redaction is an opt-in workflow.
-  exif_strip_gps_default: false
 
 ingest:
   # Resource boundary — enforced on EVERY upload/extraction lane (photo,
@@ -82,14 +90,3 @@ ingest:
   max_image_pixels: 100000000
   # File-count cap on multi-file endpoints (e.g. CCDA batch) → 413.
   max_files_per_request: 50
-  # Toggle to globally disable Claude Vision extraction without redeploying.
-  # Per-source consent gate still applies.
-  vision_extraction_enabled: true
-  # /sources/[id] surfaces a "this will use ~$X" hint when page count exceeds.
-  cost_warning_pages: 20
-
-retention:
-  # OwnChart's doctrine is "patient-owned, kept forever" — most retention
-  # values are intentionally not parameterized. The exception is transient
-  # OAuth state.
-  oauth_state_ttl_minutes: 10

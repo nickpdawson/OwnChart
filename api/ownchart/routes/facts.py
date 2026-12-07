@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..core.auth_context import AuthContext, get_auth_context, require_role
 from ..core.db import get_session
 from ..core.demo_session import demo_seeded_or_owned_clause
+from ..core.error_sanitize import safe_error_summary
 from ..models.evidence_anchor import EvidenceAnchor
 from ..models.extracted_fact import ExtractedFact
 from ..models.source_document import SourceDocument
@@ -981,7 +982,9 @@ async def bulk_correct_facts(
                 c.review_state = target_state
             updated += 1
         except Exception as e:  # noqa: BLE001
-            failed.append(f"{c.id}: {e}")
+            # Returned to the client: a DB error message carries the
+            # bound parameters (fact text). Class + hint only (P1-13).
+            failed.append(f"{c.id}: {safe_error_summary(e)}")
     await db.commit()
 
     return BulkResult(

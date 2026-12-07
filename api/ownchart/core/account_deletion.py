@@ -37,21 +37,39 @@ extraction_jobs, user_assertions) are cascaded for purged records;
 their survivor-scoped remainders authored by the deleting user are
 deleted explicitly here so the RESTRICT FK can't block the user delete.
 
-**On-disk evidence GC (GDPR Art. 17).** After the DB delete commits, the
-content-addressed blobs the purged records referenced are unlinked from
-the vault — but ONLY those with zero surviving references. The vault is
-deduped across records AND users, so a blob shared with a co-owned
-survivor (or any other user's record) is kept. Done post-commit and
-best-effort so a rolled-back deletion never orphan-deletes files and a
-filesystem hiccup never fails the deletion. See ``plan_blob_gc`` /
-``_unlink_blobs``. The count is returned as ``removed_blobs``.
+**On-disk GC (GDPR Art. 17).** After the DB delete commits, three kinds
+of file go:
+
+  - the content-addressed evidence blobs the purged records referenced,
+    but ONLY those with zero surviving references. The vault is deduped
+    across records AND users, so a blob shared with a co-owned survivor
+    (or any other user's record) is kept (``plan_blob_gc``);
+  - ``<data_dir>/renders/<source_id>/`` for every purged source (PDF page
+    images, photo thumbnails);
+  - ``<data_dir>/exports/<job_id>/`` for every export the cascade removed:
+    exports of purged records and every export this user requested.
+
+Files go after the commit so a rolled-back deletion never deletes files a
+surviving row still needs. A failure does not fail the deletion (the
+rows are already gone); it is written to the deletion ledger
+(``core/deletion_ledger.py``) and the worker retries it until the file is
+gone. The worker's orphan sweep also removes render and export
+directories written by a job that was still running during the deletion.
+The returned summary says what was removed and how many paths are still
+pending (``files_pending_retry``); ``files_verified_gone`` is 1 only when
+nothing is pending.
+
+**Redis.** Rate-limit keys are hashed and expire within minutes; queued
+arq jobs carry row ids only and return without work once the rows are
+gone. Nothing keyed by the user is left there to remove.
 
 **ModelRun rows survive by design and are PHI-free.** ``model_runs`` is
 append-only (every FK to it is ``ON DELETE SET NULL``), so its rows
 outlive the account. Audited 2026-07-12: the table stores only SHA-256
 digests (``input_hash`` / ``output_hash``), source UUIDs, token/latency
-usage metadata, and an exception-string ``error`` — never raw prompt or
-response TEXT. The ``prompt_artifact_path`` column (the only pointer to
+usage metadata, and an ``error`` made of the exception class and a fixed
+hint (``anthropic_client._safe_error``) — never raw prompt or response
+TEXT, never exception messages. The ``prompt_artifact_path`` column (the only pointer to
 on-disk prompt material) is defined but NEVER written anywhere in the
 codebase, so there are no prompt artifacts on disk to GC. The surviving
 rows carry no personal data; nothing to erase.
@@ -59,6 +77,7 @@ rows carry no personal data; nothing to erase.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -67,6 +86,7 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models.brief_message import BriefMessage
+from ..models.export_job import ExportJob
 from ..models.extraction_job import ExtractionJob
 from ..models.membership import Membership
 from ..models.person_record import PersonRecord
@@ -74,6 +94,7 @@ from ..models.source_document import SourceDocument
 from ..models.user import User
 from ..models.user_assertion import UserAssertion
 from .config import get_settings
+from .deletion_ledger import record_pending, remove_paths
 from .logger import get_logger
 
 log = get_logger("ownchart.core.account_deletion")
@@ -171,6 +192,7 @@ def _unlink_blobs(storage_uris: list[str]) -> int:
         return 0
 
     removed = 0
+    failed: list[str] = []
     for uri in storage_uris:
         try:
             path = Path(uri).resolve()
@@ -180,13 +202,29 @@ def _unlink_blobs(storage_uris: list[str]) -> int:
             path.unlink(missing_ok=True)
             removed += 1
         except Exception as exc:  # noqa: BLE001
-            # Includes the file already gone, permission errors, etc.
+            # Permission errors, a directory where a file should be, etc.
+            # The path goes to the deletion ledger for the worker to retry.
             log.warning(
                 "blob_gc_unlink_failed",
                 path=uri,
-                error=f"{type(exc).__name__}: {exc}",
+                error_type=type(exc).__name__,
             )
+            failed.append(uri)
+    if failed:
+        record_pending(failed, reason="account_deletion",
+                       data_dir=Path(get_settings().data_dir))
     return removed
+
+
+def _still_present(paths: list[str]) -> int:
+    count = 0
+    for p in paths:
+        try:
+            if Path(p).exists():
+                count += 1
+        except OSError:
+            count += 1
+    return count
 
 
 async def delete_user_account(db: AsyncSession, user: User) -> dict[str, int]:
@@ -250,14 +288,27 @@ async def delete_user_account(db: AsyncSession, user: User) -> dict[str, int]:
     #     the post-commit GC; collecting it now is the only chance (the rows
     #     vanish in step 4).
     purge_blobs: dict[str, set[str]] = {}
+    purge_source_ids: list[uuid.UUID] = []
     if plan.purge:
-        for sha, uri in (await db.execute(
-            select(SourceDocument.hash, SourceDocument.storage_uri)
+        for sid, sha, uri in (await db.execute(
+            select(SourceDocument.id, SourceDocument.hash, SourceDocument.storage_uri)
             .where(SourceDocument.person_record_id.in_(plan.purge))
         )).all():
+            purge_source_ids.append(sid)
             if not sha or not uri:
                 continue
             purge_blobs.setdefault(sha, set()).add(uri)
+
+    # 3c. Export jobs the cascade will remove: every export of a purged
+    #     record, and every export this user requested (export_jobs.user_id
+    #     is ON DELETE CASCADE, so those rows go even on a surviving
+    #     record). Their files live under exports/<job_id>/.
+    export_filter = ExportJob.user_id == uid
+    if plan.purge:
+        export_filter = export_filter | ExportJob.person_record_id.in_(plan.purge)
+    export_job_ids: list[uuid.UUID] = list((await db.execute(
+        select(ExportJob.id).where(export_filter)
+    )).scalars().all())
 
     # 4. Purge solely-owned records — Postgres CASCADE fans out to every
     #    person-scoped table.
@@ -288,6 +339,7 @@ async def delete_user_account(db: AsyncSession, user: User) -> dict[str, int]:
     #    otherwise unlink it. Best-effort: a failed unlink is logged and
     #    never fails the deletion.
     removed_blobs = 0
+    to_unlink: list[str] = []
     if purge_blobs:
         surviving_hashes = set((await db.execute(
             select(SourceDocument.hash)
@@ -296,11 +348,30 @@ async def delete_user_account(db: AsyncSession, user: User) -> dict[str, int]:
         to_unlink = plan_blob_gc(purge_blobs, surviving_hashes)
         removed_blobs = _unlink_blobs(to_unlink)
 
+    # 8. Page renders and export files. Directories named by row UUID, so
+    #    nothing else can share them. Failures go to the deletion ledger.
+    data_dir = Path(get_settings().data_dir)
+    render_dirs = [str(data_dir / "renders" / str(sid)) for sid in purge_source_ids]
+    export_dirs = [str(data_dir / "exports" / str(jid)) for jid in export_job_ids]
+    # Off the event loop: a large export or render tree takes a while.
+    dir_result = await asyncio.to_thread(
+        remove_paths, render_dirs + export_dirs, data_dir=data_dir,
+    )
+    if dir_result.failed:
+        record_pending(dir_result.failed, reason="account_deletion", data_dir=data_dir)
+    # Verification: count what is still on disk rather than trusting the
+    # unlink return values.
+    pending = len(dir_result.failed) + _still_present(to_unlink)
+
     summary = {
         "purged_person_records": int(purged_records),
         "survived_person_records": len(plan.survive),
         "reassigned_created_by": len(plan.reassign_created_by),
         "removed_blobs": int(removed_blobs),
+        "removed_render_dirs": len(set(dir_result.removed) & set(render_dirs)),
+        "removed_export_dirs": len(set(dir_result.removed) & set(export_dirs)),
+        "files_pending_retry": pending,
+        "files_verified_gone": int(pending == 0),
     }
     log.info("account_deleted", user_id=str(uid), **summary)
     return summary
