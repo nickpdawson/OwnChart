@@ -24,12 +24,14 @@ Network exposure choices are in [NETWORK_ACCESS.md](./NETWORK_ACCESS.md).
 
 ## Services
 
-`infra/docker-compose.yml` defines five services:
+`infra/docker-compose.yml` defines five long-running services and one
+one-shot `migrate` service:
 
 | Service | Image | Public? | Purpose |
 |---|---|---|---|
 | `web` | built from `web/Dockerfile` | **yes** (port `8800`) | Next.js UI; same-origin `/api/*` rewrite to api |
-| `api` | built from `api/Dockerfile` | no (loopback `127.0.0.1:8801`) | FastAPI + Alembic migrations |
+| `api` | built from `api/Dockerfile` | no (loopback `127.0.0.1:8801`) | FastAPI |
+| `migrate` | same image as `api` | no | Runs `alembic upgrade head` once, then exits |
 | `worker` | same image as `api` | no | Arq worker for long Claude-vision jobs |
 | `postgres` | `pgvector/pgvector:pg16` | no (loopback `127.0.0.1:8802`) | application DB + pgvector + pg_trgm |
 | `redis` | `redis:7-alpine` | no (loopback `127.0.0.1:8803`) | arq queue |
@@ -137,9 +139,10 @@ All values have defaults; the file is optional.
 docker compose -f infra/docker-compose.yml --env-file infra/.env up -d --build
 ```
 
-The `api` container runs `alembic upgrade head` at start, so migrations
-apply automatically. First-time build is 3–8 minutes depending on
-hardware.
+`up` first runs the one-shot `migrate` service (`alembic upgrade head`);
+`api` and `worker` start only after it exits successfully. The `api`
+container itself never migrates, so restarting it never changes the
+schema. First-time build is 3–8 minutes depending on hardware.
 
 Health-check:
 
@@ -260,12 +263,15 @@ this is the test that proves the DEK is preserved.
 
 ## Updating
 
+Take a Postgres dump first (see Backups): migrations are forward-only.
+
 ```sh
 git pull
 docker compose -f infra/docker-compose.yml --env-file infra/.env up -d --build
 ```
 
-Alembic runs again on api start; migrations are idempotent. Read
+`up` runs the `migrate` service again before `api` and `worker` start;
+migrations already applied are skipped. Read
 `user-docs/RELEASE_NOTES_ALPHA.md` (or the next release's notes) for
 anything operator-affecting before upgrading.
 
