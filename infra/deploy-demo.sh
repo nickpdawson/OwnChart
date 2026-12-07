@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # OwnChart demo deploy — rsync repo to the demo host, then on the remote:
-# build, `alembic upgrade head` in the one-shot migrate container, `up -d`.
+# build, `alembic upgrade head` in the one-shot migrate container, `up -d`,
+# then a fail-closed smoke (infra/post-deploy-smoke.sh: /readyz ready,
+# alembic current == head, web /login 200, each retried).
 # No backup step: the demo database holds synthetic data only.
+#
+# Smoke retry knobs: OWNCHART_SMOKE_ATTEMPTS (default 20),
+# OWNCHART_SMOKE_INTERVAL seconds (default 3), OWNCHART_SMOKE_TIMEOUT
+# seconds per request (default 5).
 #
 # Usage:
 #   bash infra/deploy-demo.sh             # full deploy
@@ -29,11 +35,38 @@ REMOTE_DIR="${OWNCHART_DEMO_DIR:-${OWNCHART_DEPLOY_DIR:-/home/${REMOTE_USER}/own
 PROJECT_NAME="ownchart-demo"
 COMPOSE_FILE="infra/docker-compose.demo.yml"
 ENV_FILE="infra/.env.demo"
+REMOTE_DIR_Q="$(printf '%q' "$REMOTE_DIR")"
+SMOKE_ATTEMPTS="${OWNCHART_SMOKE_ATTEMPTS:-20}"
+SMOKE_INTERVAL="${OWNCHART_SMOKE_INTERVAL:-3}"
+SMOKE_TIMEOUT="${OWNCHART_SMOKE_TIMEOUT:-5}"
+# Published ports in infra/docker-compose.demo.yml (api on loopback only).
+SMOKE_API_PORT=9981
+SMOKE_WEB_PORT=9988
 
 if [[ -z "$REMOTE_USER" || -z "$REMOTE_HOST" ]]; then
   echo "Set OWNCHART_DEMO_HOST + OWNCHART_DEMO_USER (or the OWNCHART_DEPLOY_* equivalents)." >&2
   echo "Put them in infra/deploy.env or export before running." >&2
   exit 1
+fi
+
+# Checked up front so a bad value fails before anything changes, but not
+# for --logs/--down, which the smoke failure message tells you to run.
+if [[ "${1:-}" != --logs && "${1:-}" != --down ]]; then
+  for knob in SMOKE_ATTEMPTS SMOKE_TIMEOUT; do
+    case "${!knob}" in
+      ''|*[!0-9]*|0*)
+        echo "OWNCHART_${knob} must be a positive integer (got '${!knob}')" >&2
+        exit 1
+        ;;
+    esac
+  done
+  case "$SMOKE_INTERVAL" in
+    0) ;;
+    ''|*[!0-9]*|0*)
+      echo "OWNCHART_SMOKE_INTERVAL must be a non-negative integer (got '${SMOKE_INTERVAL}')" >&2
+      exit 1
+      ;;
+  esac
 fi
 
 cd "$REPO_ROOT"
@@ -107,6 +140,13 @@ fi
 echo "up on remote"
 ssh "${REMOTE_USER}@${REMOTE_HOST}" "${DC_REMOTE} up -d"
 
-echo "smoke check (host:9988)"
-ssh "${REMOTE_USER}@${REMOTE_HOST}" "curl -fsS -o /dev/null -w 'container 9988: %{http_code}\n' http://localhost:9988/healthz || true"
-echo "TLS check (demo.ownchart.me) — verify NPM forwarder + DNS once live."
+# Fails the deploy unless the new stack serves. Runs on the host because
+# the api port is published on loopback only.
+if ! ssh "${REMOTE_USER}@${REMOTE_HOST}" \
+    "bash ${REMOTE_DIR_Q}/infra/post-deploy-smoke.sh ${REMOTE_DIR_Q} ${COMPOSE_FILE} ${ENV_FILE} ${PROJECT_NAME} ${SMOKE_API_PORT} ${SMOKE_WEB_PORT} ${SMOKE_ATTEMPTS} ${SMOKE_INTERVAL} ${SMOKE_TIMEOUT}"; then
+  echo "Post-deploy smoke failed: the new demo containers are up but not serving correctly." >&2
+  echo "Inspect with 'bash infra/deploy-demo.sh --logs'. The demo has no pre-deploy backup" >&2
+  echo "(synthetic data only); redeploy the last good commit to recover." >&2
+  exit 1
+fi
+echo "Demo deploy complete. TLS check (demo.ownchart.me): verify NPM forwarder + DNS once live."

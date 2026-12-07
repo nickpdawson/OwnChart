@@ -12,9 +12,17 @@
 #   2. verified pg_dump of the existing database (infra/pre-deploy-backup.sh)
 #   3. `alembic upgrade head` in a one-shot migrate container
 #   4. `compose up -d` rolls out api/worker/web
+#   5. post-deploy smoke (infra/post-deploy-smoke.sh): /readyz ready,
+#      alembic current == head, web /login 200, each retried
 # A failure in 1-3 stops the deploy while the old api/worker/web keep
-# running. The api container itself never migrates (see the migrate
-# service in infra/docker-compose.yml).
+# running. A failure in 4-5 exits non-zero with the new containers in
+# place; the pre-deploy dump is the restore point. The api container
+# itself never migrates (see the migrate service in
+# infra/docker-compose.yml).
+#
+# Smoke retry knobs (env or infra/deploy.env): OWNCHART_SMOKE_ATTEMPTS
+# (default 20), OWNCHART_SMOKE_INTERVAL seconds between attempts (default
+# 3), OWNCHART_SMOKE_TIMEOUT seconds per request (default 5).
 #
 # This script never prints secrets and never commits .env to git. Secret
 # values reach the remote over ssh stdin, never in ssh argv.
@@ -36,6 +44,12 @@ REMOTE_HOST="${OWNCHART_DEPLOY_HOST:-}"
 REMOTE_DIR="${OWNCHART_DEPLOY_DIR:-/home/${REMOTE_USER}/ownchart}"
 REMOTE_DIR_Q="$(printf '%q' "$REMOTE_DIR")"
 BACKUP_KEEP="${OWNCHART_BACKUP_KEEP:-14}"
+SMOKE_ATTEMPTS="${OWNCHART_SMOKE_ATTEMPTS:-20}"
+SMOKE_INTERVAL="${OWNCHART_SMOKE_INTERVAL:-3}"
+SMOKE_TIMEOUT="${OWNCHART_SMOKE_TIMEOUT:-5}"
+# Published ports in infra/docker-compose.yml (api on loopback only).
+SMOKE_API_PORT=8801
+SMOKE_WEB_PORT=8800
 
 if [[ -z "$REMOTE_USER" || -z "$REMOTE_HOST" ]]; then
   echo "Set OWNCHART_DEPLOY_USER and OWNCHART_DEPLOY_HOST" >&2
@@ -58,6 +72,26 @@ case "$BACKUP_KEEP" in
     exit 1
     ;;
 esac
+
+# Checked up front so a bad value fails before anything changes, but not
+# for --logs/--down, which the smoke failure message tells you to run.
+if [[ "${1:-}" != --logs && "${1:-}" != --down ]]; then
+  for knob in SMOKE_ATTEMPTS SMOKE_TIMEOUT; do
+    case "${!knob}" in
+      ''|*[!0-9]*|0*)
+        echo "OWNCHART_${knob} must be a positive integer (got '${!knob}')" >&2
+        exit 1
+        ;;
+    esac
+  done
+  case "$SMOKE_INTERVAL" in
+    0) ;;
+    ''|*[!0-9]*|0*)
+      echo "OWNCHART_SMOKE_INTERVAL must be a non-negative integer (got '${SMOKE_INTERVAL}')" >&2
+      exit 1
+      ;;
+  esac
+fi
 
 cd "$REPO_ROOT"
 
@@ -279,10 +313,15 @@ if ! ssh "${REMOTE_USER}@${REMOTE_HOST}" "${REMOTE_COMPOSE} up -d"; then
   exit 1
 fi
 
-echo "→ smoke check"
-sleep 3
-if curl --fail --silent --show-error --max-time 10 "http://${REMOTE_HOST}:8800/healthz" > /dev/null; then
-  echo "✅ http://${REMOTE_HOST}:8800/healthz is up"
-else
-  echo "⚠️  /healthz did not respond yet — give it ~30s and check 'bash infra/deploy.sh --logs'"
+# --- post-deploy smoke -------------------------------------------------------
+# Fails the deploy unless the new stack serves: /readyz ready, the schema at
+# the image's single alembic head, and the web login page. Runs on the host
+# because the api port is published on loopback only.
+if ! ssh "${REMOTE_USER}@${REMOTE_HOST}" \
+    "bash ${REMOTE_DIR_Q}/infra/post-deploy-smoke.sh ${REMOTE_DIR_Q} infra/docker-compose.yml infra/.env - ${SMOKE_API_PORT} ${SMOKE_WEB_PORT} ${SMOKE_ATTEMPTS} ${SMOKE_INTERVAL} ${SMOKE_TIMEOUT}"; then
+  echo "❌ Post-deploy smoke failed: the new containers are up but not serving correctly." >&2
+  echo "   Inspect with 'bash infra/deploy.sh --logs'. The pre-deploy dump in" >&2
+  echo "   data/backups/ on the host is the restore point if the migration is at fault." >&2
+  exit 1
 fi
+echo "✅ deploy complete"
