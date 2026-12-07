@@ -40,6 +40,38 @@ class DeleteAccountRequest(BaseModel):
     current_password: str
 
 
+async def _reload_self_after_lock(db: AsyncSession, user: User) -> User:
+    """Re-read the deleting user once the admin-mutation lock is held.
+
+    While the request waited, an admin may have granted or revoked admin,
+    disabled the account, or the account may have been deleted by a
+    concurrent request; the password may also have changed. FOR NO KEY
+    UPDATE, as in ``admin._reload_after_lock``: a deletion of this row that
+    is still in flight is waited for, and then the row is gone."""
+    verified_hash = user.password_hash
+    current = await db.get(
+        User, user.id, populate_existing=True, with_for_update={"key_share": True},
+    )
+    if current is None:
+        # Already deleted by a concurrent request; the session points at
+        # nothing, as the auth dependency would now report.
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
+    if current.disabled:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Account disabled",
+        )
+    if current.password_hash != verified_hash:
+        # The password checked above is no longer the account's password.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "invalid_current_password",
+                "message": "Current password is incorrect.",
+            },
+        )
+    return current
+
+
 @router.delete("", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_account(
     body: DeleteAccountRequest,
@@ -70,13 +102,20 @@ async def delete_account(
         )
 
     # P2-1: an admin can't delete themselves out of the last-enabled-admin
-    # slot while other users remain (serialized so concurrent deletes can't
-    # both slip through). Solo self-host is always allowed — see
+    # slot while other users remain. Solo self-host is always allowed; see
     # ``ensure_admin_self_deletion_allowed`` for the App Store 5.1.1(v)
-    # carve-out. Only runs for an admin, so the common non-admin delete (and
-    # the fake-session route tests) never touch the DB here.
+    # carve-out.
+    #
+    # ownchart#95: every self-delete takes the admin-mutation lock, not only
+    # an admin's. ``user`` was loaded before the lock, so a member who starts
+    # deleting as a non-admin may be granted admin while the request waits;
+    # deciding from the stale flag let the member's delete and the old
+    # admin's revoke or self-delete both pass and leave zero enabled admins.
+    # Off Postgres (test fakes) there is no lock and the pre-lock row stands.
+    if await serialize_admin_mutation(db):
+        user = await _reload_self_after_lock(db, user)
+
     if user.is_instance_admin:
-        await serialize_admin_mutation(db)
         other_active_admins = int((await db.execute(
             select(func.count()).select_from(User)
             .where(User.is_instance_admin.is_(True))
