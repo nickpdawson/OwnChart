@@ -537,6 +537,7 @@ async def run_episode_intelligence(
     # safety branch so no stored copy of the reply carries unchecked ids.
     from .citations import (
         citation_audit,
+        derive_claim_label,
         filter_citations,
         filter_section_fact_ids,
         typed_citations_from_claims,
@@ -560,6 +561,9 @@ async def run_episode_intelligence(
         if dropped or cleaned is not value:
             checked[key] = cleaned
             claim_audit.claim_ids_stripped += dropped
+    # The candidate's overall label follows the checked support, not a
+    # constant (ownchart#107).
+    claim_label = derive_claim_label(claims, claim_audit, audit, cited=len(accepted))
 
     # Safety refusal short-circuit.
     if structured.get("safety_response"):
@@ -728,7 +732,7 @@ async def run_episode_intelligence(
             "structured": checked,
             "follow_up_questions": structured.get("follow_up_questions") or [],
         },
-        claim_label="source_backed",
+        claim_label=claim_label,
         fact_ids=anchor_fact_uuids,
         disposition="pending",
     )
@@ -761,6 +765,7 @@ async def run_episode_intelligence(
         "conversation_id": str(conv.id),
         "candidate": {
             "id": str(candidate.id),
+            "claim_label": claim_label,
             "structured": checked,
             "planner": planner_payload,
             "retrieval_coverage": coverage_dict,
