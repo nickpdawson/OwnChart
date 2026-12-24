@@ -608,7 +608,9 @@ async def _worker_heartbeat_loop(redis: Any) -> None:
 async def _on_shutdown(ctx: dict[str, Any]) -> None:
     """Stop the heartbeat and delete the key, so ``/readyz`` and a
     replacement container do not see this worker as alive for up to the
-    TTL after it exits. arq calls this after running jobs finish."""
+    TTL after it exits. arq calls this from ``Worker.close()`` once running
+    jobs have finished or been cancelled (SIGTERM cancels them), with the
+    pool still open. A SIGKILL skips it; the key then expires on its TTL."""
     task = ctx.pop(_HEARTBEAT_TASK, None)
     if task is not None:
         task.cancel()
