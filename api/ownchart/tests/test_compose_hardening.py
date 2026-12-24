@@ -91,6 +91,12 @@ def _bytes(value: object) -> int:
     return int(m.group(1)) * _UNITS[m.group(2)]
 
 
+def _seconds(value: object) -> int:
+    m = re.fullmatch(r"(\d+)s", str(value).strip())
+    assert m, f"duration {value!r} is not in whole seconds"
+    return int(m.group(1))
+
+
 def _networks(service: dict[str, Any]) -> set[str]:
     nets = service.get("networks")
     assert nets, "service has no explicit networks (it would land on the default network)"
@@ -160,6 +166,29 @@ def test_restart_policies(name: str) -> None:
     for svc_name in LONG_RUNNING:
         assert services[svc_name]["restart"] == "unless-stopped", f"{name}:{svc_name}"
     assert services["migrate"]["restart"] == "no"
+
+
+@pytest.mark.parametrize("name", STACKS)
+def test_worker_overrides_the_api_image_healthcheck(name: str) -> None:
+    # ownchart#109: the api Dockerfile's HEALTHCHECK curls :8000, which the
+    # arq worker never serves, so without an override every worker shows
+    # "(unhealthy)". The worker must probe its own heartbeat instead.
+    hc = _services(name)["worker"].get("healthcheck")
+    assert isinstance(hc, dict), f"{name}:worker has no healthcheck override"
+    assert not hc.get("disable"), f"{name}:worker healthcheck is disabled"
+    assert hc.get("test") == ["CMD", "python", "-m", "ownchart.workers.healthcheck"]
+    assert ":8000" not in json.dumps(hc)
+    for key in ("interval", "timeout", "start_period", "retries"):
+        assert key in hc, f"{name}:worker healthcheck missing {key}"
+    # Docker's timeout must exceed the probe's own Redis cap, or Docker kills
+    # the probe before it can report; start_period must cover the first
+    # heartbeat (written when arq connects to Redis).
+    from ownchart.workers.healthcheck import OVERALL_TIMEOUT_SECONDS
+
+    assert _seconds(hc["timeout"]) > OVERALL_TIMEOUT_SECONDS
+    assert _seconds(hc["start_period"]) >= 30
+    # Demo and self-host stacks run the same worker; keep them identical.
+    assert hc == _services(STACKS[0])["worker"]["healthcheck"]
 
 
 @pytest.mark.parametrize("name", STACKS)

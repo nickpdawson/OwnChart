@@ -17,6 +17,8 @@ trusts the row already passed the consent gate when the api enqueued).
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -293,10 +295,14 @@ async def _reenqueue_stranded_jobs(ctx: dict[str, Any]) -> None:
 
 
 async def _on_startup(ctx: dict[str, Any]) -> None:
-    """Recover work a previous worker left half done: vision jobs, PDF
-    renders (#21), then exports (#26), then account-deletion leftovers.
-    One failing must not skip the others."""
+    """Start the liveness heartbeat, then recover work a previous worker
+    left half done: vision jobs, PDF renders (#21), then exports (#26),
+    then account-deletion leftovers. One failing must not skip the others.
+
+    The heartbeat starts first so a slow recovery does not leave the
+    container looking dead."""
     if ctx.get("redis") is not None:
+        ctx[_HEARTBEAT_TASK] = asyncio.create_task(_worker_heartbeat_loop(ctx["redis"]))
         from ..core.config import effective_config_report
         log.info("effective_config", component="worker", **effective_config_report())
     try:
@@ -558,14 +564,15 @@ async def process_personal_photo(ctx: dict[str, Any], source_id: str) -> dict[st
     }
 
 
-async def worker_heartbeat_cron(ctx: dict[str, Any]) -> None:
-    """Refresh the worker liveness key (P1-7) so ``/readyz`` can report
-    worker health without coupling the api to the worker's process state.
+# Interval between heartbeat writes. The key's TTL
+# (``WORKER_HEARTBEAT_TTL_SECONDS``, 180 s) covers two missed writes.
+WORKER_HEARTBEAT_INTERVAL_SECONDS = 60
+_HEARTBEAT_TASK = "ownchart_heartbeat_task"
 
-    One cheap ``SET`` per minute with a TTL just over the cron interval; a
-    dead worker's key expires on its own and ``/readyz`` reports the worker
-    degraded (an async lane — this never fails readiness by itself).
-    """
+
+async def write_worker_heartbeat(redis: Any) -> None:
+    """Set the worker liveness key (P1-7) read by ``/readyz`` and by the
+    container healthcheck (``workers/healthcheck.py``, ownchart#109)."""
     import time
 
     from ..routes.health import (
@@ -573,12 +580,51 @@ async def worker_heartbeat_cron(ctx: dict[str, Any]) -> None:
         WORKER_HEARTBEAT_TTL_SECONDS,
     )
 
-    redis = ctx["redis"]
     await redis.set(
         WORKER_HEARTBEAT_KEY,
         str(int(time.time())),
         ex=WORKER_HEARTBEAT_TTL_SECONDS,
     )
+
+
+async def _worker_heartbeat_loop(redis: Any) -> None:
+    """Refresh the liveness key every minute from a plain asyncio task.
+
+    This used to be an arq cron, but arq starts a cron like any other job:
+    only while fewer than ``max_jobs`` jobs run. Two long PDF extractions
+    held both slots for longer than the TTL, the key expired, and a busy,
+    healthy worker read as dead (ownchart#109 review). A task on the
+    worker's event loop still stops when that loop is blocked or the
+    process dies, which is what the key is meant to show.
+    """
+    while True:
+        try:
+            await write_worker_heartbeat(redis)
+        except Exception as e:  # noqa: BLE001 - a Redis blip must not end the loop
+            log.warning("worker_heartbeat_failed", error_type=type(e).__name__)
+        await asyncio.sleep(WORKER_HEARTBEAT_INTERVAL_SECONDS)
+
+
+async def _on_shutdown(ctx: dict[str, Any]) -> None:
+    """Stop the heartbeat and delete the key, so ``/readyz`` and a
+    replacement container do not see this worker as alive for up to the
+    TTL after it exits. arq calls this from ``Worker.close()`` once running
+    jobs have finished or been cancelled (SIGTERM cancels them), with the
+    pool still open. A SIGKILL skips it; the key then expires on its TTL."""
+    task = ctx.pop(_HEARTBEAT_TASK, None)
+    if task is not None:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    redis = ctx.get("redis")
+    if redis is None:
+        return
+    from ..routes.health import WORKER_HEARTBEAT_KEY
+
+    try:
+        await redis.delete(WORKER_HEARTBEAT_KEY)
+    except Exception as e:  # noqa: BLE001 - shutdown must not raise
+        log.warning("worker_heartbeat_delete_failed", error_type=type(e).__name__)
 
 
 async def purge_exports_cron(ctx: dict[str, Any]) -> dict[str, Any]:
@@ -647,10 +693,8 @@ class WorkerSettings:
         # Demo visitor-state retention runs on its own clock, not the
         # container's restart schedule. Offset from the export purge.
         cron(purge_demo_state_cron, minute=30, run_at_startup=False),
-        # P1-7: refresh the worker liveness key every minute (unset time
-        # fields ⇒ fires at second 0 of every minute) + immediately at
-        # startup so /readyz sees a live worker as soon as it boots.
-        cron(worker_heartbeat_cron, run_at_startup=True),
+        # The P1-7 liveness heartbeat is not a cron: it runs as a task
+        # started in _on_startup so it never waits for a job slot (#109).
         # #21: requeue PDF renders whose enqueue was lost or whose api-side
         # fallback died, without waiting for a worker restart.
         cron(sweep_stale_pdf_renders_cron, minute={5, 20, 35, 50}, run_at_startup=False),
@@ -664,6 +708,7 @@ class WorkerSettings:
         cron(retry_deletion_ledger_cron, minute={7, 37}, run_at_startup=False),
     ]
     on_startup = _on_startup
+    on_shutdown = _on_shutdown
     max_jobs = 2  # one extraction is plenty heavy; cap concurrency
     # Default Arq job_timeout is 300s, which is comically short for our
     # use case — a 100-page PDF at ~30s/page takes ~50 min. Bump to

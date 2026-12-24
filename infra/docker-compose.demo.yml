@@ -217,6 +217,18 @@ services:
       - ../data-demo:/data
       - ./config.yaml:/app/infra/config.yaml:ro
     command: ["arq", "ownchart.workers.vision_extract_job.WorkerSettings"]
+    # The image's HEALTHCHECK curls uvicorn on :8000, which the worker does
+    # not serve (ownchart#109). Check the heartbeat key the worker writes
+    # every minute instead. The first write happens as soon as arq connects
+    # to Redis, so 60 s of start_period covers startup with margin; the 10 s
+    # timeout leaves room for the Python import on a worker busy with OCR
+    # (the probe caps itself at 4 s of Redis time).
+    healthcheck:
+      test: ["CMD", "python", "-m", "ownchart.workers.healthcheck"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
 
   web:
     build:
