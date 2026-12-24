@@ -18,9 +18,7 @@ raw_metadata. Borrowed shape from jmandel/health-skillz (MIT).
 from __future__ import annotations
 
 import base64
-import ipaddress
 import re
-import socket
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -31,6 +29,7 @@ import httpx
 
 from ..core.error_sanitize import safe_error_summary
 from ..core.logger import get_logger
+from ..core.net_guard import UnsafeDestinationError, resolve_public_addresses
 from .fhir import REQUEST_TIMEOUT_S
 from .text_sanitize import strip_nul
 
@@ -190,35 +189,21 @@ def _host_port(parts) -> tuple[str | None, int | None]:
 
 
 def _assert_public_host(host: str) -> None:
-    """Resolve `host` and reject any private / loopback / link-local /
-    multicast / reserved / metadata destination — the SSRF guard.
+    """Resolve `host` and reject it unless EVERY address it resolves to
+    (IPv4 and IPv6, including IPv4-mapped IPv6) is globally routable.
 
-    Mirrors the resolved-IP checks in ``ingest/calendar_ics.py``
-    (kept as a separate copy so the two threat models can diverge and
-    so neither import couples to the other).
+    The resolution and IP policy live in ``core.net_guard``; this
+    wrapper keeps the ``attachment_*`` error codes.
     """
     try:
-        resolved = socket.gethostbyname(host)
-    except OSError:
-        raise AttachmentUrlError("attachment_host_unresolvable") from None
-    try:
-        ip = ipaddress.ip_address(resolved)
-    except ValueError:
-        raise AttachmentUrlError("attachment_resolved_ip_unparseable") from None
-    if ip.is_loopback:
-        raise AttachmentUrlError("attachment_resolves_to_loopback")
-    if ip.is_link_local:
-        raise AttachmentUrlError("attachment_resolves_to_link_local")
-    if ip.is_multicast:
-        raise AttachmentUrlError("attachment_resolves_to_multicast")
-    if ip.is_reserved:
-        raise AttachmentUrlError("attachment_resolves_to_reserved")
-    if ip.is_unspecified:
-        raise AttachmentUrlError("attachment_resolves_to_unspecified")
-    if ip.is_private:
-        raise AttachmentUrlError("attachment_resolves_to_private_range")
-    if str(ip) in {"169.254.169.254", "fd00:ec2::254"}:
-        raise AttachmentUrlError("attachment_resolves_to_metadata_service")
+        resolve_public_addresses(host)
+    except UnsafeDestinationError as e:
+        code = (
+            "attachment_host_unresolvable"
+            if e.reason == "unresolvable"
+            else f"attachment_resolves_to_{e.reason}"
+        )
+        raise AttachmentUrlError(code) from None
 
 
 @dataclass(frozen=True)

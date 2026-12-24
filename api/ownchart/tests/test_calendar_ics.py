@@ -12,13 +12,14 @@ Coverage:
   - Cloud-metadata IP block (169.254.169.254) pinned by name as
     belt-and-suspenders for the link-local check.
   - Public host with HTTPS scheme accepted (resolver test uses a
-    monkeypatched ``socket.gethostbyname`` so the test doesn't
+    monkeypatched ``socket.getaddrinfo`` so the test doesn't
     actually hit DNS).
 """
 
 from __future__ import annotations
 
 import socket
+from typing import Any
 
 import pytest
 
@@ -31,17 +32,23 @@ from ownchart.ingest.calendar_ics import (
 
 
 @pytest.fixture
-def fake_resolver(monkeypatch):
-    """Replace socket.gethostbyname with a controlled mapping.
-    Tests pass ``{host: ip}`` via the returned setter."""
-    mapping: dict[str, str] = {}
+def fake_resolver(monkeypatch: pytest.MonkeyPatch) -> dict[str, str | list[str]]:
+    """Replace socket.getaddrinfo with a controlled mapping.
+    Tests pass ``{host: ip}`` (or ``{host: [ip, ...]}`` for a host
+    with several A/AAAA answers) via the returned dict."""
+    mapping: dict[str, str | list[str]] = {}
 
-    def _stub(host: str) -> str:
-        if host in mapping:
-            return mapping[host]
-        raise OSError(f"unknown host: {host}")
+    def _stub(host: str, port: int | None, *args: Any, **kwargs: Any) -> list[Any]:
+        if host not in mapping:
+            raise socket.gaierror(f"unknown host: {host}")
+        ips = mapping[host]
+        out: list[Any] = []
+        for ip in [ips] if isinstance(ips, str) else ips:
+            fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
+            out.append((fam, socket.SOCK_STREAM, 6, "", (ip, port or 0)))
+        return out
 
-    monkeypatch.setattr(socket, "gethostbyname", _stub)
+    monkeypatch.setattr(socket, "getaddrinfo", _stub)
     return mapping
 
 
@@ -112,12 +119,33 @@ def test_validate_rejects_metadata_service_by_name(fake_resolver):
     # The link_local check fires first; this test confirms the
     # explicit pin exists in the validator source so a refactor
     # can't accidentally drop it.
-    import inspect
+    from ownchart.core.net_guard import METADATA_IPS
 
-    from ownchart.ingest import calendar_ics
-    src = inspect.getsource(calendar_ics.validate_ics_url)
-    assert "169.254.169.254" in src
-    assert "metadata_service" in src
+    assert "169.254.169.254" in METADATA_IPS
+    fake_resolver["meta.example"] = "169.254.169.254"
+    with pytest.raises(ICSUrlValidationError, match="metadata_service"):
+        validate_ics_url("https://meta.example/cal.ics")
+
+
+def test_validate_rejects_private_aaaa_alongside_public_a(
+    fake_resolver: dict[str, str | list[str]],
+) -> None:
+    """#122: the old gethostbyname check saw only the A record. A host
+    with a public A and a loopback/ULA AAAA must be refused."""
+    fake_resolver["dual.example"] = ["93.184.216.34", "::1"]
+    with pytest.raises(ICSUrlValidationError, match="loopback"):
+        validate_ics_url("https://dual.example/cal.ics")
+    fake_resolver["ula.example"] = ["93.184.216.34", "fd12:3456::1"]
+    with pytest.raises(ICSUrlValidationError, match="private_range"):
+        validate_ics_url("https://ula.example/cal.ics")
+
+
+def test_validate_rejects_ipv4_mapped_ipv6(
+    fake_resolver: dict[str, str | list[str]],
+) -> None:
+    fake_resolver["mapped.example"] = "::ffff:10.0.0.5"
+    with pytest.raises(ICSUrlValidationError, match="private_range"):
+        validate_ics_url("https://mapped.example/cal.ics")
 
 
 def test_validate_rejects_multicast(fake_resolver):

@@ -99,10 +99,10 @@ Security boundary (load-bearing):
 
 from __future__ import annotations
 
-import ipaddress
-import socket
 from typing import NamedTuple
 from urllib.parse import urlsplit, urlunsplit
+
+from ..core.net_guard import UnsafeDestinationError, resolve_public_addresses
 
 # Hard size cap for one fetched ICS feed.
 MAX_BYTES: int = 10 * 1024 * 1024  # 10 MB
@@ -164,42 +164,23 @@ def validate_ics_url(raw_url: str) -> ICSValidatedUrl:
     if not host:
         raise ICSUrlValidationError("ics_url_host_missing")
 
-    # Resolve once. The worker re-resolves at fetch time and
-    # compares against this resolved IP to defeat rebinding.
+    # Resolve once, both address families. Every returned address
+    # must be globally routable (loopback, RFC1918, link-local, ULA,
+    # multicast, reserved, the 169.254.169.254 metadata service and
+    # IPv4-mapped forms of all of these are refused). The policy is
+    # shared with the FHIR fetchers in ``core.net_guard``. The worker
+    # re-resolves at fetch time and compares against ``resolved_ip``
+    # to defeat rebinding.
     try:
-        resolved = socket.gethostbyname(host)
-    except OSError as e:
-        raise ICSUrlValidationError(
-            f"ics_url_host_unresolvable: {type(e).__name__}"
-        ) from None
-
-    try:
-        ip = ipaddress.ip_address(resolved)
+        addresses = resolve_public_addresses(host, parts.port or 443)
+    except UnsafeDestinationError as e:
+        if e.reason == "unresolvable":
+            raise ICSUrlValidationError("ics_url_host_unresolvable") from None
+        raise ICSUrlValidationError(f"ics_url_resolves_to_{e.reason}") from None
     except ValueError:
-        raise ICSUrlValidationError("ics_url_resolved_ip_unparseable") from None
-
-    # Reject every category of "not a public destination" the route
-    # could be pointed at. Order matters: ``is_private`` in stdlib
-    # is a superset of ``is_loopback`` and ``is_link_local``, so we
-    # check the most specific category first to surface useful
-    # error messages.
-    if ip.is_loopback:
-        raise ICSUrlValidationError("ics_url_resolves_to_loopback")
-    if ip.is_link_local:
-        raise ICSUrlValidationError("ics_url_resolves_to_link_local")
-    if ip.is_multicast:
-        raise ICSUrlValidationError("ics_url_resolves_to_multicast")
-    if ip.is_reserved:
-        raise ICSUrlValidationError("ics_url_resolves_to_reserved")
-    if ip.is_unspecified:
-        raise ICSUrlValidationError("ics_url_resolves_to_unspecified")
-    if ip.is_private:
-        raise ICSUrlValidationError("ics_url_resolves_to_private_range")
-    # Belt-and-suspenders: pin the cloud-metadata IPs even though
-    # link_local already covers them. A future ip_address upgrade
-    # that misses the bound surfaces in tests.
-    if str(ip) in {"169.254.169.254", "fd00:ec2::254"}:
-        raise ICSUrlValidationError("ics_url_resolves_to_metadata_service")
+        # parts.port raises ValueError on an out-of-range port.
+        raise ICSUrlValidationError("ics_url_port_invalid") from None
+    ip = addresses[0]
 
     # Canonical form for storage / display: scheme://host[:port]/path
     # WITHOUT the userinfo. Callers encrypt the original raw_url
@@ -211,7 +192,7 @@ def validate_ics_url(raw_url: str) -> ICSValidatedUrl:
         parts.query,
         "",  # fragment never useful for ICS
     ))
-    return ICSValidatedUrl(url=cleaned, host=host, resolved_ip=str(ip))
+    return ICSValidatedUrl(url=cleaned, host=host, resolved_ip=ip)
 
 
 # ---------------------------------------------------------------------------
