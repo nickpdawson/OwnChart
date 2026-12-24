@@ -14,6 +14,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.auth_context import AuthContext, get_auth_context, require_role
+from ..core.body_limit import QUESTION_MAX_CHARS
 from ..core.config import get_settings
 from ..core.consent import require_phi_consent
 from ..core.db import get_session
@@ -1044,7 +1045,7 @@ async def _thread_readouts(
 
 
 class FollowupRequest(BaseModel):
-    question: str
+    question: str = Field(max_length=QUESTION_MAX_CHARS)
 
 
 def _is_self_harm(text: str) -> bool:

@@ -6,11 +6,13 @@ already been read, decoded and validated. This ASGI middleware rejects an
 oversized body with a 413 before the app sees it.
 
 Scope:
-- Applies to POST/PUT/PATCH/DELETE under `/api/` whose content type is not
-  `multipart/form-data`. File uploads are multipart and already stream
-  through `ingest/limits.py` with their own per-file cap. Any other content
-  type is capped too, because FastAPI parses a missing or non-JSON content
-  type as JSON for body-model routes, so a JSON-only check is easy to dodge.
+- Applies to every POST/PUT/PATCH/DELETE body under `/api/`, whatever the
+  content type: FastAPI buffers the whole body for any body-model route,
+  and parses a missing or non-JSON content type as JSON, so a check keyed
+  on the content type is easy to dodge.
+- Multipart bodies under `/api/sources/` are skipped. Those are the file
+  upload routes; they stream through `ingest/limits.py` with their own
+  per-file cap. Multipart anywhere else is capped like any other body.
 - Device bulk pushes (HealthKit sync and deletions, calendar ingest) carry
   up to 5,000 rows per batch and get `BULK_JSON_MAX_BYTES`.
 - `/api/auto-export/push` is skipped: the route reads the raw stream itself
@@ -48,6 +50,14 @@ BULK_JSON_PATHS: frozenset[str] = frozenset({
 UNCAPPED_PATHS: frozenset[str] = frozenset({
     "/api/auto-export/push",
 })
+
+# The only routes that take UploadFile (routes/sources.py).
+MULTIPART_UPLOAD_PREFIX = "/api/sources/"
+
+# Free-text questions to the record (Ask, chat, topic follow-up, Episode
+# Intelligence). Far above any real question; keeps a near-1 MiB string out
+# of retrieval, the self-harm regexes and the LLM prompt.
+QUESTION_MAX_CHARS = 10_000
 
 _BODY_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 CODE_BODY_TOO_LARGE = "request_body_too_large"
@@ -103,7 +113,10 @@ class BodySizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
         content_type = (_header(scope, b"content-type") or "").lower()
-        if content_type.startswith("multipart/form-data"):
+        if (
+            content_type.startswith("multipart/form-data")
+            and path.startswith(MULTIPART_UPLOAD_PREFIX)
+        ):
             await self.app(scope, receive, send)
             return
         limit = body_limit_for(path)

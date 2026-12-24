@@ -25,6 +25,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.auth_context import AuthContext, get_auth_context, require_role
+from ..core.body_limit import QUESTION_MAX_CHARS
 from ..core.config import get_settings
 from ..core.db import get_session
 from ..core.demo_session import demo_session_owns, get_demo_session_id
@@ -229,8 +230,8 @@ async def _check_candidate_in_demo(
 class IntelligenceRequest(BaseModel):
     fact_id: uuid.UUID | None = None
     episode_id: uuid.UUID | None = None
-    natural_language: str | None = None
-    question: str | None = None
+    natural_language: str | None = Field(default=None, max_length=QUESTION_MAX_CHARS)
+    question: str | None = Field(default=None, max_length=QUESTION_MAX_CHARS)
 
 
 class IntelligenceResponse(BaseModel):

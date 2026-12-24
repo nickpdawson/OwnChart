@@ -2,10 +2,11 @@
 
 - `/openapi.json`, `/docs` and `/redoc` are off when env is prod and on in
   dev/test (the openapi contract tests rely on that).
-- Non-multipart /api bodies over 1 MiB get a 413 before FastAPI parses them,
-  whether or not Content-Length is declared. Device bulk pushes get 32 MiB;
-  the auto-export push and multipart uploads cap themselves.
-- Password fields and the Ask question carry a pydantic max_length.
+- /api bodies over 1 MiB get a 413 before FastAPI parses them, whether or
+  not Content-Length is declared and whatever the content type. Device bulk
+  pushes get 32 MiB; the auto-export push and multipart uploads under
+  /api/sources/ cap themselves.
+- Password fields and every free-text question field carry a max_length.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from ownchart.core.body_limit import (
     BULK_JSON_MAX_BYTES,
     CODE_BODY_TOO_LARGE,
     DEFAULT_JSON_MAX_BYTES,
+    QUESTION_MAX_CHARS,
     BodySizeLimitMiddleware,
     body_limit_for,
 )
@@ -91,6 +93,17 @@ def test_oversized_chunked_body_is_413(client: TestClient) -> None:
 
     r = client.post(
         "/api/auth/login", content=gen(), headers={"content-type": "application/json"},
+    )
+    assert r.status_code == 413
+
+
+def test_multipart_content_type_does_not_bypass_the_cap(client: TestClient) -> None:
+    # A JSON route still buffers a multipart-labelled body in full.
+    body = b"x" * (DEFAULT_JSON_MAX_BYTES + 1)
+    r = client.post(
+        "/api/auth/login",
+        content=body,
+        headers={"content-type": "multipart/form-data; boundary=z"},
     )
     assert r.status_code == 413
 
@@ -185,13 +198,22 @@ def test_middleware_refuses_declared_length_without_reading() -> None:
     assert sent[0]["status"] == 413
 
 
-def test_middleware_skips_multipart() -> None:
+def test_middleware_caps_a_body_longer_than_its_declared_length() -> None:
+    half = b"x" * (DEFAULT_JSON_MAX_BYTES // 2 + 1)
+    sent, body = _run({"headers": [(b"content-length", b"10")]}, [half, half])
+    assert body is None
+    assert sent[0]["status"] == 413
+
+
+def test_middleware_skips_multipart_uploads_only_under_sources() -> None:
     big = b"x" * (DEFAULT_JSON_MAX_BYTES + 1)
-    sent, body = _run(
-        {"headers": [(b"content-type", b"multipart/form-data; boundary=z")]}, [big],
-    )
+    multipart = [(b"content-type", b"multipart/form-data; boundary=z")]
+    sent, body = _run({"path": "/api/sources/pdf", "headers": multipart}, [big])
     assert body == big
     assert sent[0]["status"] == 200
+    sent, body = _run({"path": "/api/ask", "headers": multipart}, [big])
+    assert body is None
+    assert sent[0]["status"] == 413
 
 
 def test_middleware_ignores_non_api_and_get() -> None:
@@ -240,9 +262,21 @@ def test_wire_cap_sits_above_the_policy_cap() -> None:
     assert PASSWORD_FIELD_MAX_CHARS > PASSWORD_MAX_LENGTH
 
 
-def test_ask_question_is_capped() -> None:
-    from ownchart.routes.ask import ASK_QUESTION_MAX_CHARS, AskRequest
+def test_every_question_field_is_capped() -> None:
+    from ownchart.routes.ask import AskRequest
+    from ownchart.routes.conversations import CreateRequest, SendRequest
+    from ownchart.routes.episodes import IntelligenceRequest
+    from ownchart.routes.topics import FollowupRequest
 
-    AskRequest(question="x" * ASK_QUESTION_MAX_CHARS)
-    with pytest.raises(ValidationError):
-        AskRequest(question="x" * (ASK_QUESTION_MAX_CHARS + 1))
+    cases: list[tuple[Any, str]] = [
+        (AskRequest, "question"),
+        (CreateRequest, "first_message"),
+        (SendRequest, "content"),
+        (FollowupRequest, "question"),
+        (IntelligenceRequest, "natural_language"),
+        (IntelligenceRequest, "question"),
+    ]
+    for model, field in cases:
+        model(**{field: "x" * QUESTION_MAX_CHARS})
+        with pytest.raises(ValidationError):
+            model(**{field: "x" * (QUESTION_MAX_CHARS + 1)})
