@@ -874,6 +874,9 @@ VIEWER_WRITES = [
     "POST /api/invitations",
     "DELETE /api/invitations/{invitation_id}",
     "POST /api/ask",
+    # Fills the viewer's own per-user insight cache; GET /api/home/ai-partner
+    # (viewer) schedules the same build. Refresh stays caregiver-gated.
+    "POST /api/home/insight",
 ]
 
 CAL_WINDOW = {
