@@ -201,6 +201,25 @@ def effective_by_id(effs: Iterable[EffectiveFact]) -> dict[uuid.UUID, EffectiveF
     return {e.id: e for e in effs}
 
 
+async def evidence_changed_at(
+    db: AsyncSession, person_record_id: uuid.UUID,
+) -> datetime | None:
+    """When the record's evidence last changed: the newest fact update or
+    correction. For answers saved without an `evidence_revision` (dossier
+    follow-ups), comparing this with the answer's created_at says whether
+    the answer was written before a later correction or import."""
+    fact_at = (await db.execute(
+        select(func.max(ExtractedFact.updated_at))
+        .where(ExtractedFact.person_record_id == person_record_id)
+    )).scalar_one_or_none()
+    assertion_at = (await db.execute(
+        select(func.max(UserAssertion.created_at))
+        .where(UserAssertion.person_record_id == person_record_id)
+    )).scalar_one_or_none()
+    stamps = [t for t in (fact_at, assertion_at) if t is not None]
+    return max(stamps) if stamps else None
+
+
 async def evidence_revision(db: AsyncSession, person_record_id: uuid.UUID) -> str:
     """Opaque revision of a record's evidence.
 

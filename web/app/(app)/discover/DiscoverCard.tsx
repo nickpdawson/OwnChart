@@ -1,4 +1,5 @@
 import type { DiscoverItem, SignalStrength } from "@/lib/api";
+import { AskQuestionButton } from "@/components/AskQuestionButton";
 
 // Badge classes by signal_strength. The vocabulary matches what the
 // eventual statistical / AI-narrated items will use, so the color
@@ -64,14 +65,11 @@ export function DiscoverCard({ item }: { item: DiscoverItem }) {
   const borderClass = TYPE_BORDER[item.type] ?? "border-muted/15";
   const eyebrow = TYPE_EYEBROW[item.type] ?? item.type;
 
-  // For connected_episode, build a secondary "Ask what it means"
-  // affordance — the action_href points at the fact-context sheet
-  // anchor, and the Ask link prefills a contextual question. Both
-  // are non-destructive and route the user to the existing surfaces.
-  const askHref =
-    item.type === "connected_episode"
-      ? `/chat?q=${encodeURIComponent(`What happened in ${item.title}?`)}`
-      : null;
+  // connected_episode cards get a second action that starts a chat with
+  // a contextual question. The question travels in a POST body, never a
+  // URL (ownchart#126).
+  const askQuestion =
+    item.type === "connected_episode" ? `What happened in ${item.title}?` : null;
 
   return (
     <li className={"rounded-xl border bg-surface p-5 " + borderClass}>
@@ -99,13 +97,13 @@ export function DiscoverCard({ item }: { item: DiscoverItem }) {
             Open →
           </a>
         )}
-        {askHref && (
-          <a
-            href={askHref}
+        {askQuestion && (
+          <AskQuestionButton
+            question={askQuestion}
             className="text-muted underline-offset-4 hover:text-ink hover:underline"
           >
             Ask what it means →
-          </a>
+          </AskQuestionButton>
         )}
       </div>
     </li>

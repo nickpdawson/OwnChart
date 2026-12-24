@@ -1,4 +1,5 @@
 import { cookies, headers } from "next/headers";
+import type { CitationAudit, Claim } from "./claimSupport";
 
 const INTERNAL_API =
   process.env.OWNCHART_API_INTERNAL_URL || "http://api:8000";
@@ -527,6 +528,11 @@ export type BriefMessage = {
   safety_response: string | null;
   error: string | null;
   created_at: string;
+  // Additive (ownchart#121); absent on responses from an older API.
+  model?: string | null;
+  claims?: Claim[];
+  citation_audit?: CitationAudit | null;
+  predates_changes?: boolean;
 };
 
 export async function getBriefThread(slug: string): Promise<BriefMessage[]> {
@@ -938,6 +944,10 @@ export type ConvMessage = {
   usage: Record<string, unknown> | null;
   citations: ConvCitation[];
   created_at: string;
+  // ownchart#131: a crisis or emergency-symptom reply. Absent on
+  // responses from an older API.
+  is_safety_response?: boolean;
+  safety_kind?: "self_harm" | "emergency" | null;
 };
 
 export type ConvSummary = {
@@ -1061,16 +1071,27 @@ export type HomeAiPartner = {
     detail: string | null;
   }>;
   providers: ProviderShape[];
-  insight?: {
-    body: string;
-    question: string | null;
-    related_fact_ids: string[];
-    generated_at: string;
-  } | null;
+  insight?: HomeInsight | null;
+  // Today's insight is not cached yet; the browser builds it with
+  // POST /api/home/insight (ownchart#135).
+  insight_pending?: boolean;
 };
 
-export async function getHomeAiPartner(): Promise<HomeAiPartner> {
-  const r = await fetch(`${INTERNAL_API}/api/home/ai-partner`, {
+export type HomeInsight = {
+  body: string;
+  question: string | null;
+  related_fact_ids: string[];
+  generated_at: string;
+  model?: string | null;
+};
+
+// `cachedOnly` keeps server rendering off the model: the API returns the
+// cached insight or none and never schedules a build (ownchart#135).
+export async function getHomeAiPartner(
+  opts: { cachedOnly?: boolean } = {},
+): Promise<HomeAiPartner> {
+  const qs = opts.cachedOnly ? "?cached_only=true" : "";
+  const r = await fetch(`${INTERNAL_API}/api/home/ai-partner${qs}`, {
     headers: await withSessionHeaders(),
     cache: "no-store",
   });

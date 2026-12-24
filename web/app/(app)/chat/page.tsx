@@ -12,7 +12,9 @@ export default async function ChatPage() {
   const [conversations, providers, partner, me] = await Promise.all([
     listConversations().catch(() => []),
     listProviders().catch(() => []),
-    getHomeAiPartner().catch(() => null),
+    // Chat reads suggested questions only; never start an insight build
+    // from this page (ownchart#135).
+    getHomeAiPartner({ cachedOnly: true }).catch(() => null),
     getMe().catch(() => null),
   ]);
   const aiEnabled = me?.phi_consent_granted === true;

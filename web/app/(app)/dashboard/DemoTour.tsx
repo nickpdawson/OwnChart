@@ -3,11 +3,14 @@
 // Demo-only Home page module. When the instance is in demo_mode, this
 // renders alongside the normal Home content with 3 curated questions
 // that demonstrate OwnChart's research-partner moment over Camila's
-// data. Each chip deep-links to /ask?q=… so the visitor experiences
-// the actual AI flow rather than reading a static brochure.
+// data. Each chip starts a chat with the question (POST, never a URL
+// parameter; ownchart#126) so the visitor experiences the actual AI
+// flow rather than reading a static brochure.
 //
 // Server-side renders nothing when demo_mode is false — the parent
 // passes a boolean and we early-return.
+
+import { AskQuestionButton } from "@/components/AskQuestionButton";
 
 type Props = { demoMode: boolean };
 
@@ -53,12 +56,12 @@ export function DemoTour({ demoMode }: Props) {
             key={i}
             className="rounded-lg border border-evidence/20 bg-surface p-3"
           >
-            <a
-              href={`/ask?q=${encodeURIComponent(t.q)}`}
-              className="font-medium text-ink underline-offset-4 hover:underline"
+            <AskQuestionButton
+              question={t.q}
+              className="text-left font-medium text-ink underline-offset-4 hover:underline disabled:opacity-60"
             >
               {t.headline}
-            </a>
+            </AskQuestionButton>
             <p className="mt-1 text-xs text-muted">{t.why}</p>
           </li>
         ))}

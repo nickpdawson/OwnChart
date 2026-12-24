@@ -59,6 +59,13 @@ log = get_logger("ownchart.llm.conversations")
 # cap as reached when a turn returns this many (ownchart#23).
 CHAT_RETRIEVAL_LIMIT = 25
 
+# `structured_output.safety_kind` values (ownchart#131). self_harm: the
+# model returned `safety_response` and the reply is that text only.
+# emergency: general_ask@9 set `emergency_red_flag` because the question
+# describes possible emergency symptoms happening now.
+SAFETY_SELF_HARM = "self_harm"
+SAFETY_EMERGENCY = "emergency"
+
 # extraction_method of the in-memory wearable summary the fact-scope
 # planner appends. It is not an imported fact and is not counted as one.
 _PLANNER_SUMMARY_METHOD = "planner_summary"
@@ -1009,12 +1016,16 @@ async def add_user_message_and_reply(
     structured: dict[str, Any] | None = None
     citations_in: list[dict[str, Any]] = []
     follow_ups: list[str] = []
+    safety_kind: str | None = None
     if result.tool_input:
         structured = result.tool_input
         if structured.get("safety_response"):
             answer_text = structured["safety_response"]
+            safety_kind = SAFETY_SELF_HARM
         else:
             answer_text = structured.get("answer") or ""
+            if structured.get("emergency_red_flag") is True:
+                safety_kind = SAFETY_EMERGENCY
         citations_in = structured.get("citations") or []
         follow_ups = structured.get("follow_up_questions") or []
     else:
@@ -1034,6 +1045,11 @@ async def add_user_message_and_reply(
         structured_output={
             **(structured or {}),
             "follow_up_questions": follow_ups,
+            # ownchart#131: set by OwnChart, not copied from the model,
+            # so clients can show the fixed crisis card on a typed field
+            # instead of guessing from the answer text.
+            "is_safety_response": safety_kind is not None,
+            "safety_kind": safety_kind,
         },
         usage=result.usage,
         created_at=datetime.now(UTC),

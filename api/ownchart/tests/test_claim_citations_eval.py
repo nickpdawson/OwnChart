@@ -46,13 +46,13 @@ REC_A = uuid.uuid4()
 USER_ID = uuid.uuid4()
 
 LIVE = {
-    "general_ask": 8,
+    "general_ask": 9,
     "ask_query": 5,
     "episode_intelligence": 5,
     "dossier_brief": 4,
 }
 PREVIOUS = {
-    "general_ask": "general_ask@7",
+    "general_ask": "general_ask@8",
     "ask_query": "ask_query@4",
     "episode_intelligence": "episode_intelligence@4",
     "dossier_brief": "dossier_brief@3",
@@ -548,7 +548,7 @@ async def test_chat_stores_checked_claims_and_audit(chat: dict[str, Any]) -> Non
     }
     db = _DB()
     _, msg = await lc.add_user_message_and_reply(cast(Any, db), _user(), _conv(), "q")
-    assert chat["prompt"] == "general_ask@8"
+    assert chat["prompt"] == "general_ask@9"
     out = msg.structured_output or {}
     by = {c["statement"]: c for c in out["claims"]}
     assert by["grounded"]["ungrounded"] is False
@@ -907,7 +907,7 @@ def test_legacy_brief_rows_get_claims_on_read() -> None:
 
 def test_offline_eval_scores_every_scenario_at_100_percent() -> None:
     report = ce.run_offline()
-    assert report.prompt == "general_ask@8"
+    assert report.prompt == "general_ask@9"
     failed = [(r.key, c.name, c.detail) for r in report.results for c in r.checks
               if not c.passed]
     assert not failed, failed

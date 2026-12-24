@@ -846,12 +846,13 @@ def test_general_ask_v5_is_latest_version():
     from ownchart.llm import get_registry
     get_registry.cache_clear()
     reg = get_registry()
-    for i in (1, 2, 3, 4, 5, 6, 7, 8):
+    for i in (1, 2, 3, 4, 5, 6, 7, 8, 9):
         assert reg.get(f"general_ask@{i}").version == i
     # v6 (Beta 2) composes the shared contract on top of v5's rules;
     # v7 (ownchart#23) adds the retrieval-coverage block on top of v6;
-    # v8 (ownchart#22) adds claim-level citations on top of v7.
-    assert reg.get("general_ask").version == 8
+    # v8 (ownchart#22) adds claim-level citations on top of v7;
+    # v9 (ownchart#131) adds the emergency-symptoms rule on top of v8.
+    assert reg.get("general_ask").version == 9
 
 
 def test_general_ask_v5_declares_pathology_interpretation_section():

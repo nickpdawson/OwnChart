@@ -2,6 +2,9 @@
 
 import { useEffect, useState, type ReactNode } from "react";
 import type { EpisodeDetail, EpisodeMember } from "@/lib/api";
+import { readClaims } from "@/lib/claimSupport";
+import { AiSummaryFrame } from "@/components/AiSummaryFrame";
+import { AskQuestionButton } from "@/components/AskQuestionButton";
 
 // Same markdown helper as the chat thread. Keeps the asterisks from
 // the LLM output rendering as plain text on the Event page too.
@@ -139,6 +142,9 @@ export function EpisodeClient({ episode }: { episode: EpisodeDetail }) {
   const interpretation = sectionString("interpretation");
   const travelAndLife = sectionString("travel_and_life");
   const evidence = sectionString("evidence_summary");
+  // Checked claims saved with the Event Intelligence answer (ownchart#22).
+  const claims = readClaims(intelligence?.claims);
+  const hasNarrative = Boolean(shortAnswer || whatHappened || whatTheyDid || interpretation);
 
   return (
     <>
@@ -229,21 +235,41 @@ export function EpisodeClient({ episode }: { episode: EpisodeDetail }) {
           short_answer if we have it (the EI prompt's direct
           lead-with-it summary), then the structured what_happened
           detail. */}
-      <Section title="What happened">
-        {shortAnswer && (
-          <div className="mb-3 rounded-lg border border-accent/30 bg-accent/5 p-3">
-            <Paragraph text={shortAnswer} />
-          </div>
-        )}
-        <Paragraph text={whatHappened} />
-        <Paragraph text={whatTheyDid} />
-      </Section>
+      {/* ownchart#121: the AI-written narrative sits in the shared frame
+          (who wrote it, when it was saved, the claim check, the
+          not-medical-advice line). */}
+      {hasNarrative ? (
+        <AiSummaryFrame
+          className="mt-8"
+          generatedAt={ep.created_at}
+          generatedLabel="Saved"
+          claims={claims}
+        >
+          <Section title="What happened" first>
+            {shortAnswer && (
+              <div className="mb-3 rounded-lg border border-accent/30 bg-accent/5 p-3">
+                <Paragraph text={shortAnswer} />
+              </div>
+            )}
+            <Paragraph text={whatHappened} />
+            <Paragraph text={whatTheyDid} />
+          </Section>
 
-      {/* 2. WHY IT MATTERS — the interpretation section, what the
-          recovery / cross-fact comparison means. */}
-      {interpretation && (
-        <Section title="Why it matters">
-          <Paragraph text={interpretation} />
+          {/* 2. WHY IT MATTERS — the interpretation section, what the
+              recovery / cross-fact comparison means. */}
+          {interpretation && (
+            <Section title="Why it matters">
+              <Paragraph text={interpretation} />
+            </Section>
+          )}
+        </AiSummaryFrame>
+      ) : (
+        <Section title="What happened">
+          {ep.summary ? (
+            <Paragraph text={ep.summary} />
+          ) : (
+            <p className="text-sm text-muted">No summary was saved with this Event.</p>
+          )}
         </Section>
       )}
 
@@ -357,12 +383,12 @@ export function EpisodeClient({ episode }: { episode: EpisodeDetail }) {
           <ul className="grid gap-2 sm:grid-cols-2">
             {followUps.map((q, i) => (
               <li key={i}>
-                <a
-                  href={`/ask?q=${encodeURIComponent(q)}`}
-                  className="block rounded-xl border border-muted/15 bg-surface p-3 text-sm hover:border-accent/40"
-                >
-                  {q}
-                </a>
+                {/* POSTs the question; it never goes in a URL
+                    (ownchart#126). */}
+                <AskQuestionButton
+                  question={q}
+                  className="block w-full rounded-xl border border-muted/15 bg-surface p-3 text-left text-sm hover:border-accent/40 disabled:opacity-60"
+                />
               </li>
             ))}
           </ul>
@@ -386,12 +412,15 @@ export function EpisodeClient({ episode }: { episode: EpisodeDetail }) {
 function Section({
   title,
   children,
+  first = false,
 }: {
   title: string;
   children: ReactNode;
+  // First section inside a frame: the frame already carries the margin.
+  first?: boolean;
 }) {
   return (
-    <section className="mt-8">
+    <section className={first ? "mt-3" : "mt-8"}>
       <h2 className="font-serif text-xl">{title}</h2>
       <div className="mt-3">{children}</div>
     </section>
