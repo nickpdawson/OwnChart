@@ -22,6 +22,7 @@ logic is identical (see test_rate_limit.py).
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -54,11 +55,13 @@ def _fake_settings(
     per_session: int = 3,
     per_ip: int = 100,
     window: int = 86_400,
+    global_cap: int = 10_000,
 ):
     return SimpleNamespace(
         demo_mode=demo_mode,
         demo_ai_daily_cap_per_session=per_session,
         demo_ai_daily_cap_per_ip=per_ip,
+        demo_ai_daily_cap_global=global_cap,
         demo_ai_window_seconds=window,
     )
 
@@ -70,7 +73,7 @@ def _fresh_limiter() -> RateLimiter:
     return lim
 
 
-async def _run(settings, limiter, request):
+async def _run(settings: Any, limiter: RateLimiter, request: Any) -> None:
     with patch.object(rl, "get_settings", lambda: settings), \
          patch.object(rl, "get_rate_limiter", lambda: limiter):
         await enforce_demo_ai_budget(request)
@@ -153,6 +156,36 @@ async def test_per_ip_cap_bounds_cookie_cycling():
     with pytest.raises(HTTPException) as ei:
         await _run(settings, limiter, _fake_request(session_id="c3", ip="198.51.100.9"))
     assert ei.value.detail["code"] == "demo_ai_daily_limit"
+
+
+async def test_global_cap_bounds_rotating_sessions_and_ips() -> None:
+    # ownchart#115 review: IPs are per-browser now, so a fresh cookie and a
+    # fresh address per call would otherwise have no total ceiling.
+    settings = _fake_settings(per_session=1000, per_ip=1000, global_cap=2)
+    limiter = _fresh_limiter()
+    await _run(settings, limiter, _fake_request(session_id="a", ip="198.51.100.1"))
+    await _run(settings, limiter, _fake_request(session_id="b", ip="198.51.100.2"))
+    with pytest.raises(HTTPException) as ei:
+        await _run(settings, limiter, _fake_request(session_id="c", ip="198.51.100.3"))
+    detail: Any = ei.value.detail
+    assert detail["code"] == "demo_ai_daily_limit"
+
+
+async def test_refused_requests_do_not_drain_the_global_cap() -> None:
+    # One client hammering a spent session gets 429s that cost nothing and
+    # must not use up the cap every other visitor shares.
+    settings = _fake_settings(per_session=1, per_ip=1000, global_cap=3)
+    limiter = _fresh_limiter()
+    spammer = _fake_request(session_id="spent", ip="198.51.100.50")
+    await _run(settings, limiter, spammer)
+    for _ in range(20):
+        with pytest.raises(HTTPException):
+            await _run(settings, limiter, spammer)
+    # Global has counted one call; two more visitors still get through.
+    await _run(settings, limiter, _fake_request(session_id="v1", ip="198.51.100.51"))
+    await _run(settings, limiter, _fake_request(session_id="v2", ip="198.51.100.52"))
+    with pytest.raises(HTTPException):
+        await _run(settings, limiter, _fake_request(session_id="v3", ip="198.51.100.53"))
 
 
 # ---------------------------------------------------------------------------

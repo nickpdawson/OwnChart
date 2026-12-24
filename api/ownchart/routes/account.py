@@ -15,7 +15,7 @@ primary, verifiable requirement.
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,6 +24,7 @@ from ..core.account_deletion import delete_user_account
 from ..core.config import get_settings
 from ..core.db import get_session
 from ..core.logger import get_logger
+from ..core.rate_limit import enforce_rate_limit
 from ..core.security import verify_password
 from ..models.user import User
 from .admin import ensure_admin_self_deletion_allowed, serialize_admin_mutation
@@ -75,6 +76,7 @@ async def _reload_self_after_lock(db: AsyncSession, user: User) -> User:
 @router.delete("", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_account(
     body: DeleteAccountRequest,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_session),
 ) -> Response:
@@ -90,7 +92,18 @@ async def delete_account(
 
     Wrong password → ``403`` (never reveal whether the account exists to
     an attacker riding a stale session).
+
+    The password check is throttled per user and per IP like login, so a
+    stolen session cannot use this endpoint to grind the password
+    (ownchart#123).
     """
+    await enforce_rate_limit(
+        request,
+        bucket="account_delete",
+        max_attempts=_settings.rate_limit_auth_max_attempts,
+        window_seconds=_settings.rate_limit_auth_window_seconds,
+        identifier=f"user:{user.id}",
+    )
     if not verify_password(body.current_password, user.password_hash):
         log.info("account_delete_denied_bad_password", user_id=str(user.id))
         raise HTTPException(

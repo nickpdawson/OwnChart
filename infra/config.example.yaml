@@ -31,16 +31,32 @@ instance:
   public_base_url: https://your-instance.example.com
 
 server:
-  # Reverse proxies allowed to set X-Forwarded-For / CF-Connecting-IP, as
-  # plain IPs or CIDR blocks. Client-IP attribution (rate limiting, audit)
-  # trusts those forwarded headers ONLY when the direct socket peer matches
-  # an entry here; an untrusted peer's forwarded headers are ignored and the
-  # socket peer is used. Empty (default) = trust nothing. If you terminate
-  # TLS at NPM/Caddy/Cloudflare, list the proxy's egress range(s) so per-IP
-  # limits see the real client instead of the proxy.
+  # Client-IP attribution for per-IP rate limits and audit rows.
+  #
+  # Browsers reach the api through the web container (the /api/* rewrite),
+  # so the api's socket peer is always web. Compose trusts that hop with
+  # OWNCHART_TRUSTED_WEB_HOST=web and reads the browser's address from
+  # X-Forwarded-For. With NPM/Caddy/Traefik in front, the proxy appends the
+  # real client to X-Forwarded-For and that is what the api sees; you do NOT
+  # need to list the proxy here, because its own address never reaches the
+  # api. Keep port 8800 reachable only from your reverse proxy: a client
+  # that talks to web directly can write its own X-Forwarded-For.
+  #
+  # trusted_proxies: extra hops (plain IPs or CIDR blocks) that appear in
+  # X-Forwarded-For between the client and your reverse proxy, e.g. a
+  # second proxy layer. The header is walked right-to-left past these; the
+  # first address not listed is the client. Empty (default) = none.
   trusted_proxies: []
-  #  - 10.25.1.182/32       # e.g. your NPM host
-  #  - 173.245.48.0/20      # e.g. a Cloudflare egress range
+  #  - 10.0.0.5/32          # e.g. an upstream load balancer in front of NPM
+  #
+  # cloudflare_proxy_cidrs: when Cloudflare proxies your hostname, list its
+  # published edge ranges (https://www.cloudflare.com/ips/) here. The
+  # CF-Connecting-IP header is then believed, but only for requests whose
+  # handing hop is inside one of these ranges. Empty (default) = the header
+  # is ignored, so a client cannot pick its own bucket by sending it.
+  cloudflare_proxy_cidrs: []
+  #  - 173.245.48.0/20
+  #  - 103.21.244.0/22
 
 auth:
   # V1 is single-tenant by design. Flip true once you've added email

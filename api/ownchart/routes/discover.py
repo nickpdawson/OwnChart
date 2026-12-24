@@ -31,6 +31,7 @@ from __future__ import annotations
 import re
 import statistics
 import uuid
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -463,6 +464,22 @@ async def _unreviewed_high_counts(
     return out
 
 
+_DISMISS_EVENTS = ("discover_dismissed", "discover_undismissed")
+
+
+def currently_dismissed(rows: Iterable[tuple[str | None, str]]) -> set[str]:
+    """Item ids whose latest dismiss/undismiss event is a dismiss.
+
+    ``rows`` are ``(subject_id, event_type)`` pairs in chronological
+    order; a later event overrides an earlier one for the same item."""
+    state: dict[str, bool] = {}
+    for subject_id, event_type in rows:
+        if subject_id is None:
+            continue
+        state[subject_id] = event_type == "discover_dismissed"
+    return {item for item, dismissed in state.items() if dismissed}
+
+
 @router.get("")
 async def get_discover(
     ctx: AuthContext = Depends(get_auth_context),
@@ -497,13 +514,15 @@ async def get_discover(
 
     if not include_dismissed:
         from ..models.audit_event import AuditEvent as _AE
-        dismissed_ids = set((await db.execute(
-            select(_AE.subject_id)
+        rows = (await db.execute(
+            select(_AE.subject_id, _AE.event_type)
             .where(_AE.user_id == user.id)
             .where(_AE.person_record_id == ctx.active_record_id)
-            .where(_AE.event_type == "discover_dismissed")
+            .where(_AE.event_type.in_(_DISMISS_EVENTS))
             .where(_AE.subject_type == "discover_item")
-        )).scalars().all())
+            .order_by(_AE.created_at.asc(), _AE.id.asc())
+        )).all()
+        dismissed_ids = currently_dismissed((sid, et) for sid, et in rows)
         items = [i for i in items if i.id not in dismissed_ids]
 
     return DiscoverResponse(items=items[:limit])
@@ -538,7 +557,7 @@ async def dismiss_discover_item(
         subject_id=item_id[:128],
         detail={"item_id": item_id},
         ip=request.client.host if request.client else None,
-        user_agent=request.headers.get("user-agent"),
+        user_agent=(request.headers.get("user-agent") or "")[:512] or None,
     ))
     await db.commit()
 
@@ -546,27 +565,27 @@ async def dismiss_discover_item(
 @router.post("/{item_id:path}/undismiss", status_code=204)
 async def undismiss_discover_item(
     item_id: str,
+    request: Request,
     ctx: AuthContext = Depends(get_auth_context),
     db: AsyncSession = Depends(get_session),
 ) -> None:
     """Reverse a prior dismiss for this (user, record) pair.
 
-    Writes a 'discover_undismissed' audit row that suppresses the
-    dismiss at read time. M02 perimeter: only deletes dismisses
-    scoped to the active record, so undismissing on Mom's record
-    leaves the dismiss intact on Dad's."""
-    from sqlalchemy import delete
-
+    Appends a 'discover_undismissed' audit row; the feed reads the latest
+    dismiss/undismiss event per item, so the newest one wins. Nothing is
+    deleted: audit_events is append-only (ownchart#123). M02 perimeter:
+    the row is scoped to the active record, so undismissing on Mom's
+    record leaves the dismiss intact on Dad's."""
     from ..models.audit_event import AuditEvent
     user = ctx.user
-    # Hard-delete the dismiss audit rows for this item — undismiss is
-    # rare, so cleaning up is preferable to layered tombstones.
-    await db.execute(
-        delete(AuditEvent)
-        .where(AuditEvent.user_id == user.id)
-        .where(AuditEvent.person_record_id == ctx.active_record_id)
-        .where(AuditEvent.event_type == "discover_dismissed")
-        .where(AuditEvent.subject_type == "discover_item")
-        .where(AuditEvent.subject_id == item_id[:128])
-    )
+    db.add(AuditEvent(
+        user_id=user.id,
+        person_record_id=ctx.active_record_id,
+        event_type="discover_undismissed",
+        subject_type="discover_item",
+        subject_id=item_id[:128],
+        detail={"item_id": item_id},
+        ip=request.client.host if request.client else None,
+        user_agent=(request.headers.get("user-agent") or "")[:512] or None,
+    ))
     await db.commit()

@@ -1,4 +1,4 @@
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
 
 const INTERNAL_API =
   process.env.OWNCHART_API_INTERNAL_URL || "http://api:8000";
@@ -83,9 +83,15 @@ export async function getInvitationPreview(
   // Server-side fetch from the /invite/[token] page. No auth. LINK-01:
   // token travels in the POST body, not the query string, so it never
   // lands in reverse-proxy access logs.
+  // Pass the browser's forwarded address on, or every preview on the
+  // instance shares the web container's rate-limit bucket.
+  const forwarded = (await headers()).get("x-forwarded-for");
   const r = await fetch(`${INTERNAL_API}/api/invitations/preview`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: {
+      "content-type": "application/json",
+      ...(forwarded ? { "x-forwarded-for": forwarded } : {}),
+    },
     body: JSON.stringify({ token }),
     cache: "no-store",
   });

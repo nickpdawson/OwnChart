@@ -20,16 +20,19 @@ from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, EmailStr
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..core.app_config import get_app_config
+from ..core.auth_audit import email_hash, record_auth_event
 from ..core.config import get_settings
 from ..core.db import get_session
 from ..core.device_auth import get_user_from_device_token_or_session
-from ..core.rate_limit import enforce_rate_limit
-from ..core.security import verify_password
+from ..core.rate_limit import RateLimited, enforce_rate_limit
+from ..core.security import normalize_email, verify_password
 from ..models.device_token import DeviceToken
 from ..models.user import User
+from .auth import refuse_in_demo_mode, verification_is_required
 
 _settings = get_settings()
 
@@ -103,28 +106,78 @@ async def pair_device(
     # HIGH-7: device pairing is a password-verification endpoint too —
     # throttle it per IP + per email exactly like /login so it isn't a
     # brute-force bypass around the login limiter.
-    await enforce_rate_limit(
-        request,
-        bucket="device_pair",
-        max_attempts=_settings.rate_limit_auth_max_attempts,
-        window_seconds=_settings.rate_limit_auth_window_seconds,
-        identifier=body.email,
-    )
+    attempt = {"email_hash": email_hash(body.email), "via": "device_pair"}
+    try:
+        await enforce_rate_limit(
+            request,
+            bucket="device_pair",
+            max_attempts=_settings.rate_limit_auth_max_attempts,
+            window_seconds=_settings.rate_limit_auth_window_seconds,
+            identifier=body.email,
+        )
+    except RateLimited as exc:
+        if exc.first_in_window:
+            await record_auth_event(
+                db, request, event_type="login_rate_limited", detail=attempt,
+            )
+        raise
     if not body.device_name.strip():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="device_name is required",
         )
 
+    # Same lookup and gates as /api/auth/login (ownchart#120): a
+    # differently-cased email still resolves, and a disabled or (where the
+    # instance requires it) unverified account cannot mint a bearer token
+    # that login would have refused a cookie for. Both gates run after the
+    # password check so they reveal nothing to an unauthenticated prober.
     user = (await db.execute(
-        select(User).where(User.email == body.email)
+        select(User).where(func.lower(User.email) == normalize_email(body.email))
     )).scalar_one_or_none()
     if user is None or not verify_password(body.password, user.password_hash):
-        # Constant-time-ish: invalid email and invalid password return
-        # the same error; bcrypt verify_password handles the timing.
+        # An unknown email costs the caller no argon2 work, so it gets a log
+        # line only: a stream of random addresses must not grow audit_events.
+        # Failures against a real account are bounded by the per-email limit.
+        await record_auth_event(
+            db, request, event_type="login_failed",
+            user_id=user.id if user else None,
+            detail={**attempt, "reason": "invalid_credentials"},
+            persist=user is not None,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid credentials",
+        )
+    if getattr(user, "disabled", False):
+        await record_auth_event(
+            db, request, event_type="login_failed", user_id=user.id,
+            detail={**attempt, "reason": "account_disabled"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "account_disabled",
+                "message": (
+                    "This account has been disabled by the instance "
+                    "administrator. Contact them to restore access."
+                ),
+            },
+        )
+    if verification_is_required(get_app_config()) and not user.email_verified:
+        await record_auth_event(
+            db, request, event_type="login_failed", user_id=user.id,
+            detail={**attempt, "reason": "email_not_verified"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "email_not_verified",
+                "message": (
+                    "Verify your email address before signing in. Check your "
+                    "inbox for the verification link."
+                ),
+            },
         )
 
     # 32 bytes → 43-char URL-safe string, 256 bits of entropy. No need
@@ -140,7 +193,7 @@ async def pair_device(
     await db.commit()
     await db.refresh(row)
 
-    return PairResponse(
+    paired = PairResponse(
         token=plaintext,
         token_id=str(row.id),
         user=UserSummary(
@@ -150,6 +203,13 @@ async def pair_device(
         ),
         server_capabilities=_capabilities(),
     )
+    # The device name is user-chosen free text (often a person's name, "Ann's
+    # iPhone"), so it stays on the device_tokens row and out of the log.
+    await record_auth_event(
+        db, request, event_type="device_paired", user_id=user.id,
+        subject_type="device_token", subject_id=str(row.id),
+    )
+    return paired
 
 
 @router.get("/tokens")
@@ -183,9 +243,13 @@ async def list_device_tokens(
 @router.delete("/tokens/{token_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def revoke_device_token(
     token_id: uuid.UUID,
+    request: Request,
     user: User = Depends(get_user_from_device_token_or_session),
     db: AsyncSession = Depends(get_session),
 ) -> None:
+    # The demo's paired devices belong to every visitor (App Review
+    # included); one visitor must not be able to unpair the rest.
+    refuse_in_demo_mode()
     row = (await db.execute(
         select(DeviceToken).where(
             DeviceToken.id == token_id,
@@ -197,4 +261,10 @@ async def revoke_device_token(
     if row.revoked_at is None:
         row.revoked_at = datetime.now(UTC)
         await db.commit()
+        current_id = getattr(request.state, "device_token_id", None)
+        await record_auth_event(
+            db, request, event_type="device_token_revoked", user_id=user.id,
+            subject_type="device_token", subject_id=str(row.id),
+            detail={"by_self": current_id is not None and current_id == row.id},
+        )
     return None

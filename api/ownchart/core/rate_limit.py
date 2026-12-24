@@ -29,6 +29,7 @@ import hashlib
 import hmac
 import ipaddress
 import secrets
+import socket
 import time
 from dataclasses import dataclass
 
@@ -85,6 +86,9 @@ def counter_key(bucket: str, identifier: str, now: float, window_seconds: int) -
 class RateVerdict:
     allowed: bool
     retry_after: int  # seconds; 0 when allowed
+    # True when this hit is the one that crossed the limit (count ==
+    # max_attempts + 1) in its window.
+    first_in_window: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -201,6 +205,7 @@ class RateLimiter:
             return RateVerdict(
                 allowed=False,
                 retry_after=retry_after_seconds(now, window_seconds),
+                first_in_window=count == max_attempts + 1,
             )
         return RateVerdict(allowed=True, retry_after=0)
 
@@ -223,7 +228,11 @@ class RateLimiter:
                 window_seconds=window_seconds,
                 now=now,
             )
-            if not v.allowed and v.retry_after > worst.retry_after:
+            if not v.allowed and (
+                worst.allowed
+                or v.retry_after > worst.retry_after
+                or (v.retry_after == worst.retry_after and v.first_in_window)
+            ):
                 worst = v
         return worst
 
@@ -238,13 +247,24 @@ def get_rate_limiter() -> RateLimiter:
 
 
 # ---------------------------------------------------------------------------
-# Trusted-proxy client-IP resolution (P1-8a)
+# Trusted-proxy client-IP resolution (P1-8a, ownchart#115)
 #
 # The old code took X-Forwarded-For's LEFTMOST value unconditionally, which
 # is attacker-controlled: any client can send `X-Forwarded-For: 1.2.3.4` and
 # evade a per-IP limit. The rule now is: only believe forwarded headers when
-# the direct socket peer is a configured trusted proxy; otherwise use the
-# peer verbatim and ignore the headers entirely.
+# the direct socket peer is a trusted hop; otherwise use the peer verbatim
+# and ignore the headers entirely.
+#
+# In the compose stack the api's socket peer is always the web container
+# (browsers reach /api/* through Next's same-origin rewrite), so an
+# untrusted web hop collapsed every browser into one per-IP bucket: ten bad
+# logins from anyone locked everyone out. Compose now names that hop with
+# OWNCHART_TRUSTED_WEB_HOST=web, resolved here with a short cache.
+#
+# CF-Connecting-IP is a single client-chosen header unless the request
+# really came through Cloudflare. It is honored only when the hop that
+# handed the request to the trusted chain is inside
+# ``server.cloudflare_proxy_cidrs``; nothing trusts it by default.
 
 
 def _parse_networks(cidrs: list[str]) -> list:
@@ -262,20 +282,25 @@ def _parse_networks(cidrs: list[str]) -> list:
     return nets
 
 
+def _normalize_ip(value: str) -> str | None:
+    """Canonical text form of an IP, or None. IPv4-mapped IPv6 (Node reports
+    socket peers as ``::ffff:203.0.113.7``) folds to plain IPv4 so one client
+    lands in one bucket whichever form a hop wrote."""
+    try:
+        addr = ipaddress.ip_address(value.strip())
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return str(addr.ipv4_mapped)
+    return str(addr)
+
+
 def _ip_in_networks(ip_str: str, networks: list) -> bool:
-    try:
-        addr = ipaddress.ip_address(ip_str)
-    except ValueError:
+    norm = _normalize_ip(ip_str)
+    if norm is None:
         return False
+    addr = ipaddress.ip_address(norm)
     return any(addr in net for net in networks)
-
-
-def _is_ip(value: str) -> bool:
-    try:
-        ipaddress.ip_address(value)
-        return True
-    except ValueError:
-        return False
 
 
 def extract_client_ip(
@@ -284,42 +309,93 @@ def extract_client_ip(
     xff: str | None,
     cf_connecting_ip: str | None,
     trusted_cidrs: list[str],
+    cloudflare_cidrs: list[str] | None = None,
 ) -> str:
     """Resolve the real client IP under a trusted-proxy model. Pure.
 
     - No socket peer at all → ``"unknown"`` (a bounded shared bucket, never
       a bypass).
-    - Peer is NOT a trusted proxy → return the peer; forwarded headers are
+    - Peer is NOT trusted → return the peer; forwarded headers are
       attacker-controlled and are ignored.
-    - Peer IS a trusted proxy →
-        * honor ``CF-Connecting-IP`` if present + valid (Cloudflare's
-          single-value real-client header), else
-        * walk ``X-Forwarded-For`` right-to-left and return the first hop
-          that is a valid IP and is NOT itself a trusted proxy, else
-        * fall back to the peer.
+    - Peer IS trusted → walk ``X-Forwarded-For`` right-to-left, skipping
+      hops that are themselves trusted, to the first hop that is not. That
+      hop handed the request to our chain:
+        * if it is inside ``cloudflare_cidrs`` and ``CF-Connecting-IP`` is a
+          valid IP, Cloudflare vouches for the client: return that header;
+        * otherwise return the hop itself.
+      Every hop trusted (or no usable XFF) → the peer.
     """
     if not peer:
         return "unknown"
     networks = _parse_networks(trusted_cidrs)
-    if not _ip_in_networks(peer, networks):
+    peer_norm = _normalize_ip(peer) or peer.strip()
+    if not _ip_in_networks(peer_norm, networks):
         # Direct client (or an unconfigured proxy) — trust only the peer.
-        return peer[:64]
+        return peer_norm[:64]
 
-    # Peer is trusted: forwarded headers are meaningful.
-    if cf_connecting_ip:
-        cf = cf_connecting_ip.strip()
-        if _is_ip(cf):
-            return cf[:64]
-
+    handing_hop: str | None = None
     if xff:
         hops = [h.strip() for h in xff.split(",") if h.strip()]
         for hop in reversed(hops):
-            if _is_ip(hop) and not _ip_in_networks(hop, networks):
-                return hop[:64]
+            norm = _normalize_ip(hop)
+            if norm is None:
+                continue
+            if not _ip_in_networks(norm, networks):
+                handing_hop = norm
+                break
 
-    # Every forwarded hop was itself a trusted proxy (or absent/invalid) —
-    # the most honest remaining signal is the peer.
-    return peer[:64]
+    if handing_hop is None:
+        # Every forwarded hop was itself trusted (or absent/invalid) — the
+        # most honest remaining signal is the peer.
+        return peer_norm[:64]
+
+    cf_networks = _parse_networks(cloudflare_cidrs or [])
+    if cf_connecting_ip and cf_networks and _ip_in_networks(handing_hop, cf_networks):
+        cf = _normalize_ip(cf_connecting_ip)
+        if cf is not None:
+            return cf[:64]
+    return handing_hop[:64]
+
+
+# host name -> (resolved CIDRs, expiry epoch). Container IPs change when the
+# web container is recreated; 30 s bounds how long a stale entry lingers.
+_HOST_CACHE: dict[str, tuple[list[str], float]] = {}
+_HOST_CACHE_TTL_SECONDS = 30.0
+
+
+def _resolve_trusted_host(host: str, *, now: float | None = None) -> list[str]:
+    """Resolve a trusted proxy host name (e.g. the compose ``web`` service)
+    to /32 or /128 entries. A failed lookup is cached too, as an empty list,
+    so an unresolvable name costs one lookup per TTL rather than one per
+    request, and never trusts anything."""
+    now = time.time() if now is None else now
+    cached = _HOST_CACHE.get(host)
+    if cached is not None and cached[1] > now:
+        return cached[0]
+    entries: list[str] = []
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+        for info in infos:
+            norm = _normalize_ip(str(info[4][0]))
+            if norm is not None:
+                entry = f"{norm}/{32 if ':' not in norm else 128}"
+                if entry not in entries:
+                    entries.append(entry)
+    except OSError as exc:
+        log.warning(
+            "rate_limit_trusted_host_unresolved",
+            host=host[:64], error=f"{type(exc).__name__}: {exc}",
+        )
+    _HOST_CACHE[host] = (entries, now + _HOST_CACHE_TTL_SECONDS)
+    return entries
+
+
+def _trusted_cidrs() -> list[str]:
+    cidrs = list(get_app_config().server.trusted_proxies)
+    web_host = (getattr(get_settings(), "trusted_web_host", "") or "").strip()
+    if web_host:
+        cidrs.extend(_resolve_trusted_host(web_host))
+    return cidrs
 
 
 def client_ip(request: Request) -> str:
@@ -332,11 +408,47 @@ def client_ip(request: Request) -> str:
             peer=peer,
             xff=request.headers.get("x-forwarded-for"),
             cf_connecting_ip=request.headers.get("cf-connecting-ip"),
-            trusted_cidrs=get_app_config().server.trusted_proxies,
+            trusted_cidrs=_trusted_cidrs(),
+            cloudflare_cidrs=list(get_app_config().server.cloudflare_proxy_cidrs),
         )
     except Exception as exc:  # noqa: BLE001
         log.warning("rate_limit_client_ip_error", error=f"{type(exc).__name__}: {exc}")
         return "unknown"
+
+
+def rate_limit_ip(ip: str) -> str:
+    """The per-IP bucket key for an address. IPv6 clients are bucketed by
+    /64: one subscriber usually holds a whole /64, so per-/128 buckets would
+    give a single host 2^64 fresh limits."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if isinstance(addr, ipaddress.IPv6Address):
+        return str(ipaddress.ip_network(f"{addr}/64", strict=False))
+    return ip
+
+
+class RateLimited(HTTPException):
+    """The 429 raised by :func:`enforce_rate_limit`.
+
+    ``first_in_window`` is True only for the request that first crossed the
+    limit in its window, so a route can write one audit row per lockout
+    instead of one per rejected request (a flood of 429s must stay cheap).
+    """
+
+    def __init__(self, *, retry_after: int, first_in_window: bool) -> None:
+        super().__init__(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": "rate_limited",
+                "message": (
+                    "Too many attempts. Wait a moment and try again."
+                ),
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
+        self.first_in_window = first_in_window
 
 
 async def enforce_rate_limit(
@@ -356,7 +468,7 @@ async def enforce_rate_limit(
     s = get_settings()
     if not s.rate_limit_enabled:
         return
-    identifiers = [f"ip:{client_ip(request)}"]
+    identifiers = [f"ip:{rate_limit_ip(client_ip(request))}"]
     if identifier:
         identifiers.append(f"id:{identifier.strip().lower()[:200]}")
     verdict = await get_rate_limiter().check_all(
@@ -366,15 +478,9 @@ async def enforce_rate_limit(
         window_seconds=window_seconds,
     )
     if not verdict.allowed:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail={
-                "code": "rate_limited",
-                "message": (
-                    "Too many attempts. Wait a moment and try again."
-                ),
-            },
-            headers={"Retry-After": str(verdict.retry_after)},
+        raise RateLimited(
+            retry_after=verdict.retry_after,
+            first_in_window=verdict.first_in_window,
         )
 
 
@@ -415,17 +521,25 @@ async def enforce_demo_ai_budget(
     # bucket — bounded, not a bypass. The DemoSession middleware issues a
     # cookie on the way out, so the visitor's *next* call is per-session.
     session_ident = f"sess:{sid or 'nosession'}"
-    v_sess = await limiter.check(
-        bucket=bucket, identifier=session_ident,
-        max_attempts=s.demo_ai_daily_cap_per_session,
-        window_seconds=window,
+    # Checked in order, stopping at the first refusal: a request one bucket
+    # already refused must not count against the next. Otherwise one client
+    # hammering a spent session would use up the global cap for everyone.
+    # Session cookies are free to rotate and client IPs are no longer one
+    # shared bucket (ownchart#115), so "global" is the ceiling on total
+    # demo spend per day.
+    dimensions = (
+        (session_ident, s.demo_ai_daily_cap_per_session),
+        (f"ip:{rate_limit_ip(client_ip(request))}", s.demo_ai_daily_cap_per_ip),
+        ("global", s.demo_ai_daily_cap_global),
     )
-    v_ip = await limiter.check(
-        bucket=bucket, identifier=f"ip:{client_ip(request)}",
-        max_attempts=s.demo_ai_daily_cap_per_ip,
-        window_seconds=window,
-    )
-    verdict = v_sess if not v_sess.allowed else v_ip
+    verdict = RateVerdict(allowed=True, retry_after=0)
+    for identifier, cap in dimensions:
+        verdict = await limiter.check(
+            bucket=bucket, identifier=identifier,
+            max_attempts=cap, window_seconds=window,
+        )
+        if not verdict.allowed:
+            break
     if not verdict.allowed:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,

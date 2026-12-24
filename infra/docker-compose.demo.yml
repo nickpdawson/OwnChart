@@ -104,6 +104,13 @@ services:
       OWNCHART_DEBUG_PAYLOADS: "false"
       OWNCHART_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ownchart}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ownchart_demo}
       OWNCHART_REDIS_URL: redis://redis:6379/0
+      # Browsers reach the api through the web container's /api/* rewrite, so
+      # web is the api's socket peer. Trust it as a proxy hop so per-IP rate
+      # limits see each browser, not one shared web-container bucket
+      # (ownchart#115). Keep the web port reachable only through your reverse
+      # proxy, or a direct client can choose its own X-Forwarded-For.
+      # Set OWNCHART_TRUSTED_WEB_HOST= (empty) in .env to turn this off.
+      OWNCHART_TRUSTED_WEB_HOST: ${OWNCHART_TRUSTED_WEB_HOST-web}
       OWNCHART_SESSION_SECRET: ${SESSION_SECRET:?set in infra/.env.demo}
       OWNCHART_DATA_DIR: /data
       OWNCHART_ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
@@ -254,6 +261,7 @@ services:
       HOSTNAME: "0.0.0.0"
     ports:
       # Public demo port — NPM forwards demo.ownchart.me here.
+      # Only NPM should reach it: the api trusts X-Forwarded-For from web.
       - "0.0.0.0:9988:3000"
 
 networks:

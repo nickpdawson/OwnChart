@@ -60,15 +60,21 @@ class ServerConfig(BaseModel):
     ``trusted_proxies`` is the allowlist of reverse proxies that sit in
     front of OwnChart, as plain IPs or CIDR blocks (e.g.
     ``["10.25.1.182/32", "173.245.48.0/20"]``). Client-IP attribution
-    (rate limiting, audit) trusts ``X-Forwarded-For`` / ``CF-Connecting-IP``
-    ONLY when the direct socket peer matches one of these — otherwise the
-    forwarded headers are attacker-controlled and are ignored in favour of
-    the socket peer. Empty (the default) = trust nothing; always use the
-    socket peer. Operators terminating TLS at NPM/Cloudflare should set the
-    proxy's egress range(s) here so per-IP limits see the real client.
+    (rate limiting, audit) trusts ``X-Forwarded-For`` ONLY when the direct
+    socket peer matches one of these (or the compose web hop named by
+    ``OWNCHART_TRUSTED_WEB_HOST``) — otherwise the forwarded headers are
+    attacker-controlled and are ignored in favour of the socket peer. The
+    header is walked right-to-left past trusted entries; the first address
+    that is not trusted is the client. Empty (the default) = trust nothing
+    beyond the web hop.
     """
 
     trusted_proxies: list[str] = Field(default_factory=list)
+    # Cloudflare edge ranges. ``CF-Connecting-IP`` is believed only when the
+    # hop that handed the request to the trusted chain is inside one of
+    # these; otherwise any client could choose its own bucket by sending
+    # the header. Empty (the default) = the header is ignored.
+    cloudflare_proxy_cidrs: list[str] = Field(default_factory=list)
 
 
 class AuthConfig(BaseModel):

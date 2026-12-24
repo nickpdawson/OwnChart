@@ -77,6 +77,43 @@ async def test_nth_plus_one_attempt_is_throttled():
     assert verdicts[5].retry_after > 0
 
 
+async def test_only_the_crossing_hit_is_first_in_window() -> None:
+    # ownchart#123: routes audit a lockout once, on the crossing hit.
+    lim = await _fresh_limiter()
+    verdicts = [
+        await lim.check(
+            bucket="login", identifier="ip:7.7.7.7",
+            max_attempts=2, window_seconds=300, now=10_000.0,
+        )
+        for _ in range(5)
+    ]
+    assert [v.first_in_window for v in verdicts] == [False, False, True, False, False]
+
+
+async def test_check_all_reports_first_when_a_second_dimension_crosses() -> None:
+    lim = await _fresh_limiter()
+    for _ in range(3):
+        await lim.check(
+            bucket="login", identifier="ip:6.6.6.6",
+            max_attempts=2, window_seconds=300, now=10_000.0,
+        )
+    await lim.check(
+        bucket="login", identifier="id:a@example.com",
+        max_attempts=2, window_seconds=300, now=10_000.0,
+    )
+    await lim.check(
+        bucket="login", identifier="id:a@example.com",
+        max_attempts=2, window_seconds=300, now=10_000.0,
+    )
+    # IP is long over; the email dimension crosses on this request.
+    v = await lim.check_all(
+        bucket="login", identifiers=["ip:6.6.6.6", "id:a@example.com"],
+        max_attempts=2, window_seconds=300, now=10_000.0,
+    )
+    assert v.allowed is False
+    assert v.first_in_window is True
+
+
 async def test_window_reset_allows_again():
     lim = await _fresh_limiter()
     for _ in range(5):
@@ -157,7 +194,7 @@ def test_client_ip_untrusted_peer_ignores_forwarded_for():
 def test_client_ip_trusted_peer_extracts_forwarded_for():
     # When the peer IS a configured trusted proxy, walk XFF for the client.
     fake_cfg = SimpleNamespace(
-        server=SimpleNamespace(trusted_proxies=["10.0.0.1/32"]),
+        server=SimpleNamespace(trusted_proxies=["10.0.0.1/32"], cloudflare_proxy_cidrs=[]),
     )
     with patch.object(rl, "get_app_config", lambda: fake_cfg):
         req = SimpleNamespace(

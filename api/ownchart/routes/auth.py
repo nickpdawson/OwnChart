@@ -8,11 +8,12 @@ if TYPE_CHECKING:
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, EmailStr
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.agreements import load_latest_agreement, record_agreement_acceptance
 from ..core.app_config import get_app_config
+from ..core.auth_audit import email_hash, record_auth_event
 from ..core.auth_context import (
     HEADER_PERSON_RECORD,
     SESSION_KEY_ACTIVE_RECORD,
@@ -25,16 +26,18 @@ from ..core.config import get_settings
 from ..core.db import get_session
 from ..core.logger import get_logger
 from ..core.password_policy import enforce_password_policy
-from ..core.rate_limit import enforce_rate_limit
+from ..core.rate_limit import RateLimited, enforce_rate_limit
 from ..core.security import (
     hash_password,
     invite_lookup_prefix,
     normalize_email,
     sign_session,
+    unsign_session,
     verify_invite_token,
     verify_password,
 )
 from ..models.audit_event import AuditEvent
+from ..models.device_token import DeviceToken
 from ..models.invitation import Invitation
 from ..models.membership import Membership
 from ..models.person_record import PersonRecord
@@ -43,6 +46,21 @@ from ..models.user import User
 router = APIRouter()
 _settings = get_settings()
 log = get_logger("ownchart.routes.auth")
+
+
+def refuse_in_demo_mode() -> None:
+    """403 on the public demo. The demo middleware already refuses these
+    paths; this is the second check in case the allowlist is ever widened
+    (ownchart#114). The demo credentials are published, so any credential
+    change on the shared account would lock out every other visitor."""
+    if get_settings().demo_mode:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Demo mode: this endpoint is read-only on the public "
+                "demo. Stand up your own instance to write data."
+            ),
+        )
 
 
 # P0-1: a stable, arbitrary 64-bit key for the transaction-level advisory
@@ -784,13 +802,23 @@ async def login(
     # so one account can't be brute-forced from a botnet undetected;
     # per-IP so one host can't spray many accounts. The 429 fires before
     # the argon2 verify, so a locked-out attacker also stops burning CPU.
-    await enforce_rate_limit(
-        request,
-        bucket="login",
-        max_attempts=_settings.rate_limit_auth_max_attempts,
-        window_seconds=_settings.rate_limit_auth_window_seconds,
-        identifier=body.email,
-    )
+    attempt = {"email_hash": email_hash(body.email), "via": "login"}
+    try:
+        await enforce_rate_limit(
+            request,
+            bucket="login",
+            max_attempts=_settings.rate_limit_auth_max_attempts,
+            window_seconds=_settings.rate_limit_auth_window_seconds,
+            identifier=body.email,
+        )
+    except RateLimited as exc:
+        # One row per lockout window, not one per rejected request: a flood
+        # of 429s must not become a flood of inserts (ownchart#123).
+        if exc.first_in_window:
+            await record_auth_event(
+                db, request, event_type="login_rate_limited", detail=attempt,
+            )
+        raise
     # P1-9: case-insensitive lookup so a differently-cased login still
     # resolves the (lowercase-normalized) stored account, and legacy
     # mixed-case rows keep authenticating.
@@ -799,6 +827,15 @@ async def login(
     )
     user = result.scalar_one_or_none()
     if not user or not verify_password(body.password, user.password_hash):
+        # An unknown email costs the caller no argon2 work, so it gets a log
+        # line only: a stream of random addresses must not grow audit_events.
+        # Failures against a real account are bounded by the per-email limit.
+        await record_auth_event(
+            db, request, event_type="login_failed",
+            user_id=user.id if user else None,
+            detail={**attempt, "reason": "invalid_credentials"},
+            persist=user is not None,
+        )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
     # Account lockout (Batch C). Checked AFTER the password so a disabled
@@ -807,6 +844,10 @@ async def login(
     # here; their live credentials are already rejected at the auth
     # boundary (core/device_auth.py).
     if getattr(user, "disabled", False):
+        await record_auth_event(
+            db, request, event_type="login_failed", user_id=user.id,
+            detail={**attempt, "reason": "account_disabled"},
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
@@ -829,6 +870,10 @@ async def login(
         and is_smtp_configured()
         and not user.email_verified
     ):
+        await record_auth_event(
+            db, request, event_type="login_failed", user_id=user.id,
+            detail={**attempt, "reason": "email_not_verified"},
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
@@ -844,16 +889,68 @@ async def login(
         response, str(user.id),
         session_token_version=user.session_token_version,
     )
-    return MeResponse(
+    me = MeResponse(
         id=str(user.id),
         email=user.email,
         phi_consent_granted=user.phi_consent_granted,
         email_verified=user.email_verified,
     )
+    await record_auth_event(
+        db, request, event_type="login_succeeded", user_id=user.id,
+        detail={"via": "login"},
+    )
+    return me
+
+
+async def _live_session_user(request: Request, db: AsyncSession) -> User | None:
+    """The user behind a still-valid session cookie, or None.
+
+    Same checks as the cookie half of ``get_current_user`` (signature,
+    max age, ``stv``), without raising: sign-out has to succeed for a
+    missing or stale cookie too."""
+    token = request.cookies.get(_settings.session_cookie_name)
+    if not token:
+        return None
+    payload = unsign_session(token)
+    if not payload or "uid" not in payload:
+        return None
+    try:
+        uid = uuid.UUID(str(payload["uid"]))
+    except ValueError:
+        return None
+    user = await db.get(User, uid)
+    if user is None or payload.get("stv", 0) != user.session_token_version:
+        return None
+    return user
 
 
 @router.post("/logout")
-async def logout(response: Response) -> dict:
+async def logout(
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_session),
+) -> dict:
+    """Sign out and invalidate the session server-side (ownchart#120).
+
+    Deleting the cookie alone left a copied cookie valid until it aged
+    out. Bumping ``session_token_version`` makes every cookie signed at
+    the old version 401 on its next request, so this signs the user out
+    of every browser, the same lever a password change uses. Device
+    bearer tokens are untouched; they are revoked from the Devices list.
+
+    Not on the public demo: every visitor shares one account there, and
+    a bump would sign all of them out.
+    """
+    user = await _live_session_user(request, db)
+    if user is not None:
+        revoke = not get_settings().demo_mode
+        if revoke:
+            user.session_token_version = (user.session_token_version or 0) + 1
+            await db.commit()
+        await record_auth_event(
+            db, request, event_type="logout", user_id=user.id,
+            detail={"sessions_revoked": revoke},
+        )
     response.delete_cookie(_settings.session_cookie_name, path="/")
     return {"ok": True}
 
@@ -1133,6 +1230,7 @@ class ChangePasswordRequest(BaseModel):
 @router.post("/password")
 async def change_password(
     body: ChangePasswordRequest,
+    request: Request,
     response: Response,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_session),
@@ -1152,10 +1250,23 @@ async def change_password(
     authenticated *change* case only; the unauthenticated *reset* case
     lands with the tenant SMTP work.
 
-    NOTE: device bearer tokens are NOT revoked by a password change —
-    they are separately revocable via ``DELETE /api/auth/tokens/{id}``.
-    Bumping the version only affects cookie (web) sessions.
+    Every device bearer token the user holds is revoked in the same
+    transaction (ownchart#120), as the recovery reset already does: a
+    stolen phone token must not outlive the password it was paired with.
+    When the caller is itself a paired device, its own token is kept so
+    the change does not sign it out mid-request.
+
+    Refused on the public demo, and throttled per user like login so a
+    stolen session cannot grind the current password (ownchart#123).
     """
+    refuse_in_demo_mode()
+    await enforce_rate_limit(
+        request,
+        bucket="password_recheck",
+        max_attempts=_settings.rate_limit_auth_max_attempts,
+        window_seconds=_settings.rate_limit_auth_window_seconds,
+        identifier=f"user:{user.id}",
+    )
     if not verify_password(body.current_password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -1177,13 +1288,27 @@ async def change_password(
 
     user.password_hash = hash_password(body.new_password)
     user.session_token_version = (user.session_token_version or 0) + 1
+    revoke = (
+        update(DeviceToken)
+        .where(DeviceToken.user_id == user.id)
+        .where(DeviceToken.revoked_at.is_(None))
+        .values(revoked_at=datetime.now(UTC))
+    )
+    current_token_id = getattr(request.state, "device_token_id", None)
+    if current_token_id is not None:
+        revoke = revoke.where(DeviceToken.id != current_token_id)
+    revoked = await db.execute(revoke)
     db.add(AuditEvent(
         user_id=user.id,
         person_record_id=user.default_person_record_id,
         event_type="password_changed",
         subject_type="user",
         subject_id=str(user.id),
-        detail={"session_token_version": user.session_token_version},
+        detail={
+            "session_token_version": user.session_token_version,
+            "device_tokens_revoked": getattr(revoked, "rowcount", 0) or 0,
+            "kept_current_device": current_token_id is not None,
+        },
     ))
     await db.commit()
     await db.refresh(user)

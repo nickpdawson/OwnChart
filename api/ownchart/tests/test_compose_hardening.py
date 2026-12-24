@@ -231,6 +231,20 @@ def test_service_network_membership(name: str) -> None:
 
 
 @pytest.mark.parametrize("name", STACKS)
+def test_api_trusts_the_web_hop_by_service_name(name: str) -> None:
+    # ownchart#115: the api's socket peer is the web container. Without this
+    # every browser shares one per-IP rate-limit bucket.
+    services = _services(name)
+    for svc_name in ("api", "worker"):
+        env = services[svc_name]["environment"]
+        # Default on; an explicitly empty value in .env turns it off.
+        assert env["OWNCHART_TRUSTED_WEB_HOST"] == "${OWNCHART_TRUSTED_WEB_HOST-web}", (
+            f"{name}:{svc_name}"
+        )
+    assert "web" in services
+
+
+@pytest.mark.parametrize("name", STACKS)
 def test_web_cannot_reach_the_data_tier(name: str) -> None:
     web = _services(name)["web"]
     assert "data" not in _networks(web)

@@ -158,15 +158,24 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 
 # Demo-mode write guard. When OWNCHART_DEMO_MODE=true, every mutating
-# request outside an allowlist gets a 403. The allowlist is short:
-# auth (so demo user can sign in), consent (so they can grant PHI to
-# play with the LLM), and conversation/episode/sensemaking POSTs (the
-# whole point of the demo). These all write per-session state that
-# gets reset when we rebuild the demo DB; they never mutate sample
-# evidence.
+# request outside an allowlist gets a 403. Auth writes are allowed by
+# exact path only: sign in, sign out, switch record, pair a device.
+# Everything else under /api/auth (password change, device-token
+# revoke, register, reset, verify) and every /api/consent write is
+# refused. The credentials are public, so a broad "/api/auth/" prefix
+# let any visitor change the shared password or revoke consent for
+# everyone (ownchart#114).
+_DEMO_WRITE_ALLOWED_PATHS: frozenset[str] = frozenset({
+    "/api/auth/login",
+    "/api/auth/logout",
+    "/api/auth/set-active-record",
+    "/api/auth/device/pair",
+})
+
+# Conversation/episode/sensemaking writes are the point of the demo.
+# They write per-visitor state that the demo purge resets; they never
+# mutate sample evidence.
 _DEMO_WRITE_ALLOWED_PREFIXES: tuple[str, ...] = (
-    "/api/auth/",
-    "/api/consent",
     "/api/conversations",
     "/api/episodes",
     "/api/sensemaking",
@@ -184,13 +193,24 @@ _DEMO_WRITE_ALLOWED_PREFIXES: tuple[str, ...] = (
 _DEMO_BLOCKED_METHODS: frozenset[str] = frozenset({"POST", "PATCH", "PUT", "DELETE"})
 
 
+def _demo_write_allowed(path: str) -> bool:
+    # A trailing slash must not slip past the exact-path set, and must not
+    # turn "/api/auth/login/" into a prefix match either.
+    exact = path.rstrip("/") or "/"
+    if exact in _DEMO_WRITE_ALLOWED_PATHS:
+        return True
+    return any(
+        exact == p or path.startswith(p + "/") for p in _DEMO_WRITE_ALLOWED_PREFIXES
+    )
+
+
 async def _demo_readonly_middleware(request: Request, call_next):
     if not settings.demo_mode:
         return await call_next(request)
     if request.method not in _DEMO_BLOCKED_METHODS:
         return await call_next(request)
     path = request.url.path
-    if any(path.startswith(p) for p in _DEMO_WRITE_ALLOWED_PREFIXES):
+    if _demo_write_allowed(path):
         return await call_next(request)
     return JSONResponse(
         status_code=403,

@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 from fastapi import HTTPException
+from starlette.requests import Request
 
 from ownchart.routes import account as account_routes
 from ownchart.routes.account import DeleteAccountRequest, delete_account
@@ -84,8 +85,13 @@ def _code(exc: HTTPException) -> str | None:
 
 
 async def _call(db: FakeDB, user: FakeUser) -> int:
+    request = Request({
+        "type": "http", "method": "DELETE", "path": "/api/account",
+        "query_string": b"", "headers": [], "client": ("198.51.100.20", 50000),
+    })
     resp = await delete_account(
         DeleteAccountRequest(current_password=PASSWORD),
+        request,
         user=user,  # type: ignore[arg-type]
         db=db,  # type: ignore[arg-type]
     )
