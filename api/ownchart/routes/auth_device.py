@@ -19,7 +19,7 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,6 +28,7 @@ from ..core.auth_audit import email_hash, record_auth_event
 from ..core.config import get_settings
 from ..core.db import get_session
 from ..core.device_auth import get_user_from_device_token_or_session
+from ..core.password_policy import PASSWORD_FIELD_MAX_CHARS
 from ..core.rate_limit import RateLimited, enforce_rate_limit
 from ..core.security import normalize_email, verify_password
 from ..models.device_token import DeviceToken
@@ -41,7 +42,7 @@ router = APIRouter()
 
 class PairRequest(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(max_length=PASSWORD_FIELD_MAX_CHARS)
     device_name: str
 
 

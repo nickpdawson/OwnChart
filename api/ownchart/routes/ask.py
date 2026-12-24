@@ -73,8 +73,13 @@ def _is_self_harm(text: str) -> bool:
     return any(re.search(p, t) for p in _SELF_HARM_PATTERNS)
 
 
+# Far above any real question; stops a multi-MB string reaching retrieval,
+# the self-harm regexes and the LLM prompt (ownchart#125).
+ASK_QUESTION_MAX_CHARS = 10_000
+
+
 class AskRequest(BaseModel):
-    question: str
+    question: str = Field(max_length=ASK_QUESTION_MAX_CHARS)
 
 
 class Citation(BaseModel):

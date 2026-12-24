@@ -312,7 +312,9 @@ services:
       # proxy-facing address). The api trusts X-Forwarded-For from web
       # (OWNCHART_TRUSTED_WEB_HOST), so a client that reaches this port
       # directly can choose the address its per-IP rate limit counts.
-      - "0.0.0.0:8800:3000"
+      # Set OWNCHART_WEB_BIND=127.0.0.1 in infra/.env when the proxy runs
+      # on this host; the default keeps the remote-proxy setups working.
+      - "${OWNCHART_WEB_BIND:-0.0.0.0}:8800:3000"
 
 networks:
   edge: {}

@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { Inter, Source_Serif_4 } from "next/font/google";
+import { connection } from "next/server";
 import "./globals.css";
 
 // The tokens name Inter / Source Serif 4 but nothing loaded them, so
@@ -36,11 +37,16 @@ export const viewport: Viewport = {
   ],
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
+  // Render every page per request. middleware.ts puts a fresh nonce in the
+  // CSP header and Next only applies it to its scripts when rendering
+  // dynamically; a page prerendered at build time would carry no nonce and
+  // the browser would block its scripts (ownchart#125).
+  await connection();
   return (
     <html lang="en" className={`${sans.variable} ${serif.variable}`}>
       <body className="min-h-screen font-sans antialiased">

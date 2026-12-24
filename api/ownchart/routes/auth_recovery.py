@@ -41,7 +41,7 @@ from ..core.email import (
     send_password_reset_email,
 )
 from ..core.logger import get_logger
-from ..core.password_policy import enforce_password_policy
+from ..core.password_policy import PASSWORD_FIELD_MAX_CHARS, enforce_password_policy
 from ..core.rate_limit import enforce_rate_limit
 from ..core.security import (
     generate_reset_token,
@@ -78,7 +78,7 @@ class ResetRequestBody(BaseModel):
 
 class ResetPasswordBody(BaseModel):
     token: str = Field(min_length=1)
-    new_password: str
+    new_password: str = Field(max_length=PASSWORD_FIELD_MAX_CHARS)
 
 
 class VerifyEmailBody(BaseModel):

@@ -16,7 +16,7 @@ primary, verifiable requirement.
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +24,7 @@ from ..core.account_deletion import delete_user_account
 from ..core.config import get_settings
 from ..core.db import get_session
 from ..core.logger import get_logger
+from ..core.password_policy import PASSWORD_FIELD_MAX_CHARS
 from ..core.rate_limit import enforce_rate_limit
 from ..core.security import verify_password
 from ..models.user import User
@@ -38,7 +39,7 @@ _settings = get_settings()
 class DeleteAccountRequest(BaseModel):
     """Body of ``DELETE /api/account`` — password re-confirmation."""
 
-    current_password: str
+    current_password: str = Field(max_length=PASSWORD_FIELD_MAX_CHARS)
 
 
 async def _reload_self_after_lock(db: AsyncSession, user: User) -> User:

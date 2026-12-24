@@ -2,7 +2,9 @@
 // (https://fhir.epic.com/Developer/Apps → Terms and Conditions Secure URL).
 // Intentionally outside the (app)/ route group — no auth, no consent gate.
 
-export const dynamic = "force-static";
+// Not force-static: the page CSP carries a per-request script nonce
+// (middleware.ts), and a prerendered copy would have none, so the browser
+// would block its scripts (ownchart#125).
 
 export const metadata = {
   title: "OwnChart — Terms of Service",
