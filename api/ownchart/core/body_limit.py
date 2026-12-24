@@ -10,9 +10,10 @@ Scope:
   content type: FastAPI buffers the whole body for any body-model route,
   and parses a missing or non-JSON content type as JSON, so a check keyed
   on the content type is easy to dodge.
-- Multipart bodies under `/api/sources/` are skipped. Those are the file
-  upload routes; they stream through `ingest/limits.py` with their own
-  per-file cap. Multipart anywhere else is capped like any other body.
+- Multipart bodies to the file upload routes (`MULTIPART_UPLOAD_PATHS`)
+  are skipped; they stream through `ingest/limits.py` with their own
+  per-file cap. Multipart anywhere else, including the JSON routes under
+  `/api/sources/`, is capped like any other body.
 - Device bulk pushes (HealthKit sync and deletions, calendar ingest) carry
   up to 5,000 rows per batch and get `BULK_JSON_MAX_BYTES`.
 - `/api/auto-export/push` is skipped: the route reads the raw stream itself
@@ -51,8 +52,15 @@ UNCAPPED_PATHS: frozenset[str] = frozenset({
     "/api/auto-export/push",
 })
 
-# The only routes that take UploadFile (routes/sources.py).
-MULTIPART_UPLOAD_PREFIX = "/api/sources/"
+# The routes that take UploadFile (routes/sources.py). Add a path here when
+# a new upload route lands, or its uploads get the 1 MiB cap.
+MULTIPART_UPLOAD_PATHS: frozenset[str] = frozenset({
+    "/api/sources/photo",
+    "/api/sources/voice",
+    "/api/sources/pdf",
+    "/api/sources/ccda",
+    "/api/sources/auto-export",
+})
 
 # Free-text questions to the record (Ask, chat, topic follow-up, Episode
 # Intelligence). Far above any real question; keeps a near-1 MiB string out
@@ -115,7 +123,7 @@ class BodySizeLimitMiddleware:
         content_type = (_header(scope, b"content-type") or "").lower()
         if (
             content_type.startswith("multipart/form-data")
-            and path.startswith(MULTIPART_UPLOAD_PREFIX)
+            and (path.rstrip("/") or "/") in MULTIPART_UPLOAD_PATHS
         ):
             await self.app(scope, receive, send)
             return

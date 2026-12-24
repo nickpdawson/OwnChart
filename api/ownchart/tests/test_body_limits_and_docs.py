@@ -4,8 +4,8 @@
   dev/test (the openapi contract tests rely on that).
 - /api bodies over 1 MiB get a 413 before FastAPI parses them, whether or
   not Content-Length is declared and whatever the content type. Device bulk
-  pushes get 32 MiB; the auto-export push and multipart uploads under
-  /api/sources/ cap themselves.
+  pushes get 32 MiB; the auto-export push and the multipart upload routes
+  cap themselves.
 - Password fields and every free-text question field carry a max_length.
 """
 
@@ -205,15 +205,32 @@ def test_middleware_caps_a_body_longer_than_its_declared_length() -> None:
     assert sent[0]["status"] == 413
 
 
-def test_middleware_skips_multipart_uploads_only_under_sources() -> None:
+def test_middleware_skips_multipart_only_on_upload_routes() -> None:
     big = b"x" * (DEFAULT_JSON_MAX_BYTES + 1)
     multipart = [(b"content-type", b"multipart/form-data; boundary=z")]
     sent, body = _run({"path": "/api/sources/pdf", "headers": multipart}, [big])
     assert body == big
     assert sent[0]["status"] == 200
-    sent, body = _run({"path": "/api/ask", "headers": multipart}, [big])
-    assert body is None
-    assert sent[0]["status"] == 413
+    for path in ("/api/ask", "/api/sources/note"):
+        sent, body = _run({"path": path, "headers": multipart}, [big])
+        assert body is None, path
+        assert sent[0]["status"] == 413, path
+
+
+def test_upload_path_list_matches_the_upload_routes() -> None:
+    from ownchart.core.body_limit import MULTIPART_UPLOAD_PATHS
+    from ownchart.main import app
+    from ownchart.tests.conftest import iter_api_routes
+
+    upload_paths = set()
+    for path, route in iter_api_routes(app):  # type: ignore[no-untyped-call]
+        body_field = getattr(route, "body_field", None)
+        if body_field is None:
+            continue
+        annotation = str(getattr(route.endpoint, "__annotations__", {}))
+        if "UploadFile" in annotation:
+            upload_paths.add(path)
+    assert upload_paths == MULTIPART_UPLOAD_PATHS
 
 
 def test_middleware_ignores_non_api_and_get() -> None:
