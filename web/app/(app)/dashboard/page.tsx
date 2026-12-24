@@ -4,6 +4,7 @@ import { InsightCard } from "./InsightCard";
 import { LifeOverview } from "./LifeOverview";
 import { AiConsentNotice } from "../AiConsentNotice";
 import { AskQuestionButton } from "@/components/AskQuestionButton";
+import { formatSourceLabels } from "@/lib/formatSources";
 import {
   getDashboardStats,
   getHomeAiPartner,
@@ -62,7 +63,11 @@ function typeWord(e: HomeEvent): string {
 }
 
 function sourceNames(e: HomeEvent): string[] {
-  return e.sources.map((s) => s.source_label ?? "a source without a linked file");
+  return formatSourceLabels(e.sources.map((s) => s.source_label));
+}
+
+function recordCount(e: HomeEvent): number {
+  return e.sources.reduce((n, s) => n + s.record_count, 0);
 }
 
 export default async function DashboardPage() {
@@ -398,7 +403,7 @@ function Headline({
           , {fmtDate(h.date_start, "long")}.
         </p>
         <p className="mt-1 text-sm text-muted">
-          {typeWord(h)} · from {sourceNames(h).join(", ")}
+          {typeWord(h)} · from {sourceNames(h).join(", ") || "an unlinked source"}
           {h.added_at ? ` · added ${fmtDate(h.added_at)}` : ""}
         </p>
       </div>
@@ -435,6 +440,7 @@ function EventCards({ events }: { events: HomeEvent[] }) {
       {events.map((e) => {
         const status = DATE_STATUS_LABEL[e.date_status];
         const names = sourceNames(e);
+        const records = recordCount(e);
         return (
           <li key={e.key}>
             {/* docs/07 R3: opens the fact-context sidesheet via ?fact=. */}
@@ -462,14 +468,10 @@ function EventCards({ events }: { events: HomeEvent[] }) {
                 </p>
               )}
               <p className="mt-1 text-xs text-muted">
-                {names.length > 1
-                  ? `In ${names.length} sources: ${e.sources
-                      .map(
-                        (s, i) =>
-                          `${names[i]} (${s.record_count} record${s.record_count === 1 ? "" : "s"})`,
-                      )
-                      .join(", ")}`
-                  : `From ${names[0] ?? "an unlinked source"}`}
+                {`From ${names.length > 0 ? names.join(", ") : "an unlinked source"}`}
+                {e.sources.length > 1
+                  ? ` · ${records} record${records === 1 ? "" : "s"}`
+                  : ""}
                 {e.added_at ? ` · added ${fmtDate(e.added_at)}` : ""}
               </p>
             </a>

@@ -634,3 +634,175 @@ def test_fresh_env_secrets_not_in_ssh_argv(deploy: Deploy) -> None:
         assert value not in argv
         assert value not in r.stdout + r.stderr
     assert "first deploy, nothing to back up" in r.stdout
+
+
+# ---------------------------------------------------------------------------
+# Age-based retention and encryption at rest (ownchart#128)
+
+AGE_RECIPIENT = "age1" + "q" * 58
+
+# age shim: `age -r|-R <recipient> -o <out> <in>`. Writes the real age
+# header, the recipient and the plaintext length, never the plaintext.
+AGE_SHIM = r"""#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$SHIM_LOG_DIR/age_argv.log"
+[[ -n "${FAKE_AGE_FAIL:-}" ]] && { echo "age: error" >&2; exit 1; }
+out=""; rec=""
+while [[ $# -gt 1 ]]; do
+  case "$1" in
+    -r|-R) rec="$2"; shift 2 ;;
+    -o) out="$2"; shift 2 ;;
+    *) break ;;
+  esac
+done
+in="$1"
+printf 'age-encryption.org/v1\n-> %s %s\n' "$rec" "$(wc -c < "$in" | tr -d ' ')" > "$out"
+"""
+
+
+def _set_mtime_days_ago(p: Path, days: float) -> None:
+    import time
+
+    t = time.time() - days * 86400
+    os.utime(p, (t, t))
+
+
+def test_age_pruning_deletes_old_dumps_but_never_the_new_one(deploy: Deploy) -> None:
+    deploy.existing_db()
+    deploy.backups.mkdir(parents=True)
+    old = deploy.backups / "pre-deploy-20260101T000000Z.dump"
+    old.write_bytes(b"PGDMP old")
+    _set_mtime_days_ago(old, 45)
+    old_enc = deploy.backups / "pre-deploy-20260102T000000Z.dump.age"
+    old_enc.write_bytes(b"age-encryption.org/v1 old")
+    _set_mtime_days_ago(old_enc, 31)
+    recent = deploy.backups / "pre-deploy-20260103T000000Z.dump"
+    recent.write_bytes(b"PGDMP recent")
+    _set_mtime_days_ago(recent, 5)
+    unrelated = deploy.backups / "manual-export.dump"
+    unrelated.write_bytes(b"keep me")
+    _set_mtime_days_ago(unrelated, 400)
+
+    r = deploy.run()
+    assert r.returncode == 0, r.stderr
+    names = {p.name for p in deploy.backups.iterdir()}
+    assert old.name not in names
+    assert old_enc.name not in names
+    assert recent.name in names
+    assert unrelated.name in names
+    assert len(deploy.dumps()) == 2  # recent + the new one
+    assert "older than 30 days" in r.stdout
+
+
+def test_max_age_from_env_file_and_zero_turns_it_off(deploy: Deploy) -> None:
+    deploy.existing_db()
+    deploy.backups.mkdir(parents=True)
+    old = deploy.backups / "pre-deploy-20260101T000000Z.dump"
+    old.write_bytes(b"PGDMP old")
+    _set_mtime_days_ago(old, 400)
+    env_file = deploy.remote / "infra" / ".env"
+    env_file.write_text(env_file.read_text() + "OWNCHART_BACKUP_MAX_AGE_DAYS=0\n")
+    r = deploy.run()
+    assert r.returncode == 0, r.stderr
+    assert old.exists()
+    # Two runs can land in the same second; clear the first run's dump so
+    # the second does not refuse on a name clash.
+    for p in deploy.dumps():
+        if p != old:
+            p.unlink()
+
+    r = deploy.run(OWNCHART_BACKUP_MAX_AGE_DAYS="7")
+    assert r.returncode == 0, r.stderr
+    assert not old.exists()
+
+
+@pytest.mark.parametrize("value", ["-1", "abc", "07", "1; touch pwned"])
+def test_bad_max_age_rejected_before_dump(deploy: Deploy, value: str) -> None:
+    deploy.existing_db()
+    r = deploy.run(OWNCHART_BACKUP_MAX_AGE_DAYS=value)
+    assert r.returncode != 0
+    assert "OWNCHART_BACKUP_MAX_AGE_DAYS" in r.stderr
+    assert "PG_DUMP" not in deploy.events()
+    assert not deploy.compose_up_ran()
+    assert not (deploy.remote / "pwned").exists()
+
+
+def test_age_recipient_writes_only_an_encrypted_dump(deploy: Deploy) -> None:
+    deploy.existing_db()
+    _write_exec(deploy.bin / "age", AGE_SHIM)
+    r = deploy.run(OWNCHART_BACKUP_AGE_RECIPIENT=AGE_RECIPIENT)
+    assert r.returncode == 0, r.stderr
+    files = sorted(p.name for p in deploy.backups.iterdir())
+    assert len(files) == 1, files
+    assert files[0].startswith("pre-deploy-") and files[0].endswith(".dump.age")
+    data = (deploy.backups / files[0]).read_bytes()
+    assert data.startswith(b"age-encryption.org/v1")
+    assert b"GOODARCHIVE" not in data
+    assert stat.S_IMODE((deploy.backups / files[0]).stat().st_mode) == 0o600
+    # Verification ran on the plaintext before encryption.
+    events = deploy.events()
+    assert events.index("PG_RESTORE_CHECK") < next(
+        i for i, e in enumerate(events) if e.startswith("COMPOSE_UP")
+    )
+    assert f"-r {AGE_RECIPIENT}" in deploy.log("age_argv.log")
+
+
+def test_age_recipient_read_from_env_file(deploy: Deploy) -> None:
+    deploy.existing_db()
+    _write_exec(deploy.bin / "age", AGE_SHIM)
+    env_file = deploy.remote / "infra" / ".env"
+    env_file.write_text(
+        env_file.read_text() + f'OWNCHART_BACKUP_AGE_RECIPIENT="{AGE_RECIPIENT}"\n'
+    )
+    r = deploy.run()
+    assert r.returncode == 0, r.stderr
+    assert [p.suffix for p in deploy.backups.iterdir()] == [".age"]
+
+
+def test_age_failure_aborts_and_leaves_no_plaintext(deploy: Deploy) -> None:
+    deploy.existing_db()
+    _write_exec(deploy.bin / "age", AGE_SHIM)
+    r = deploy.run(OWNCHART_BACKUP_AGE_RECIPIENT=AGE_RECIPIENT, FAKE_AGE_FAIL="1")
+    assert r.returncode != 0
+    assert "age encryption failed" in r.stderr
+    assert not deploy.compose_up_ran()
+    assert list(deploy.backups.iterdir()) == []
+
+
+@pytest.mark.parametrize("value", ["not-a-key", "age1short", "relative/recipients.txt"])
+def test_bad_age_recipient_rejected_before_dump(deploy: Deploy, value: str) -> None:
+    deploy.existing_db()
+    _write_exec(deploy.bin / "age", AGE_SHIM)
+    r = deploy.run(OWNCHART_BACKUP_AGE_RECIPIENT=value)
+    assert r.returncode != 0
+    assert "OWNCHART_BACKUP_AGE_RECIPIENT" in r.stderr
+    assert "PG_DUMP" not in deploy.events()
+
+
+@pytest.mark.skipif(shutil.which("age") is not None, reason="a real age binary is installed")
+def test_missing_age_binary_rejected_before_dump(deploy: Deploy) -> None:
+    deploy.existing_db()
+    r = deploy.run(OWNCHART_BACKUP_AGE_RECIPIENT=AGE_RECIPIENT)
+    assert r.returncode != 0
+    assert "age binary is not installed" in r.stderr
+    assert "PG_DUMP" not in deploy.events()
+
+
+def test_encryption_needs_more_free_space_than_a_plain_dump(deploy: Deploy) -> None:
+    # 400 KB last dump, 800 KB free: enough for 1.5x, not for 2.5x.
+    deploy.existing_db()
+    deploy.backups.mkdir(parents=True)
+    (deploy.backups / "pre-deploy-20260101T000000Z.dump").write_bytes(b"PGDMP" + b"x" * 400_000)
+    _write_exec(
+        deploy.bin / "df",
+        "#!/usr/bin/env bash\necho 'Filesystem 1024-blocks Used Available Capacity Mounted'\n"
+        "echo 'fake 9000 8200 800 90% /'\n",
+    )
+    _write_exec(deploy.bin / "age", AGE_SHIM)
+    r = deploy.run(OWNCHART_BACKUP_AGE_RECIPIENT=AGE_RECIPIENT)
+    assert r.returncode != 0
+    assert "2.5x the last dump" in r.stderr
+    assert "PG_DUMP" not in deploy.events()
+
+    r = deploy.run()
+    assert r.returncode == 0, r.stderr
+    assert "PG_DUMP" in deploy.events()

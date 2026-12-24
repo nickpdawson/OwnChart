@@ -53,6 +53,8 @@ When you enable AI features on your server:
 - Each call creates a local audit record (`ModelRun`) on your server. We do not see it.
 - That LLM provider's privacy policy then governs whatever you sent. The project does not have a relationship with those providers on your behalf.
 
+Backups made by the deploy script. Each `infra/deploy.sh` run writes a full database dump to `data/backups/` on your server before it migrates, as a rollback point. A dump holds the whole database, health data included. Pruning runs only when you deploy: each run keeps the newest 14 dumps (`OWNCHART_BACKUP_KEEP`) and deletes any older than 30 days (`OWNCHART_BACKUP_MAX_AGE_DAYS`, 0 turns the age limit off). A server that goes months without a deploy keeps its last dumps that long; delete them from `data/backups/` by hand if that matters to you. Dumps are plain files readable only by the deploying user unless you set `OWNCHART_BACKUP_AGE_RECIPIENT` to an [age](https://age-encryption.org) public key in the server's `infra/.env`; from then on each new dump is encrypted to that key and no plaintext copy of it is kept. Plain dumps made before you turned encryption on stay until they are pruned. Keep the matching private key off the server, or a restore is impossible. Deleting your account removes your data from the live database, but a dump taken earlier keeps it until the dump ages out or you delete it.
+
 ## What `demo.ownchart.me` handles
 
 This is the one surface where Shift Human LLC operates a service that touches user activity. It has been kept deliberately minimal:
