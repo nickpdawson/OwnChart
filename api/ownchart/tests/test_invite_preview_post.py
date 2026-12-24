@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from ownchart.core.security import (
     generate_invite_token,
@@ -257,33 +258,56 @@ def test_post_preview_missing_token_422(app_fixture):
 
 
 # ---------------------------------------------------------------------------
-# GET and POST share the SAME per-IP rate-limit bucket
+# GET is retired (#126): always 410, never looks the token up, never
+# spends the POST variant's rate-limit budget.
 
 
-def test_get_and_post_preview_share_rate_limit_bucket(app_fixture, monkeypatch):
+def test_get_preview_is_retired_and_ignores_the_token(
+    app_fixture: Any, monkeypatch: Any, capsys: Any,
+) -> None:
     from ownchart.core.config import get_settings
 
-    # Tighten the cap so we can cross it in a few calls. The route reads
-    # this off the cached Settings singleton; monkeypatch restores it.
+    s = get_settings()
+    monkeypatch.setattr(s, "rate_limit_invite_preview_max_attempts", 2)
+
+    token = generate_invite_token()
+    live = _invite(token, create_new_record=True)
+    make_client: Any = _client
+    fake: Any = _FakeSession
+    c = make_client(app_fixture, fake(execute_rows=[live]))
+    ip = {"X-Forwarded-For": "203.0.113.78"}
+    capsys.readouterr()
+
+    for _ in range(4):
+        r = c.get("/api/invitations/preview", params={"token": token}, headers=ip)
+        assert r.status_code == 410, r.text
+        assert r.json()["detail"]["code"] == "endpoint_retired"
+        assert token not in r.text
+
+    # The GETs above did not count against the POST bucket.
+    ok = c.post("/api/invitations/preview", json={"token": token}, headers=ip)
+    assert ok.status_code == 200, ok.text
+
+    captured = capsys.readouterr()
+    assert token not in captured.out + captured.err
+
+
+def test_post_preview_rate_limited_per_ip(app_fixture: Any, monkeypatch: Any) -> None:
+    from ownchart.core.config import get_settings
+
     s = get_settings()
     monkeypatch.setattr(s, "rate_limit_invite_preview_max_attempts", 3)
 
-    c = _client(app_fixture, _FakeSession(execute_rows=[]))
-    ip = {"X-Forwarded-For": "203.0.113.77"}  # one fixed IP across the run
+    make_client: Any = _client
+    fake: Any = _FakeSession
+    c = make_client(app_fixture, fake(execute_rows=[]))
+    ip = {"X-Forwarded-For": "203.0.113.77"}
     tok = generate_invite_token()
-
-    # 3 allowed attempts, split across GET and POST → they must draw from
-    # the same (bucket, IP) counter.
-    r1 = c.get("/api/invitations/preview", params={"token": tok}, headers=ip)
-    r2 = c.post("/api/invitations/preview", json={"token": tok}, headers=ip)
-    r3 = c.get("/api/invitations/preview", params={"token": tok}, headers=ip)
-    assert [r1.status_code, r2.status_code, r3.status_code] == [410, 410, 410], (
-        r1.text, r2.text, r3.text,
-    )
-
-    # The 4th attempt (a POST) is blocked because GET calls already spent
-    # the shared budget. If GET/POST used separate buckets, POST's own
-    # count would be 2 here and this would be a 410, not a 429.
+    codes = [
+        c.post("/api/invitations/preview", json={"token": tok}, headers=ip).status_code
+        for _ in range(3)
+    ]
+    assert codes == [410, 410, 410]
     r4 = c.post("/api/invitations/preview", json={"token": tok}, headers=ip)
     assert r4.status_code == 429, r4.text
     assert r4.json()["detail"]["code"] == "rate_limited"

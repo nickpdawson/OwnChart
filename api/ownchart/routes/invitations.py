@@ -15,10 +15,19 @@ single-use invite, copies the URL out of band, invitee registers."
                                     shape for the accept page. LINK-01:
                                     body-not-query so the token never
                                     lands in access logs.
-  GET    /api/invitations/preview   UNAUTH. DEPRECATED — same as the
-                                    POST variant but takes ?token=...
-                                    (leaks into access logs). Remove
-                                    once iOS 1.3 uses POST.
+  GET    /api/invitations/preview   RETIRED (#126). Always 410; the
+                                    query-string token leaked into
+                                    access logs.
+  GET    /api/invitations/records/{record_id}/members
+                                    Owner-only. Active members of a
+                                    record (#117).
+  DELETE /api/invitations/records/{record_id}/members/{membership_id}
+                                    Owner-only. Revoke a membership;
+                                    never the last owner, never
+                                    yourself (#117).
+
+The member routes live on this router because it already owns record
+sharing, and main.py mounts it at /api/invitations.
 
 Acceptance happens in `routes/auth.py::register` — the register
 route consumes `invite_token` and runs the membership/record
@@ -47,7 +56,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.agreements import record_agreement_acceptance
@@ -68,7 +77,7 @@ from ..core.security import (
 )
 from ..models.audit_event import AuditEvent
 from ..models.invitation import Invitation
-from ..models.membership import Membership
+from ..models.membership import Membership, role_rank
 from ..models.person_record import PersonRecord
 from ..models.user import User
 from .auth import _consume_invite
@@ -703,20 +712,215 @@ async def preview_invitation_post(
     return await _resolve_invite_preview(body.token, request, db)
 
 
-@router.get("/preview")
-async def preview_invitation(
-    token: str,
-    request: Request,
-    db: AsyncSession = Depends(get_session),
-) -> InvitePreviewResponse:
-    """DEPRECATED — use `POST /api/invitations/preview` (LINK-01).
+@router.get("/preview", status_code=status.HTTP_410_GONE)
+async def preview_invitation_retired() -> None:
+    """RETIRED (#126) — use `POST /api/invitations/preview` (LINK-01).
 
-    The token rides in the query string here, which leaks it into
-    reverse-proxy / access logs. Kept only until the iOS 1.3 client
-    switches to the POST/body variant; remove this route once iOS 1.3
-    has shipped and no client calls GET .../preview anymore.
+    The GET variant took the token in the query string, which leaked it
+    into reverse-proxy and access logs. Web and iOS both use the POST
+    body now. The route stays registered so an old client gets a clear
+    410 instead of a 405; it never reads the query string, so no token
+    is looked up, rate-counted or logged here.
     """
-    return await _resolve_invite_preview(token, request, db)
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail={
+            "code": "endpoint_retired",
+            "message": (
+                "This preview endpoint was retired. Update the app and "
+                "open the invite link again."
+            ),
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Record members  (owner-only)  — #117
+
+
+class MemberOut(BaseModel):
+    """One active membership on a record, as an owner sees it."""
+    id: str
+    user_id: str
+    email: str
+    display_name: str | None
+    role: str
+    granted_at: datetime
+    # True for the caller's own membership.
+    is_self: bool
+    # True for the person whose own record this is (a self record's
+    # creator). They cannot be removed from it.
+    is_record_subject: bool
+
+
+def _record_subject_id(record: PersonRecord | None) -> uuid.UUID | None:
+    """The user whose own record this is, if it is a self record."""
+    if record is None or not record.is_self:
+        return None
+    return record.created_by_user_id
+
+
+def _not_owner() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={
+            "code": "not_owner_of_record",
+            "message": "Only owners of this record can manage who has access.",
+        },
+    )
+
+
+@router.get("/records/{record_id}/members")
+async def list_record_members(
+    record_id: uuid.UUID,
+    ctx: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_session),
+) -> list[MemberOut]:
+    """Active members of a record the caller owns.
+
+    Any record the caller owns, not only the active one, so Settings ->
+    Records can show every shared record on one page. Instance admins
+    get no special view: membership lists are the owners' business.
+    """
+    if not await _user_owns_record(db, ctx.user.id, record_id):
+        raise _not_owner()
+    record = await db.get(PersonRecord, record_id)
+    subject_id = _record_subject_id(record)
+    rows = (await db.execute(
+        select(Membership, User)
+        .join(User, User.id == Membership.user_id)
+        .where(Membership.person_record_id == record_id)
+        .where(Membership.revoked_at.is_(None))
+        .order_by(Membership.created_at.asc(), Membership.id.asc())
+    )).all()
+    members = [
+        MemberOut(
+            id=str(m.id),
+            user_id=str(u.id),
+            email=u.email,
+            display_name=u.display_name,
+            role=m.role,
+            granted_at=m.accepted_at or m.created_at,
+            is_self=u.id == ctx.user.id,
+            is_record_subject=u.id == subject_id,
+        )
+        for m, u in rows
+    ]
+    # Owners first, then caregivers, then viewers; join order within a role.
+    members.sort(key=lambda m: -role_rank(m.role))
+    return members
+
+
+@router.delete("/records/{record_id}/members/{membership_id}")
+async def revoke_record_member(
+    record_id: uuid.UUID,
+    membership_id: uuid.UUID,
+    ctx: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_session),
+) -> dict[str, object]:
+    """Revoke one membership on a record the caller owns.
+
+    Sets `revoked_at`; the row stays for the audit trail. The revoked
+    user loses access on their next request (AuthContext re-checks
+    membership every time) and no longer counts as an owner when either
+    side deletes their account.
+
+    Pending invitations the revoked member created for this record are
+    revoked in the same transaction, so they cannot use one to get back in.
+
+    409 `last_owner` when the target is the record's only active owner,
+    409 `cannot_revoke_self` for the caller's own membership,
+    409 `record_subject_protected` for the person whose own record this
+    is (patient agency: a co-owner cannot lock the patient out), 404 when
+    the membership is not an active member of this record.
+    """
+    # Lock the record's active memberships so two owners revoking each
+    # other at once cannot leave the record with no owner.
+    active = list((await db.execute(
+        select(Membership)
+        .where(Membership.person_record_id == record_id)
+        .where(Membership.revoked_at.is_(None))
+        .order_by(Membership.id)
+        .with_for_update()
+    )).scalars().all())
+    if not any(
+        m.user_id == ctx.user.id and m.role == "owner" for m in active
+    ):
+        raise _not_owner()
+    target = next((m for m in active if m.id == membership_id), None)
+    if target is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "membership_not_found",
+                "message": "That person is not an active member of this record.",
+            },
+        )
+    owners = [m for m in active if m.role == "owner"]
+    if target.role == "owner" and len(owners) <= 1:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "last_owner",
+                "message": "A record must keep at least one owner.",
+            },
+        )
+    if target.user_id == ctx.user.id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "cannot_revoke_self",
+                "message": (
+                    "You can't remove your own access here. Ask another "
+                    "owner to remove you."
+                ),
+            },
+        )
+
+    record = await db.get(PersonRecord, record_id)
+    if target.user_id == _record_subject_id(record):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "record_subject_protected",
+                "message": (
+                    "This is their own record. They can't be removed from it."
+                ),
+            },
+        )
+
+    now = datetime.now(UTC)
+    target_id, target_role = str(target.id), target.role
+    target.revoked_at = now
+    pending = await db.execute(
+        update(Invitation)
+        .where(Invitation.target_person_record_id == record_id)
+        .where(Invitation.created_by_user_id == target.user_id)
+        .where(Invitation.accepted_at.is_(None))
+        .where(Invitation.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    invites_revoked = int(getattr(pending, "rowcount", 0) or 0)
+    db.add(AuditEvent(
+        user_id=ctx.user.id,
+        person_record_id=record_id,
+        event_type="membership_revoked",
+        subject_type="membership",
+        subject_id=target_id,
+        detail={
+            "revoked_user_id": str(target.user_id),
+            "role": target_role,
+            "invitations_revoked": invites_revoked,
+        },
+    ))
+    await db.commit()
+    log.info(
+        "membership_revoked",
+        membership_id=target_id,
+        person_record_id=str(record_id),
+        role=target_role,
+    )
+    return {"ok": True, "id": target_id, "status": "revoked"}
 
 
 # ---------------------------------------------------------------------------

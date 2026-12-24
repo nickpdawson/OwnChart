@@ -114,7 +114,10 @@ rsyncs it to the host, then on the host:
 1. builds the images (skipped with `--no-build`);
 2. takes a verified `pg_dump` (`infra/pre-deploy-backup.sh`) into
    `data/backups/pre-deploy-<UTC stamp>.dump`, keeping the newest 14
-   (`OWNCHART_BACKUP_KEEP`);
+   (`OWNCHART_BACKUP_KEEP`) and deleting any older than 30 days
+   (`OWNCHART_BACKUP_MAX_AGE_DAYS`); with `OWNCHART_BACKUP_AGE_RECIPIENT`
+   set in the host's `infra/.env` the dump is age-encrypted to
+   `pre-deploy-<UTC stamp>.dump.age` instead;
 3. starts `postgres` alone (`up -d --wait postgres`; compose recreates it
    only when its image, config or networks changed), then runs
    `alembic upgrade head` in the one-shot `migrate` container;
@@ -303,7 +306,11 @@ push-to-tag deploys with no on-host build. **Recommended next step.**
 - Migrations are **forward-only** — coordinate any schema-breaking change with the deploy; there's no auto-downgrade.
 - Every `deploy.sh` run writes a verified pre-deploy dump to
   `data/backups/pre-deploy-<UTC stamp>.dump` (custom format) and keeps the
-  newest 14. These live on the same disk as the database. **Nightly off-host
+  newest 14, deleting any older than 30 days. Both limits and optional age
+  encryption are set in the host's `infra/.env` (`OWNCHART_BACKUP_KEEP` is
+  read on the workstation; `OWNCHART_BACKUP_MAX_AGE_DAYS` and
+  `OWNCHART_BACKUP_AGE_RECIPIENT` on the host — see the header of
+  `infra/pre-deploy-backup.sh`). These live on the same disk as the database. **Nightly off-host
   backups are still NOT configured** (see §9). This is the top gap for a
   prod-beta.
 
@@ -321,6 +328,12 @@ the new schema. Restoring one of those and redeploying the old tag fails at
 the newest dump whose revision equals the previous release's head
 (`git ls-tree --name-only <previous tag> api/alembic/versions/ | tail -n 1` on
 your workstation; the revision is that file name without `.py`).
+
+If the dumps are encrypted (`*.dump.age`), decrypt the one you want first,
+with the private key you keep off the host, into a file only you can read,
+and delete the plaintext when the restore is done:
+`(umask 077; age -d -i ~/ownchart-backup-key.txt data/backups/pre-deploy-<UTC stamp>.dump.age > data/backups/restore.dump)`.
+The listing loop below then works on the decrypted file.
 
 ```bash
 dc() { docker compose -f infra/docker-compose.yml --env-file infra/.env "$@"; }

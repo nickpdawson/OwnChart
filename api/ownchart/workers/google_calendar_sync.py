@@ -50,6 +50,7 @@ from ..core.crypto import decrypt_str, encrypt
 from ..core.db import SessionLocal
 from ..core.error_sanitize import safe_error_summary
 from ..core.logger import get_logger
+from ..core.record_access import active_write_membership
 from ..ingest.calendar_eventkit import (
     IOSEventKitEvent,
     redact_event_for_storage,
@@ -64,6 +65,7 @@ from ..ingest.google_calendar import (
 from ..models.calendar_event import CalendarEvent
 from ..models.calendar_oauth_credential import CalendarOAuthCredential
 from ..models.calendar_source import CalendarSource
+from ..models.user import User
 
 log = get_logger("ownchart.workers.google_calendar_sync")
 
@@ -77,6 +79,28 @@ _HISTORY_DELTAS: dict[str, timedelta | None] = {
     "all": None,  # caller treats None as "go far back enough"
 }
 _FORWARD_WINDOW = timedelta(days=365)  # mirror iOS 12-month forward
+
+
+async def _credential_owner_may_write(
+    db: Any, cred: CalendarOAuthCredential, record_id: uuid.UUID,
+) -> bool:
+    """Whether the user who connected this Google account may still
+    write into the record (#136).
+
+    The credential was minted while the user had caregiver+ access. Since
+    then the membership can be revoked or downgraded, the user disabled,
+    or the record disconnected; any of those stops the sync. A source
+    bound to a different record than its credential is refused too.
+    """
+    if cred.person_record_id != record_id:
+        return False
+    user = await db.get(User, cred.user_id)
+    if user is None or user.disabled:
+        return False
+    membership = await active_write_membership(
+        db, user_id=cred.user_id, person_record_id=record_id,
+    )
+    return membership is not None
 
 
 async def sync_google_calendar_source(
@@ -109,6 +133,11 @@ async def sync_google_calendar_source(
                 credential_status=cred.status if cred else None,
             )
             return {"error": "credential_not_connected"}
+        if not await _credential_owner_may_write(
+            db, cred, src.person_record_id,
+        ):
+            log.warning("google_sync_access_revoked", source_id=source_id)
+            return {"error": "access_revoked"}
 
         # Capture record_id + decrypted refresh token while attached;
         # we exit the session before the Google calls.
@@ -218,6 +247,16 @@ async def sync_google_calendar_source(
     tombstoned_count = 0
     upsert_now = datetime.now(UTC)
     async with SessionLocal() as db:
+        # Access can change during the Google round trips; check again
+        # before anything lands in the record.
+        cred_now = await db.get(CalendarOAuthCredential, cred.id)
+        if (
+            cred_now is None
+            or cred_now.status != "connected"
+            or not await _credential_owner_may_write(db, cred_now, record_id)
+        ):
+            log.warning("google_sync_access_revoked", source_id=source_id)
+            return {"error": "access_revoked"}
         for raw_ev in events:
             wire = google_event_to_wire(raw_ev)
             if not wire.get("external_id") or not wire.get("start_at"):

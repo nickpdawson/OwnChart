@@ -4,7 +4,9 @@ Five endpoints, all under /api/exports/*, all wired through the
 Slice 1 perimeter (AuthContext + require_role + person_record_id
 stamping + cross-record 404):
 
-  POST   /api/exports                 caregiver+ — request a new export
+  POST   /api/exports                 caregiver+ — request a new export;
+                                      a caregiver also confirms their
+                                      password (#128)
   GET    /api/exports                 viewer+    — list active exports
   GET    /api/exports/{id}            viewer+    — one export's metadata
   GET    /api/exports/{id}/download   viewer+    — stream a rendered file
@@ -37,7 +39,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -45,6 +47,8 @@ from ..core.auth_context import AuthContext, require_role
 from ..core.config import get_settings
 from ..core.db import get_session
 from ..core.demo_session import apply_demo_session_scope, demo_session_matches
+from ..core.rate_limit import enforce_rate_limit
+from ..core.security import verify_password
 from ..exports import (
     EXPORT_DELETED,
     EXPORT_DOWNLOADED,
@@ -114,6 +118,10 @@ class CreateExportRequest(BaseModel):
         "ownchart_json", "txt", "pictal_json", "all"
     ] = "all"
     filters: ExportFilters = Field(default_factory=ExportFilters)
+    # Required when the caller is not an owner of the record (#128).
+    # SecretStr keeps it out of reprs and logs. A value over max_length
+    # comes back in FastAPI's 422 body, to the same client that sent it.
+    current_password: SecretStr | None = Field(default=None, max_length=1024)
 
 
 class ExportFileOut(BaseModel):
@@ -335,6 +343,50 @@ async def _emit_audit(
     ))
 
 
+def _password_matches(plain: str, hashed: str) -> bool:
+    try:
+        return verify_password(plain, hashed)
+    except Exception:  # noqa: BLE001 - a malformed stored hash is a mismatch
+        return False
+
+
+async def _confirm_export_password(
+    request: Request, ctx: AuthContext, password: SecretStr | None,
+) -> None:
+    """A full export copies the whole record off the instance. Owners can
+    take one directly; anyone else with export rights (caregivers) must
+    confirm their password, so a stolen session or an unlocked device is
+    not enough to walk off with someone else's record (#128)."""
+    if ctx.active_role == "owner":
+        return
+    if password is None or not password.get_secret_value():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "password_required",
+                "message": (
+                    "Enter your password to export a record you do not own."
+                ),
+            },
+        )
+    _s = get_settings()
+    await enforce_rate_limit(
+        request,
+        bucket="export_password_recheck",
+        max_attempts=_s.rate_limit_auth_max_attempts,
+        window_seconds=_s.rate_limit_auth_window_seconds,
+        identifier=f"user:{ctx.user.id}",
+    )
+    if not _password_matches(password.get_secret_value(), ctx.user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "invalid_current_password",
+                "message": "Current password is incorrect.",
+            },
+        )
+
+
 # ---------------------------------------------------------------------------
 # POST /api/exports — create + (skeleton) run inline
 
@@ -359,8 +411,11 @@ async def create_export(
     ``pending``/``running`` and the client polls GET /api/exports.
 
     429 when the record already has MAX_IN_FLIGHT_PER_RECORD exports
-    pending or running.
+    pending or running. 403 ``password_required`` /
+    ``invalid_current_password`` when a non-owner omits or mistypes
+    ``current_password``.
     """
+    await _confirm_export_password(request, ctx, body.current_password)
     # Ids are read up front: the handler ends transactions below, and
     # ctx's ORM rows belong to this session.
     record_id = ctx.active_record_id
