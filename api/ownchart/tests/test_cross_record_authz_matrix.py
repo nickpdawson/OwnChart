@@ -72,7 +72,7 @@ NOT_RECORD_SCOPED: dict[tuple[str, str], str] = {
     ("GET", "/api/llm-providers/usage"): "caller's own usage",
     ("GET", "/api/instance/info"): "public instance metadata",
     ("POST", "/api/invitations/preview"): "invite-token auth",
-    ("GET", "/api/invitations/preview"): "invite-token auth",
+    ("GET", "/api/invitations/preview"): "retired (#126); always 410, reads nothing",
     ("POST", "/api/invitations/accept"): "invite-token auth",
 }
 

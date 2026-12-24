@@ -61,7 +61,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi.routing import APIRoute
-from sqlalchemy import event, text
+from sqlalchemy import event, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -518,6 +518,11 @@ async def _seed_record(
     )
     s.add(llm)
     await s.flush()
+    owner_membership = (await s.execute(
+        select(Membership)
+        .where(Membership.user_id == owner.id)
+        .where(Membership.person_record_id == rec.id)
+    )).scalar_one()
 
     out.ids = {
         "source_id": str(src.id),
@@ -540,6 +545,7 @@ async def _seed_record(
         "device_token_id": str(device.id),
         "llm_cred_id": str(llm.id),
         "record_id": str(rec.id),
+        "membership_id": str(owner_membership.id),
     }
     return out
 
@@ -873,6 +879,7 @@ VIEWER_WRITES = [
     "POST /api/discover/{item_id:path}/undismiss",
     "POST /api/invitations",
     "DELETE /api/invitations/{invitation_id}",
+    "DELETE /api/invitations/records/{record_id}/members/{membership_id}",
     "POST /api/ask",
 ]
 
@@ -1189,6 +1196,13 @@ PROBES: list[Probe] = [
                                        "target_person_record_id": "{record_id}",
                                        "role": "owner"}, control=False,
           covers=("body:target_person_record_id",)),
+    # Members of another record: B owns only B. With B's record id and A's
+    # membership id, the membership is not in that record (404).
+    Probe("GET", "/api/invitations/records/{record_id}/members"),
+    Probe("DELETE", "/api/invitations/records/{record_id}/members/{membership_id}",
+          control=False),
+    Probe("DELETE", "/api/invitations/records/{record_id}/members/{membership_id}",
+          control=False, mix=(("record_id", "b"),)),
     Probe("DELETE", "/api/auth/device/tokens/{device_token_id}", control=False,
           route="/api/auth/device/tokens/{token_id}"),
     Probe("DELETE", "/api/llm-providers/credentials/{llm_cred_id}", control=False,

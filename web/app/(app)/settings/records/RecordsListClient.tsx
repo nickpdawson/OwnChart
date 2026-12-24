@@ -3,6 +3,7 @@
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import type { Membership } from "@/lib/api";
+import { RecordMembersPanel } from "./RecordMembersPanel";
 
 // Management view of the user's memberships. Reuses the same
 // POST /api/auth/set-active-record endpoint as the sidebar
@@ -33,6 +34,7 @@ export function RecordsListClient({
   const router = useRouter();
   const [switching, setSwitching] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [managing, setManaging] = useState<string | null>(null);
 
   async function switchTo(id: string) {
     if (switching) return;
@@ -81,41 +83,62 @@ export function RecordsListClient({
       {memberships.map((m) => {
         const isActive = m.person_record_id === activeRecordId;
         const isSwitching = switching === m.person_record_id;
+        const isManaging = managing === m.person_record_id;
         return (
           <div
             key={m.person_record_id}
             className={
-              "flex items-start justify-between gap-4 rounded-md border bg-surface p-4 " +
+              "rounded-md border bg-surface p-4 " +
               (isActive ? "border-evidence/40" : "border-muted/15")
             }
           >
-            <div className="min-w-0 flex-1">
-              <p className="truncate font-medium text-ink">{m.display_name}</p>
-              <p className="mt-0.5 text-sm text-muted">
-                {roleLabel(m.role)}
-                {m.is_self && " · This is your record"}
-              </p>
-              <p className="mt-1 text-xs text-muted">{roleBlurb(m.role)}</p>
+            <div className="flex items-start justify-between gap-4">
+              <div className="min-w-0 flex-1">
+                <p className="truncate font-medium text-ink">{m.display_name}</p>
+                <p className="mt-0.5 text-sm text-muted">
+                  {roleLabel(m.role)}
+                  {m.is_self && " · This is your record"}
+                </p>
+                <p className="mt-1 text-xs text-muted">{roleBlurb(m.role)}</p>
+                {m.role === "owner" && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setManaging(isManaging ? null : m.person_record_id)
+                    }
+                    aria-expanded={isManaging}
+                    className="mt-2 text-xs text-accent hover:underline"
+                  >
+                    {isManaging ? "Hide who has access" : "Manage who has access"}
+                  </button>
+                )}
+              </div>
+              <div className="shrink-0">
+                {isActive ? (
+                  <span
+                    aria-label="Currently active"
+                    className="rounded-md border border-evidence/30 bg-evidence/10 px-3 py-1.5 text-xs font-medium text-evidence"
+                  >
+                    Active
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => switchTo(m.person_record_id)}
+                    disabled={isSwitching || switching !== null}
+                    className="rounded-md border border-muted/30 px-3 py-1.5 text-sm transition-colors hover:border-muted/60 hover:text-ink disabled:opacity-60"
+                  >
+                    {isSwitching ? "Switching…" : "Switch to"}
+                  </button>
+                )}
+              </div>
             </div>
-            <div className="shrink-0">
-              {isActive ? (
-                <span
-                  aria-label="Currently active"
-                  className="rounded-md border border-evidence/30 bg-evidence/10 px-3 py-1.5 text-xs font-medium text-evidence"
-                >
-                  Active
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => switchTo(m.person_record_id)}
-                  disabled={isSwitching || switching !== null}
-                  className="rounded-md border border-muted/30 px-3 py-1.5 text-sm transition-colors hover:border-muted/60 hover:text-ink disabled:opacity-60"
-                >
-                  {isSwitching ? "Switching…" : "Switch to"}
-                </button>
-              )}
-            </div>
+            {isManaging && (
+              <RecordMembersPanel
+                recordId={m.person_record_id}
+                recordName={m.display_name}
+              />
+            )}
           </div>
         );
       })}

@@ -64,6 +64,9 @@ export function InvitePanel({
   );
   const [proposedRecordName, setProposedRecordName] = useState("");
   const [role, setRole] = useState<InviteRole>("caregiver");
+  // Inviting a co-owner of an existing record needs an explicit OK
+  // (ownchart#117): a co-owner keeps the record if you delete your account.
+  const [ownerConfirmed, setOwnerConfirmed] = useState(false);
   const [expiry, setExpiry] = useState<InviteExpiryPreset>("7d");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -74,12 +77,18 @@ export function InvitePanel({
   const canTargetExisting = ownerRecords.length > 0;
   // Lock the role to 'owner' when creating a new record.
   const effectiveRole: InviteRole = targetKind === "new_record" ? "owner" : role;
+  const needsOwnerConfirm =
+    targetKind === "existing_record" && effectiveRole === "owner";
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
     if (targetKind === "existing_record" && !targetRecordId) {
       setError("Pick which record this person joins.");
+      return;
+    }
+    if (needsOwnerConfirm && !ownerConfirmed) {
+      setError("Confirm that you understand what an owner can do, or pick another role.");
       return;
     }
     setBusy(true);
@@ -122,6 +131,7 @@ export function InvitePanel({
       // Reset the form for the next invite.
       setEmail("");
       setProposedRecordName("");
+      setOwnerConfirmed(false);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -298,7 +308,10 @@ export function InvitePanel({
                   name="target_kind"
                   value="existing_record"
                   checked={targetKind === "existing_record"}
-                  onChange={() => setTargetKind("existing_record")}
+                  onChange={() => {
+                    setTargetKind("existing_record");
+                    setOwnerConfirmed(false);
+                  }}
                   disabled={!canTargetExisting}
                   className="mt-1"
                 />
@@ -318,7 +331,10 @@ export function InvitePanel({
                   name="target_kind"
                   value="new_record"
                   checked={targetKind === "new_record"}
-                  onChange={() => setTargetKind("new_record")}
+                  onChange={() => {
+                    setTargetKind("new_record");
+                    setOwnerConfirmed(false);
+                  }}
                   className="mt-1"
                 />
                 <span>
@@ -346,7 +362,10 @@ export function InvitePanel({
                 <select
                   id="invite-target"
                   value={targetRecordId}
-                  onChange={(e) => setTargetRecordId(e.target.value)}
+                  onChange={(e) => {
+                    setTargetRecordId(e.target.value);
+                    setOwnerConfirmed(false);
+                  }}
                   className="mt-1 w-full rounded-md border border-muted/30 bg-bg/40 px-3 py-2 text-sm"
                 >
                   {ownerRecords.map((r) => (
@@ -366,7 +385,10 @@ export function InvitePanel({
                 <select
                   id="invite-role"
                   value={role}
-                  onChange={(e) => setRole(e.target.value as InviteRole)}
+                  onChange={(e) => {
+                    setRole(e.target.value as InviteRole);
+                    setOwnerConfirmed(false);
+                  }}
                   className="mt-1 w-full rounded-md border border-muted/30 bg-bg/40 px-3 py-2 text-sm"
                 >
                   <option value="viewer">Viewer (read-only)</option>
@@ -374,6 +396,26 @@ export function InvitePanel({
                   <option value="owner">Owner (full control)</option>
                 </select>
               </div>
+              {needsOwnerConfirm && (
+                <div className="rounded-md border border-caution/30 bg-caution/5 p-3 text-sm text-caution">
+                  <p id="invite-owner-warning">
+                    An owner has full control and can keep this record
+                    even if you delete your account. They can also invite
+                    others and remove other members&apos; access.
+                  </p>
+                  <label className="mt-2 flex items-start gap-2 text-ink">
+                    <input
+                      type="checkbox"
+                      checked={ownerConfirmed}
+                      onChange={(e) => setOwnerConfirmed(e.target.checked)}
+                      aria-describedby="invite-owner-warning"
+                      required
+                      className="mt-0.5"
+                    />
+                    <span>I understand. Make this person an owner.</span>
+                  </label>
+                </div>
+              )}
             </>
           )}
 
