@@ -234,6 +234,39 @@ function NavList({
           </div>
         </nav>
       )}
+      <div className="mt-6 border-t border-muted/10 pt-4">
+        <SignOutAction />
+      </div>
     </>
+  );
+}
+
+// The server bumps the session version on sign-out, so every copy of the
+// cookie stops working, not only this browser's (ownchart#120). A full page
+// load to /login drops any client state still holding record data.
+function SignOutAction() {
+  const [busy, setBusy] = useState(false);
+
+  async function signOut() {
+    setBusy(true);
+    try {
+      await fetch("/api/auth/logout", { method: "POST", credentials: "include" });
+    } catch {
+      // Navigate anyway. If the request never reached the server the
+      // session is still live and Sign out can be retried.
+    }
+    window.location.assign("/login");
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={signOut}
+      disabled={busy}
+      aria-busy={busy}
+      className="ml-3 block w-[calc(100%-0.75rem)] rounded-md px-3 py-2 text-left text-sm text-muted transition-colors hover:bg-bg hover:text-ink disabled:opacity-60"
+    >
+      {busy ? "Signing out…" : "Sign out"}
+    </button>
   );
 }

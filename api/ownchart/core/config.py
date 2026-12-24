@@ -179,6 +179,15 @@ class Settings(BaseSettings):
     # (an attacker probing tokens), so it gets its own, tighter bucket.
     rate_limit_invite_preview_max_attempts: int = Field(default=20)
     rate_limit_invite_preview_window_seconds: int = Field(default=300)
+    # Host name of the web container that proxies browser /api/* calls to
+    # the api (compose sets OWNCHART_TRUSTED_WEB_HOST=web). Its address is
+    # resolved and trusted as a proxy hop, so per-IP limits read the
+    # browser's address from X-Forwarded-For instead of putting every
+    # browser in the web container's bucket (ownchart#115). Empty = not
+    # trusted. The web port must then only be reachable through your
+    # reverse proxy: a client talking to it directly can set its own
+    # X-Forwarded-For.
+    trusted_web_host: str = Field(default="")
 
     # --- Demo AI budget (G-1 — public-demo Ask/EI cost guardrail) -------
     #
@@ -193,6 +202,8 @@ class Settings(BaseSettings):
     # one NAT/office can't drain the whole day for everyone behind it.
     demo_ai_daily_cap_per_session: int = Field(default=10)
     demo_ai_daily_cap_per_ip: int = Field(default=40)
+    # Across all visitors: the hard ceiling on billed demo AI calls per day.
+    demo_ai_daily_cap_global: int = Field(default=500)
     demo_ai_window_seconds: int = Field(default=60 * 60 * 24)
 
 
@@ -421,6 +432,8 @@ def effective_config_report() -> dict[str, Any]:
         "smtp_enabled": file_cfg.smtp.enabled,
         "self_registration": file_cfg.auth.allow_self_registration,
         "trusted_proxies": len(file_cfg.server.trusted_proxies),
+        "cloudflare_proxy_cidrs": len(file_cfg.server.cloudflare_proxy_cidrs),
+        "trusted_web_host": settings.trusted_web_host or None,
         "secrets_set": secrets,
         "sources": dict(sources),
         "conflicts": list(conflicts),

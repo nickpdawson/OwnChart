@@ -28,6 +28,13 @@ x-app-environment: &app_environment
   OWNCHART_DEBUG_PAYLOADS: ${OWNCHART_DEBUG_PAYLOADS:-false}
   OWNCHART_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ownchart}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-ownchart}
   OWNCHART_REDIS_URL: redis://redis:6379/0
+  # Browsers reach the api through the web container's /api/* rewrite, so
+  # web is the api's socket peer. Trust it as a proxy hop so per-IP rate
+  # limits see each browser, not one shared web-container bucket
+  # (ownchart#115). Keep the web port reachable only through your reverse
+  # proxy, or a direct client can choose its own X-Forwarded-For.
+  # Set OWNCHART_TRUSTED_WEB_HOST= (empty) in .env to turn this off.
+  OWNCHART_TRUSTED_WEB_HOST: ${OWNCHART_TRUSTED_WEB_HOST-web}
   OWNCHART_SESSION_SECRET: ${SESSION_SECRET:?set in infra/.env}
   OWNCHART_DATA_DIR: /data
   OWNCHART_ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
@@ -300,7 +307,11 @@ services:
       HOSTNAME: "0.0.0.0"
     ports:
       # ONLY public port. A reverse proxy (Nginx Proxy Manager, Caddy,
-      # Traefik, etc.) should terminate TLS and forward here.
+      # Traefik, etc.) should terminate TLS and forward here, and only the
+      # proxy should be able to reach it (host firewall, or bind to the
+      # proxy-facing address). The api trusts X-Forwarded-For from web
+      # (OWNCHART_TRUSTED_WEB_HOST), so a client that reaches this port
+      # directly can choose the address its per-IP rate limit counts.
       - "0.0.0.0:8800:3000"
 
 networks:
