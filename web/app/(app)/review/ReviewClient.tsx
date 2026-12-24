@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { BulkAssertionType, FactDetail } from "@/lib/api";
 
@@ -204,6 +204,21 @@ function ClinicalLane({
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Rejecting removes facts from the working record for every surface
+  // (ownchart#132), so a bulk reject asks first and says how many.
+  const rejectDialogRef = useRef<HTMLDialogElement>(null);
+  const [rejectCount, setRejectCount] = useState(0);
+
+  function askToReject() {
+    if (selected.size === 0) return;
+    setRejectCount(selected.size);
+    const dialog = rejectDialogRef.current;
+    if (!dialog) return;
+    // returnValue survives between openings; Escape would otherwise
+    // replay the last "reject".
+    dialog.returnValue = "";
+    dialog.showModal();
+  }
 
   function toggle(id: string) {
     setSelected((prev) => {
@@ -257,7 +272,8 @@ function ClinicalLane({
         <button
           type="button"
           disabled={busy || selected.size === 0}
-          onClick={() => bulkRun("reject")}
+          onClick={askToReject}
+          aria-haspopup="dialog"
           className="rounded-md border border-caution/40 px-3 py-1 text-xs text-caution hover:bg-caution/5 disabled:opacity-50"
         >
           Reject selected
@@ -280,6 +296,45 @@ function ClinicalLane({
         </button>
       </div>
       {error && <p className="mt-2 text-xs text-caution">{error}</p>}
+
+      <dialog
+        ref={rejectDialogRef}
+        aria-labelledby="bulk-reject-title"
+        className="max-w-md rounded-xl border border-muted/20 bg-surface p-5 text-ink backdrop:bg-ink/30"
+        onClose={() => {
+          if (rejectDialogRef.current?.returnValue === "reject") {
+            void bulkRun("reject");
+          }
+        }}
+      >
+        <form method="dialog">
+          <h2 id="bulk-reject-title" className="font-serif text-lg">
+            Reject {rejectCount} fact{rejectCount === 1 ? "" : "s"}?
+          </h2>
+          <p className="mt-2 text-sm text-muted">
+            Rejected facts are marked as wrong in your working record,
+            and AI answers are told not to present them as true. The
+            original documents are not deleted.
+          </p>
+          <div className="mt-5 flex flex-wrap justify-end gap-2">
+            <button
+              type="submit"
+              value="cancel"
+              autoFocus
+              className="min-h-11 rounded-md border border-muted/30 px-4 py-2 text-sm hover:bg-muted/5"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              value="reject"
+              className="min-h-11 rounded-md border border-caution/50 bg-caution/10 px-4 py-2 text-sm text-caution hover:bg-caution/15"
+            >
+              Reject {rejectCount}
+            </button>
+          </div>
+        </form>
+      </dialog>
 
       <ul className="mt-4 space-y-2">
         {clinical.map((f) => (

@@ -39,6 +39,8 @@ from ..core.demo_session import (
 from ..core.rate_limit import enforce_demo_ai_budget
 from ..llm import call_with_tool, get_registry
 from ..llm.conversations import (
+    SAFETY_EMERGENCY,
+    SAFETY_SELF_HARM,
     add_user_message_and_reply,
     create_conversation,
 )
@@ -146,6 +148,13 @@ class MessageOut(BaseModel):
     usage: dict[str, Any] | None
     citations: list[CitationOut] = Field(default_factory=list)
     created_at: datetime
+    # ownchart#131: true when the reply is a crisis or emergency-symptom
+    # response; clients show a fixed, locally written crisis card. Read
+    # from structured_output (stamped by llm/conversations.py); messages
+    # saved before that stamp count as safety responses when they carry
+    # the model's `safety_response`. Additive.
+    is_safety_response: bool = False
+    safety_kind: str | None = None
 
 
 class ConversationDetail(ConversationSummary):
@@ -205,8 +214,23 @@ def _summary(conv: Conversation) -> ConversationSummary:
     )
 
 
+def _safety_state(m: ConversationMessage) -> tuple[bool, str | None]:
+    if m.role != "assistant":
+        return False, None
+    so = m.structured_output if isinstance(m.structured_output, dict) else {}
+    kind = so.get("safety_kind")
+    if kind in (SAFETY_SELF_HARM, SAFETY_EMERGENCY):
+        return True, kind
+    if so.get("safety_response"):
+        return True, SAFETY_SELF_HARM
+    return False, None
+
+
 def _message_out(m: ConversationMessage, citations: list[ConversationCitation]) -> MessageOut:
+    is_safety, safety_kind = _safety_state(m)
     return MessageOut(
+        is_safety_response=is_safety,
+        safety_kind=safety_kind,
         id=str(m.id),
         role=m.role,
         content=m.content,

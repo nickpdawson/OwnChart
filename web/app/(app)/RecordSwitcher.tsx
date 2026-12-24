@@ -1,6 +1,6 @@
 "use client";
 
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useId, useRef, useState } from "react";
 import type { ActiveRecord, Membership } from "@/lib/api";
 
@@ -26,6 +26,25 @@ type Props = {
   memberships: Membership[];
 };
 
+// Pages that show one item of the previous record (a thread, an event,
+// a dossier, an original) have nothing to show for the new one. Send
+// those to their list; keep other pages where they are, minus any query
+// (?fact= names a fact of the previous record). ownchart#132.
+const DETAIL_PARENT: ReadonlyArray<[RegExp, string]> = [
+  [/^\/chat\/[^/]+/, "/chat"],
+  [/^\/episode\/[^/]+/, "/dashboard"],
+  [/^\/events\/[^/]+/, "/timeline"],
+  [/^\/dossier\/[^/]+/, "/topics"],
+  [/^\/sources\/[^/]+/, "/sources"],
+];
+
+export function pathAfterRecordSwitch(pathname: string): string {
+  for (const [pattern, parent] of DETAIL_PARENT) {
+    if (pattern.test(pathname)) return parent;
+  }
+  return pathname;
+}
+
 function roleLabel(role: Membership["role"]): string {
   // PM A-5: the role label is informational. It shows the user
   // what privileges they have on the active record but does not
@@ -37,6 +56,7 @@ function roleLabel(role: Membership["role"]): string {
 
 export function RecordSwitcher({ active, memberships }: Props) {
   const router = useRouter();
+  const pathname = usePathname() ?? "/dashboard";
   const [open, setOpen] = useState(false);
   const [switching, setSwitching] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -112,7 +132,11 @@ export function RecordSwitcher({ active, memberships }: Props) {
       setOpen(false);
       triggerRef.current?.focus();
       // Reload server components so the new cookie's active record
-      // takes effect everywhere (timeline, dossier, ask, etc.).
+      // takes effect everywhere (timeline, dossier, ask, etc.). The
+      // (app) layout keys its page subtree on the active record id, so
+      // the refresh also remounts every page component and drops the
+      // previous person's client state.
+      router.replace(pathAfterRecordSwitch(pathname) as never);
       router.refresh();
     } catch (e) {
       setError((e as Error).message);

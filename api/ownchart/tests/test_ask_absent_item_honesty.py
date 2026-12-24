@@ -328,7 +328,7 @@ def test_as_dict_shape_is_stable() -> None:
 
 
 @pytest.mark.parametrize("pid,version,previous", [
-    ("general_ask", 8, "general_ask@7"),
+    ("general_ask", 9, "general_ask@8"),
     ("ask_query", 5, "ask_query@4"),
 ])
 def test_live_prompt_carries_the_absence_rules(pid: str, version: int, previous: str) -> None:
@@ -678,7 +678,7 @@ async def test_chat_sends_coverage_to_the_model_and_stores_it(chat: dict[str, An
     }
     assert chat["probe"] == [(REC_A, lc.CHAT_RETRIEVAL_LIMIT)]
     assert chat["gather"]["limit"] == lc.CHAT_RETRIEVAL_LIMIT
-    assert chat["prompt"].version_tag == "general_ask@8"
+    assert chat["prompt"].version_tag == "general_ask@9"
     block = chat["user_vars"]["coverage_block"]
     assert "completeness: full_imported_record" in block
     assert block in chat["rendered"]

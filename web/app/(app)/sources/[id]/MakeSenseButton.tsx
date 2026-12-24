@@ -9,6 +9,7 @@
 
 import { useState } from "react";
 import type { SensemakingCandidate, SensemakingJob } from "@/lib/api";
+import { AskQuestionButton } from "@/components/AskQuestionButton";
 
 type Props = {
   sourceId: string;
@@ -159,12 +160,14 @@ export function MakeSenseButton({ sourceId, initialCandidates = [] }: Props) {
                     (q, i) => (
                       <li key={i} className="flex items-baseline gap-2">
                         <span className="text-accent">·</span>
-                        <a
-                          href={`/ask?q=${encodeURIComponent(q)}`}
-                          className="hover:underline"
-                        >
-                          {q}
-                        </a>
+                        {/* POSTs the question; it never goes in a URL
+                            (ownchart#126). */}
+                        <span>
+                          <AskQuestionButton
+                            question={q}
+                            className="text-left hover:underline disabled:opacity-60"
+                          />
+                        </span>
                       </li>
                     ),
                   )}

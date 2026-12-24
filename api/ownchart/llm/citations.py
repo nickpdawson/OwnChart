@@ -139,10 +139,10 @@ def filter_statements(
 # A flat `citations` list says which evidence the answer leaned on, not
 # which sentence each id supports. Removing a bad id from the flat list
 # left the sentence it was meant to support looking source-backed. From
-# general_ask@8, ask_query@5, episode_intelligence@5 and dossier_brief@4
-# the model also emits `claims`: one entry per statement about this
-# person's record, each naming its own evidence ids and how it is
-# supported. `validate_claims` checks every id against the evidence the
+# general_ask@8, ask_query@5, episode_intelligence@5, dossier_brief@4 and
+# dossier_followup@2 the model also emits `claims`: one entry per
+# statement about this person's record, each naming its own evidence ids
+# and how it is supported. `validate_claims` checks every id against the evidence the
 # turn showed the model and flags, rather than hides, a claim that asserts
 # support it does not have.
 

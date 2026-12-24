@@ -11,7 +11,9 @@ import {
   type Claim,
 } from "@/lib/claimSupport";
 import { AiConsentNotice } from "../../AiConsentNotice";
-import { AuditNotice, NotSupportedQualifier } from "../../ClaimSupportNotice";
+import { NotSupportedQualifier } from "../../ClaimSupportNotice";
+import { AiSummaryFrame } from "@/components/AiSummaryFrame";
+import { CrisisCard } from "@/components/CrisisCard";
 import { BriefThread } from "./BriefThread";
 
 type Brief = {
@@ -247,86 +249,94 @@ export function ExecBriefPanel({
       {error && <p className="mt-3 text-sm text-caution">{error}</p>}
 
       {brief?.safety_response && (
-        <p className="mt-3 rounded-md bg-caution/10 p-3 text-sm">{brief.safety_response}</p>
+        <div className="mt-3">
+          <CrisisCard />
+          <p className="mt-2 text-sm text-muted">{brief.safety_response}</p>
+        </div>
       )}
 
-      {brief && !brief.safety_response && (
-        <div className="mt-4 space-y-5">
-          {brief.error && (
-            <p className="rounded-md bg-caution/10 p-3 text-sm text-caution">
-              The AI provider returned an error: {brief.error}
-            </p>
-          )}
-          {brief.narrative && (
-            <div>
-              <p className="whitespace-pre-line text-base leading-relaxed">{brief.narrative}</p>
-            </div>
-          )}
-          {notice.needsNotice && <AuditNotice summary={notice} />}
-          {parts.wellSupported.length > 0 && (
-            <div>
-              <p className="text-sm font-semibold uppercase tracking-widest text-muted">Well supported</p>
-              <ul className="mt-2 space-y-1.5 text-sm">
-                {parts.wellSupported.map((w, i) => (
-                  <li key={i}>
-                    <span>{w.statement}</span>
-                    <FactLinks ids={w.fact_ids} />
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-          {parts.notSupported.length > 0 && (
-            <div>
-              <p className="text-sm font-semibold uppercase tracking-widest text-caution">
-                Not supported by cited evidence
+      {brief && !brief.safety_response && brief.error && (
+        <p className="mt-4 rounded-md bg-caution/10 p-3 text-sm text-caution">
+          The AI provider returned an error: {brief.error}
+        </p>
+      )}
+
+      {brief && !brief.safety_response && !(brief.error && !brief.narrative) && (
+        // A failed brief has no body, so it gets the error line only.
+        // The panel lists unsupported rows itself (partitionBrief), so the
+        // frame shows only the citation-check notice and the disclaimer.
+        <AiSummaryFrame className="mt-4" notice={notice} showFlaggedClaims={false}>
+          <div className="mt-3 space-y-5">
+            {brief.narrative && (
+              <div>
+                <p className="whitespace-pre-line text-base leading-relaxed">{brief.narrative}</p>
+              </div>
+            )}
+            {parts.wellSupported.length > 0 && (
+              <div>
+                <p className="text-sm font-semibold uppercase tracking-widest text-muted">Well supported</p>
+                <ul className="mt-2 space-y-1.5 text-sm">
+                  {parts.wellSupported.map((w, i) => (
+                    <li key={i}>
+                      <span>{w.statement}</span>
+                      <FactLinks ids={w.fact_ids} />
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {parts.notSupported.length > 0 && (
+              <div>
+                <p className="text-sm font-semibold uppercase tracking-widest text-caution">
+                  Not supported by cited evidence
+                </p>
+                <p className="mt-1 text-xs text-muted">
+                  The brief listed these as well supported, but no record it
+                  cited backs them.
+                </p>
+                <ul className="mt-2 space-y-2 border-l-2 border-caution/60 pl-3 text-sm">
+                  {parts.notSupported.map(({ row, flag }, i) => (
+                    <li key={i}>
+                      <span>{row.statement}</span>
+                      <FactLinks ids={row.fact_ids} />
+                      {flag && <NotSupportedQualifier flag={flag} />}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {parts.uncertain.length > 0 && (
+              <div>
+                <p className="text-sm font-semibold uppercase tracking-widest text-muted">Uncertain</p>
+                <ul className="mt-2 space-y-1.5 text-sm">
+                  {parts.uncertain.map(({ row: u, flag }, i) => (
+                    <li key={i}>
+                      <span>{u.statement}</span>
+                      {u.why_uncertain && <span className="ml-1 text-muted">— {u.why_uncertain}</span>}
+                      <FactLinks ids={u.fact_ids} />
+                      {flag && <NotSupportedQualifier flag={flag} />}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {brief.suggested_questions.length > 0 && (
+              <div>
+                <p className="text-sm font-semibold uppercase tracking-widest text-muted">Useful next questions</p>
+                <ul className="mt-2 list-disc space-y-1 pl-5 text-sm">
+                  {brief.suggested_questions.map((q, i) => (
+                    <li key={i}>{q}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {brief.model_run_id && (
+              <p className="text-xs text-muted">
+                Audit: model_run_id {brief.model_run_id.slice(0, 8)}…
               </p>
-              <p className="mt-1 text-xs text-muted">
-                The brief listed these as well supported, but no record it
-                cited backs them.
-              </p>
-              <ul className="mt-2 space-y-2 border-l-2 border-caution/60 pl-3 text-sm">
-                {parts.notSupported.map(({ row, flag }, i) => (
-                  <li key={i}>
-                    <span>{row.statement}</span>
-                    <FactLinks ids={row.fact_ids} />
-                    {flag && <NotSupportedQualifier flag={flag} />}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-          {parts.uncertain.length > 0 && (
-            <div>
-              <p className="text-sm font-semibold uppercase tracking-widest text-muted">Uncertain</p>
-              <ul className="mt-2 space-y-1.5 text-sm">
-                {parts.uncertain.map(({ row: u, flag }, i) => (
-                  <li key={i}>
-                    <span>{u.statement}</span>
-                    {u.why_uncertain && <span className="ml-1 text-muted">— {u.why_uncertain}</span>}
-                    <FactLinks ids={u.fact_ids} />
-                    {flag && <NotSupportedQualifier flag={flag} />}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-          {brief.suggested_questions.length > 0 && (
-            <div>
-              <p className="text-sm font-semibold uppercase tracking-widest text-muted">Useful next questions</p>
-              <ul className="mt-2 list-disc space-y-1 pl-5 text-sm">
-                {brief.suggested_questions.map((q, i) => (
-                  <li key={i}>{q}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-          {brief.model_run_id && (
-            <p className="text-xs text-muted">
-              Audit: model_run_id {brief.model_run_id.slice(0, 8)}…
-            </p>
-          )}
-        </div>
+            )}
+          </div>
+        </AiSummaryFrame>
       )}
 
       {!brief && !error && !busy && hydrated && canGenerate && (

@@ -26,15 +26,18 @@ from ..core.demo_session import (
 )
 from ..core.logger import get_logger
 from ..llm import call_with_tool, get_registry
+from ..llm.conversations import SAFETY_EMERGENCY, SAFETY_SELF_HARM
 from ..models.brief_message import BriefMessage
 from ..models.evidence_anchor import EvidenceAnchor
 from ..models.extracted_fact import ExtractedFact
+from ..models.model_run import ModelRun
 from ..models.topic import Topic
 from ..models.topic_brief import TopicBrief
 from ..retrieval.effective import (
     EffectiveFact,
     apply_assertions,
     effective_facts,
+    evidence_changed_at,
     load_assertions,
 )
 from ..retrieval.topics import (
@@ -943,20 +946,101 @@ class BriefMessageReadout(BaseModel):
     safety_response: str | None
     error: str | None
     created_at: datetime
+    # Additive (ownchart#121); older clients ignore them.
+    # Model that wrote an assistant reply, from its ModelRun.
+    model: str | None = None
+    # Claim-level evidence and citation counts for the reply, checked by
+    # llm/citations.py when it was written. Replies written before
+    # ownchart#121 have neither.
+    claims: list[dict[str, Any]] = Field(default_factory=list)
+    citation_audit: dict[str, Any] | None = None
+    # True when a correction or import landed after the reply was written.
+    predates_changes: bool = False
+    # "self_harm" | "emergency" | None. Clients show the crisis card.
+    safety_kind: str | None = None
 
 
-def _msg_readout(m: BriefMessage) -> BriefMessageReadout:
+# brief_messages has no column for the claim check, so it rides in the
+# `citations` JSONB list as one entry keyed `claim_check` (no `fact_id`).
+# `_split_citations` takes it back out; topics.py is the only reader of
+# that column, and clients only ever see the `{fact_id, note?}` entries.
+_CLAIM_CHECK = "claim_check"
+
+
+def _split_citations(
+    raw: list[dict] | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    cites: list[dict[str, Any]] = []
+    check: dict[str, Any] = {}
+    for entry in raw or []:
+        if not isinstance(entry, dict):
+            continue
+        if _CLAIM_CHECK in entry:
+            if isinstance(entry[_CLAIM_CHECK], dict):
+                check = entry[_CLAIM_CHECK]
+            continue
+        cites.append(entry)
+    return cites, check
+
+
+def _msg_readout(
+    m: BriefMessage,
+    *,
+    model: str | None = None,
+    changed_at: datetime | None = None,
+) -> BriefMessageReadout:
+    cites, check = _split_citations(m.citations)
+    claims = check.get("claims")
+    audit = check.get("audit")
+    if m.safety_response:
+        safety_kind: str | None = SAFETY_SELF_HARM
+    elif check.get("emergency") is True:
+        safety_kind = SAFETY_EMERGENCY
+    else:
+        safety_kind = None
     return BriefMessageReadout(
         id=str(m.id),
         role=m.role,
         content=m.content,
-        citations=list(m.citations or []),
+        citations=cites,
         retrieved_fact_count=m.retrieved_fact_count,
         model_run_id=str(m.model_run_id) if m.model_run_id else None,
         safety_response=m.safety_response,
         error=m.error,
         created_at=m.created_at,
+        model=model,
+        claims=claims if isinstance(claims, list) else [],
+        citation_audit=audit if isinstance(audit, dict) else None,
+        safety_kind=safety_kind,
+        predates_changes=(
+            m.role == "assistant"
+            and changed_at is not None
+            and m.created_at is not None
+            and changed_at > m.created_at
+        ),
     )
+
+
+async def _thread_readouts(
+    db: AsyncSession, msgs: list[BriefMessage], person_record_id: uuid.UUID,
+) -> list[BriefMessageReadout]:
+    """Readouts with the writing model and the staleness cue filled in."""
+    run_ids = {m.model_run_id for m in msgs if m.model_run_id is not None}
+    models: dict[uuid.UUID, str] = {}
+    if run_ids:
+        rows = (await db.execute(
+            select(ModelRun.id, ModelRun.model).where(ModelRun.id.in_(run_ids))
+        )).all()
+        models = {rid: model for rid, model in rows}
+    changed_at = await evidence_changed_at(db, person_record_id)
+    return [
+        _msg_readout(
+            m,
+            model=models.get(m.model_run_id) if m.model_run_id else None,
+            changed_at=changed_at,
+        )
+        for m in msgs
+    ]
 
 
 class FollowupRequest(BaseModel):
@@ -1035,7 +1119,7 @@ async def get_brief_thread(
         db, slug, person_record_id=ctx.active_record_id, request=request,
     )
     msgs = await _thread_for_topic(db, topic.id)
-    return [_msg_readout(m) for m in msgs]
+    return await _thread_readouts(db, msgs, ctx.active_record_id)
 
 
 class TopicConversationOut(BaseModel):
@@ -1405,17 +1489,21 @@ async def ask_followup(
     )
     out = result.tool_input or {}
 
-    # M02 perimeter: filter LLM citations against the in-scope fact
-    # set so a hallucinated/out-of-record fact_id can't be persisted.
-    raw_citations = out.get("citations", []) or []
-    in_scope_fact_ids = {str(f.id) for f in combined}
-    filtered_citations: list[dict] = []
-    for c in raw_citations:
-        if not isinstance(c, dict):
-            continue
-        fid = c.get("fact_id")
-        if isinstance(fid, str) and fid in in_scope_fact_ids:
-            filtered_citations.append(c)
+    # M02 perimeter + ownchart#121: the same checks as chat
+    # (llm/conversations.py) and /api/ask. Citations and claim ids must
+    # name facts shown this turn; anything else is counted in the audit
+    # instead of vanishing, and a claim left without support is flagged
+    # `ungrounded` rather than reading as source-backed. A dossier reads
+    # one topic, so "not in your imported records" is downgraded.
+    filtered_citations, claims, audit_out = _check_followup_citations(
+        out, allowed=frozenset(f.id for f in combined),
+    )
+    if audit_out["stripped_ids_count"] or audit_out["claims_ungrounded"]:
+        log.warning(
+            "followup_citations_dropped", topic=topic.slug,
+            stripped_ids=audit_out["stripped_ids_count"],
+            claims_ungrounded=audit_out["claims_ungrounded"],
+        )
 
     a_msg = BriefMessage(
         topic_id=topic.id,
@@ -1424,7 +1512,15 @@ async def ask_followup(
         user_id=user.id,
         role="assistant",
         content=(out.get("answer") or "") if not result.error else "",
-        citations=filtered_citations,
+        citations=[
+            *filtered_citations,
+            {_CLAIM_CHECK: {
+                "claims": claims,
+                "audit": audit_out,
+                # Set by the model per dossier_followup@2's emergency rule.
+                "emergency": out.get("emergency_red_flag") is True,
+            }},
+        ] if not result.error else [],
         retrieved_fact_count=len(combined),
         model_run_id=result.model_run_id,
         safety_response=out.get("safety_response"),
@@ -1434,4 +1530,49 @@ async def ask_followup(
     await db.commit()
     await db.refresh(a_msg)
 
-    return [_msg_readout(u_msg), _msg_readout(a_msg)]
+    return [
+        _msg_readout(u_msg),
+        _msg_readout(a_msg, model=result.model if not result.error else None),
+    ]
+
+
+def _check_followup_citations(
+    out: dict[str, Any], *, allowed: frozenset[uuid.UUID],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Check a dossier follow-up reply's citations and claims.
+
+    Returns (citations to store as `{fact_id, note?}`, checked claims,
+    citation_audit dict). The stored list is a superset of the claim ids,
+    so the flat list and the claims never disagree.
+    """
+    from ..llm.citations import (
+        citation_audit,
+        fact_citations_from_claims,
+        filter_citations,
+        validate_claims,
+    )
+    raw = out.get("citations") or []
+    typed = [
+        {**c, "citation_type": "fact", "subject_id": c.get("fact_id")}
+        if isinstance(c, dict) else c
+        for c in (raw if isinstance(raw, list) else [raw])
+    ]
+    accepted, flat_audit = filter_citations(
+        typed, fact_ids=set(allowed), source_ids=set(),
+    )
+    flat: list[dict[str, Any]] = []
+    for c in accepted:
+        entry: dict[str, Any] = {"fact_id": c["subject_id"]}
+        note = c.get("note")
+        if isinstance(note, str) and note:
+            entry["note"] = note[:500]
+        flat.append(entry)
+    claims, claim_audit = validate_claims(
+        out.get("claims"), fact_ids=set(allowed),
+        completeness=BRIEF_COMPLETENESS,
+    )
+    citations = fact_citations_from_claims(flat, claims)
+    audit = citation_audit(
+        flat_audit, claim_audit, added_from_claims=len(citations) - len(flat),
+    )
+    return citations, claims, audit

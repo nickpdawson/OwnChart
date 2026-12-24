@@ -3,6 +3,7 @@ import { DemoTour } from "./DemoTour";
 import { InsightCard } from "./InsightCard";
 import { LifeOverview } from "./LifeOverview";
 import { AiConsentNotice } from "../AiConsentNotice";
+import { AskQuestionButton } from "@/components/AskQuestionButton";
 import {
   getDashboardStats,
   getHomeAiPartner,
@@ -72,7 +73,10 @@ export default async function DashboardPage() {
     getDashboardStats(),
     getHomeEvents(6),
     getMe(),
-    getHomeAiPartner(),
+    // Cached insight only: a cold model call must never hold up this
+    // render or the redirect after sign-in (ownchart#135). InsightCard
+    // builds today's insight from the browser when it is pending.
+    getHomeAiPartner({ cachedOnly: true }),
     getInstanceInfo(),
   ]);
 
@@ -140,7 +144,10 @@ export default async function DashboardPage() {
       {me && !me.phi_consent_granted ? (
         <AiConsentNotice feature="The daily insight on Home" />
       ) : (
-        <InsightCard initial={partner?.insight ?? null} />
+        <InsightCard
+          initial={partner?.insight ?? null}
+          pending={partner?.insight_pending === true}
+        />
       )}
 
       {/* --- Continue exploring ----------------------------------------- */}
@@ -322,7 +329,7 @@ export default async function DashboardPage() {
           <div className="flex items-baseline justify-between gap-3">
             <h2 className="font-serif text-xl">Questions to ask</h2>
             <Link
-              href="/ask"
+              href="/chat"
               className="text-sm text-muted underline-offset-4 hover:underline"
             >
               Open Ask →
@@ -334,15 +341,12 @@ export default async function DashboardPage() {
           <ul className="mt-3 flex flex-wrap gap-2">
             {suggestedQuestions.map((q) => (
               <li key={q}>
-                {/* Plain <a> — typed-routes rejects runtime query
-                    strings; /ask is the static route, ?q= is a hint
-                    the page reads on mount. */}
-                <a
-                  href={`/ask?q=${encodeURIComponent(q)}`}
-                  className="inline-block rounded-md border border-muted/30 bg-surface px-3 py-1.5 text-sm hover:border-accent/40"
-                >
-                  {q}
-                </a>
+                {/* POSTs the question; it never goes in a URL
+                    (ownchart#126). */}
+                <AskQuestionButton
+                  question={q}
+                  className="inline-block rounded-md border border-muted/30 bg-surface px-3 py-1.5 text-left text-sm hover:border-accent/40 disabled:opacity-60"
+                />
               </li>
             ))}
           </ul>

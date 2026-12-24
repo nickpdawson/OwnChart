@@ -10,8 +10,9 @@ import type {
   ProviderShape,
 } from "@/lib/api";
 import { SaveMenu } from "./SaveMenu";
-import { flaggedClaims, readAudit, readClaims, summarizeAudit } from "@/lib/claimSupport";
-import { AuditNotice, FlaggedClaimList } from "../../ClaimSupportNotice";
+import { readAudit, readClaims } from "@/lib/claimSupport";
+import { AiSummaryFrame } from "@/components/AiSummaryFrame";
+import { CrisisCard, readSafetyKind, type SafetyKind } from "@/components/CrisisCard";
 
 function fmtTime(iso: string): string {
   try {
@@ -671,11 +672,9 @@ function Bubble({
   // Claim-level flags (ownchart#22). Older answers have no `claims` and
   // only `dropped` in the audit; both readers handle that.
   const claims = isUser ? [] : readClaims(msg.structured_output?.claims);
-  const auditSummary = summarizeAudit(
-    isUser ? null : readAudit(msg.structured_output?.citation_audit),
-    claims,
-  );
-  const flagged = flaggedClaims(claims);
+  const audit = isUser ? null : readAudit(msg.structured_output?.citation_audit);
+  const safety = isUser ? null : messageSafetyKind(msg);
+  const isAssistant = msg.role === "assistant";
   return (
     <li
       className={
@@ -693,15 +692,19 @@ function Bubble({
         {" · "}
         {fmtTime(msg.created_at)}
       </p>
-      {predatesChanges && (
-        <p className="mt-2 rounded-md border border-caution/30 bg-caution/5 px-3 py-1.5 text-xs text-caution">
-          Written before later changes to your record (a correction or new
-          records). Ask again for an answer that reflects them.
-        </p>
+      {safety && <CrisisCard kind={safety} className="mt-3" />}
+      {isAssistant ? (
+        <AiSummaryFrame
+          className="mt-2"
+          claims={claims}
+          audit={audit}
+          predatesChanges={predatesChanges}
+        >
+          <MessageBody content={msg.content} />
+        </AiSummaryFrame>
+      ) : (
+        <MessageBody content={msg.content} />
       )}
-      <MessageBody content={msg.content} />
-      <FlaggedClaimList items={flagged} />
-      {auditSummary.needsNotice && <AuditNotice summary={auditSummary} className="mt-2" />}
       {msg.citations.length > 0 && (
         <div className="mt-3">
           <p className="text-xs uppercase tracking-widest text-muted">
@@ -723,6 +726,18 @@ function Bubble({
       )}
     </li>
   );
+}
+
+// ownchart#131: the API's typed flag first; a reply saved before the
+// flag existed still shows the card when it carries `safety_response`.
+function messageSafetyKind(msg: ConvMessage): SafetyKind | null {
+  if (msg.role !== "assistant") return null;
+  const kind =
+    readSafetyKind(msg.safety_kind) ?? readSafetyKind(msg.structured_output?.safety_kind);
+  if (kind) return kind;
+  if (msg.is_safety_response === true) return "self_harm";
+  const legacy = msg.structured_output?.safety_response;
+  return typeof legacy === "string" && legacy.trim() ? "self_harm" : null;
 }
 
 function CitationChip({ c }: { c: ConvCitation }) {

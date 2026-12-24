@@ -1,18 +1,27 @@
 "use client";
 
-import { useState } from "react";
-import { useRouter } from "next/navigation";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 
 export default function LoginPage() {
-  const router = useRouter();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  // Coming back to this page restores it from the back-forward cache with
+  // the button still "Signing in…"; clear that.
+  useEffect(() => {
+    function onShow(e: PageTransitionEvent) {
+      if (e.persisted) setBusy(false);
+    }
+    window.addEventListener("pageshow", onShow);
+    return () => window.removeEventListener("pageshow", onShow);
+  }, []);
+
   async function submit(e: React.FormEvent) {
     e.preventDefault();
+    if (busy) return;
     setError(null);
     setBusy(true);
     try {
@@ -23,16 +32,22 @@ export default function LoginPage() {
         credentials: "include",
       });
       if (!r.ok) {
-        if (r.status === 401) {
-          setError("Invalid credentials.");
-        } else {
-          setError("Something went wrong.");
-        }
+        setError(
+          r.status === 401
+            ? "Email or password is incorrect."
+            : `Sign-in failed (HTTP ${r.status}). Try again in a minute.`,
+        );
+        setBusy(false);
         return;
       }
       const me = await r.json();
-      router.replace(me.phi_consent_granted ? "/dashboard" : "/consent");
-    } finally {
+      // Stay in the signing-in state until the next page replaces this
+      // one (ownchart#135). A full navigation also drops any client
+      // state from before sign-in; the (app) loading screen shows while
+      // the server renders.
+      window.location.assign(me.phi_consent_granted ? "/dashboard" : "/consent");
+    } catch {
+      setError("Couldn't reach the server. Check your connection and try again.");
       setBusy(false);
     }
   }
@@ -68,14 +83,19 @@ export default function LoginPage() {
           />
         </label>
 
-        {error && <p className="text-sm text-caution">{error}</p>}
+        {error && (
+          <p role="alert" className="text-sm text-caution">
+            {error}
+          </p>
+        )}
 
         <button
           type="submit"
           disabled={busy}
+          aria-busy={busy}
           className="mt-2 rounded-lg bg-accent px-4 py-2 text-surface disabled:opacity-50"
         >
-          {busy ? "…" : "Sign in"}
+          {busy ? "Signing in…" : "Sign in"}
         </button>
       </form>
 

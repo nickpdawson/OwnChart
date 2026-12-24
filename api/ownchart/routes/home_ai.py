@@ -22,10 +22,11 @@ the travel/HRV/anesthesia angles.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import uuid
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 
@@ -114,6 +115,8 @@ class HomeInsight(BaseModel):
     question: str | None = None
     related_fact_ids: list[str] = Field(default_factory=list)
     generated_at: datetime
+    # Model that wrote it (ownchart#121 AI-summary frame). Additive.
+    model: str | None = None
 
 
 class HomeAiPartnerResponse(BaseModel):
@@ -125,6 +128,15 @@ class HomeAiPartnerResponse(BaseModel):
     # Proactive LLM-generated observation, ~2-4 sentences. None when
     # the model declined (sparse record) or generation failed.
     # Generated once per UTC day per user; cached in-process.
+    insight: HomeInsight | None = None
+    # True when today's insight is not cached yet and the user has AI
+    # on. The web Home page renders without it and asks for it with
+    # POST /api/home/insight from the browser (ownchart#135).
+    insight_pending: bool = False
+
+
+class HomeInsightResult(BaseModel):
+    # None when the record is too sparse or the model declined today.
     insight: HomeInsight | None = None
 
 
@@ -138,6 +150,18 @@ class HomeAiPartnerResponse(BaseModel):
 # Single-process scope is fine for V1; if the API scales horizontally
 # we'd move this to Redis.
 _INSIGHT_CACHE: dict[tuple, HomeInsight | None] = {}
+
+# One build per (user, record, day, demo visitor) at a time. The browser
+# build (POST /insight) and the background build scheduled by a plain
+# GET /ai-partner can overlap; the second waiter finds the cached result
+# instead of paying for a second model call.
+@dataclass
+class _InsightLock:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    users: int = 0
+
+
+_INSIGHT_LOCKS: dict[tuple[Any, ...], _InsightLock] = {}
 
 
 def _insight_cache_key(
@@ -168,6 +192,14 @@ def _insight_cache_key(
 async def get_home_ai_partner(
     background_tasks: BackgroundTasks,
     request: Request,
+    cached_only: Annotated[bool, Query(
+        description=(
+            "Return the cached insight or none, and never schedule a "
+            "model call. The web Home page sets it so server rendering "
+            "never waits on the model; it builds the insight from the "
+            "browser with POST /api/home/insight."
+        ),
+    )] = False,
     ctx: AuthContext = Depends(get_auth_context),
     db: AsyncSession = Depends(get_session),
 ) -> HomeAiPartnerResponse:
@@ -492,18 +524,18 @@ async def get_home_ai_partner(
     # must NOT see the same cached body.
     # HIGH-8: also key by the demo visitor id so one visitor's insight
     # never renders for another on the shared demo account.
-    from ..retrieval.effective import evidence_revision
-    key = _insight_cache_key(
-        user.id, ctx.active_record_id, now.date().isoformat(), demo_sid,
-        revision=await evidence_revision(db, ctx.active_record_id),
+    cached, pending = await _cached_insight_state(
+        db, user, now,
+        person_record_id=ctx.active_record_id, demo_session_id=demo_sid,
     )
-    if key in _INSIGHT_CACHE:
-        out.insight = _INSIGHT_CACHE[key]
-    elif user.phi_consent_granted:
-        # Only schedule model work for a consenting user. The hard stop
-        # is `authorize_egress` inside call_with_tool (it also checks
-        # AI-off and membership at execution time); this pre-check just
-        # avoids queueing work that would be refused.
+    out.insight = cached
+    out.insight_pending = pending
+    if pending and not cached_only:
+        # Older clients (iOS) still rely on the GET warming the cache.
+        # The hard stop is `authorize_egress` inside call_with_tool (it
+        # also checks AI-off and membership at execution time);
+        # `pending` is only set for a consenting user so we avoid
+        # queueing work that would be refused.
         background_tasks.add_task(
             _background_build_home_insight,
             user_id=user.id,
@@ -513,6 +545,111 @@ async def get_home_ai_partner(
         )
 
     return out
+
+
+async def _cached_insight_state(
+    db: AsyncSession, user: User, now: datetime,
+    *,
+    person_record_id: uuid.UUID,
+    demo_session_id: str | None,
+) -> tuple[HomeInsight | None, bool]:
+    """(cached insight, pending) for today. Never calls a model.
+
+    `pending` is True when nothing is cached for today's key and the
+    user has AI on, so a build would be allowed. A cached None ("tried
+    today, nothing to say") is not pending.
+    """
+    from ..retrieval.effective import evidence_revision
+    key = _insight_cache_key(
+        user.id, person_record_id, now.date().isoformat(), demo_session_id,
+        revision=await evidence_revision(db, person_record_id),
+    )
+    if key in _INSIGHT_CACHE:
+        return _INSIGHT_CACHE[key], False
+    return None, bool(user.phi_consent_granted)
+
+
+async def _daily_home_insight(
+    db: AsyncSession, user: User, now: datetime,
+    *,
+    person_record_id: uuid.UUID,
+    demo_session_id: str | None = None,
+    force_refresh: bool = False,
+    before_build: Callable[[], Awaitable[None]] | None = None,
+) -> HomeInsight | None:
+    """Today's insight, built by at most one caller per key at a time.
+
+    The cache is checked again inside the lock: a caller that waited on
+    another's build gets that result and `before_build` (the demo AI
+    budget charge) never runs for it. `force_refresh` always builds.
+    """
+    lock_key = (user.id, person_record_id, now.date().isoformat(), demo_session_id)
+    entry = _INSIGHT_LOCKS.setdefault(lock_key, _InsightLock())
+    entry.users += 1
+    try:
+        async with entry.lock:
+            if not force_refresh:
+                cached, pending = await _cached_insight_state(
+                    db, user, now,
+                    person_record_id=person_record_id,
+                    demo_session_id=demo_session_id,
+                )
+                if not pending:
+                    return cached
+            if before_build is not None:
+                await before_build()
+            return await _build_home_insight(
+                db, user, now,
+                person_record_id=person_record_id,
+                force_refresh=force_refresh,
+                demo_session_id=demo_session_id,
+            )
+    finally:
+        # Drop the entry once nobody holds or waits on it, so the map
+        # does not grow by one key per user per day.
+        entry.users -= 1
+        if entry.users == 0 and _INSIGHT_LOCKS.get(lock_key) is entry:
+            del _INSIGHT_LOCKS[lock_key]
+
+
+@router.post("/insight", response_model=HomeInsightResult)
+async def build_home_insight(
+    request: Request,
+    ctx: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_session),
+) -> HomeInsightResult:
+    """Today's Home insight, built now if it is not cached (ownchart#135).
+
+    The web Home page calls this from the browser after rendering, so a
+    cold model call (15-60 s) no longer holds up server rendering or the
+    redirect after sign-in. Uses the daily cache exactly like the
+    background build: one billed call per record per day at most, and
+    a concurrent background build is awaited instead of repeated. The
+    manual "Make sense of what changed" path stays POST /insight/refresh.
+    """
+    user = ctx.user
+    now = datetime.now(UTC)
+    demo_sid = (
+        get_demo_session_id(request) if get_settings().demo_mode else None
+    )
+    cached, pending = await _cached_insight_state(
+        db, user, now,
+        person_record_id=ctx.active_record_id, demo_session_id=demo_sid,
+    )
+    if not pending:
+        return HomeInsightResult(insight=cached)
+    # Only a call that reaches the model counts against the shared demo's
+    # AI budget, so the charge runs inside the lock after the cache
+    # re-check. No-op outside demo mode.
+    async def charge() -> None:
+        await enforce_demo_ai_budget(request)
+
+    insight = await _daily_home_insight(
+        db, user, now,
+        person_record_id=ctx.active_record_id, demo_session_id=demo_sid,
+        before_build=charge,
+    )
+    return HomeInsightResult(insight=insight)
 
 
 async def _background_build_home_insight(
@@ -551,7 +688,7 @@ async def _background_build_home_insight(
             # background ran past midnight UTC, we still build for
             # today's date — the cache key uses `now.date()`.
             del day_iso  # documentation; kept in signature for log lookup
-            await _build_home_insight(
+            await _daily_home_insight(
                 db, user, now,
                 person_record_id=person_record_id,
                 demo_session_id=demo_session_id,
@@ -802,6 +939,7 @@ async def _build_home_insight(
         question=(str(out["question"]).strip() if out.get("question") else None),
         related_fact_ids=related,
         generated_at=now,
+        model=result.model,
     )
     _INSIGHT_CACHE[key] = insight
     return insight
@@ -834,7 +972,9 @@ async def refresh_home_insight(
     demo_sid = (
         get_demo_session_id(request) if get_settings().demo_mode else None
     )
-    insight = await _build_home_insight(
+    # Same lock as the daily build, so a refresh and a background build
+    # for the same record never write the cache over each other.
+    insight = await _daily_home_insight(
         db, user, now,
         person_record_id=ctx.active_record_id,
         force_refresh=True,

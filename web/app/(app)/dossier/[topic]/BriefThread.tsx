@@ -2,6 +2,9 @@
 
 import { useEffect, useRef, useState } from "react";
 import { errorDetail } from "@/lib/errors";
+import { readAudit, readClaims, type CitationAudit, type Claim } from "@/lib/claimSupport";
+import { AiSummaryFrame } from "@/components/AiSummaryFrame";
+import { CrisisCard, readSafetyKind } from "@/components/CrisisCard";
 
 type Message = {
   id: string;
@@ -13,6 +16,13 @@ type Message = {
   safety_response: string | null;
   error: string | null;
   created_at: string;
+  // Additive (ownchart#121, #131). Replies written before these fields
+  // existed have no claims, audit or safety_kind.
+  model?: string | null;
+  safety_kind?: string | null;
+  claims?: Claim[];
+  citation_audit?: CitationAudit | null;
+  predates_changes?: boolean;
 };
 
 export function BriefThread({
@@ -191,11 +201,30 @@ export function BriefThread({
                 )}
               </p>
               {m.safety_response ? (
-                <p className="mt-2 whitespace-pre-line rounded-md bg-caution/10 p-3 text-sm">
-                  {m.safety_response}
-                </p>
+                <>
+                  <CrisisCard className="mt-2" />
+                  <p className="mt-2 whitespace-pre-line text-sm text-muted">
+                    {m.safety_response}
+                  </p>
+                </>
               ) : m.error ? (
                 <p className="mt-2 text-sm text-caution">The AI provider returned an error: {m.error}</p>
+              ) : m.role === "assistant" ? (
+                <>
+                {readSafetyKind(m.safety_kind) === "emergency" && (
+                  <CrisisCard kind="emergency" className="mt-2" />
+                )}
+                <AiSummaryFrame
+                  className="mt-2"
+                  model={m.model}
+                  generatedAt={m.created_at}
+                  claims={readClaims(m.claims)}
+                  audit={readAudit(m.citation_audit)}
+                  predatesChanges={m.predates_changes === true}
+                >
+                  <p className="mt-2 whitespace-pre-line text-sm leading-relaxed">{m.content}</p>
+                </AiSummaryFrame>
+                </>
               ) : (
                 <p className="mt-2 whitespace-pre-line text-sm leading-relaxed">{m.content}</p>
               )}

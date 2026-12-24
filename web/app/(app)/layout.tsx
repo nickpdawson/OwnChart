@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import { redirect } from "next/navigation";
 import type { Route } from "next";
 import { getInstanceInfo, getMe, listTopics } from "@/lib/api";
@@ -101,11 +102,18 @@ export default async function AppLayout({
       memberships={memberships}
     >
       {instance?.demo_mode && <DemoBanner />}
-      {children}
-      {/* docs/07 R3 — global fact-context sidesheet. Reads ?fact=<id>
-          from the URL on any (app) route and overlays. Closing
-          clears the param, so the back button closes it. */}
-      <FactContextSheet />
+      {/* ownchart#132: keyed on the active record, so switching to a
+          family member's record remounts every page component. Without
+          the key, router.refresh() kept client state (a thread, a
+          brief, a review selection) from the previous person on screen
+          under the new name. */}
+      <Fragment key={me.active_record.id}>
+        {children}
+        {/* docs/07 R3 — global fact-context sidesheet. Reads ?fact=<id>
+            from the URL on any (app) route and overlays. Closing
+            clears the param, so the back button closes it. */}
+        <FactContextSheet />
+      </Fragment>
     </AppShell>
   );
 }
