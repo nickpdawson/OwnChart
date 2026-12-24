@@ -182,17 +182,13 @@ def test_worker_overrides_the_api_image_healthcheck(name: str) -> None:
         assert key in hc, f"{name}:worker healthcheck missing {key}"
     # Docker's timeout must exceed the probe's own Redis cap, or Docker kills
     # the probe before it can report; start_period must cover the first
-    # heartbeat (worker_heartbeat_cron runs at startup).
+    # heartbeat (written when arq connects to Redis).
     from ownchart.workers.healthcheck import OVERALL_TIMEOUT_SECONDS
 
     assert _seconds(hc["timeout"]) > OVERALL_TIMEOUT_SECONDS
     assert _seconds(hc["start_period"]) >= 30
     # Demo and self-host stacks run the same worker; keep them identical.
     assert hc == _services(STACKS[0])["worker"]["healthcheck"]
-
-
-def test_worker_healthcheck_module_exists() -> None:
-    assert (REPO_ROOT / "api" / "ownchart" / "workers" / "healthcheck.py").is_file()
 
 
 @pytest.mark.parametrize("name", STACKS)

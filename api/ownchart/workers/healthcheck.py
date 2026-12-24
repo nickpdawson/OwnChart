@@ -7,10 +7,12 @@ override the probe with::
 
     python -m ownchart.workers.healthcheck
 
-The worker is healthy when the heartbeat key that ``worker_heartbeat_cron``
-writes once a minute exists and holds a recent Unix timestamp. That proves the
-arq event loop is running crons and can write to Redis, which is what
-``/readyz`` reports as ``"worker": "ok"``.
+The worker is healthy when the heartbeat key exists and holds a recent Unix
+timestamp. The worker writes it once a minute from a task on its event loop
+(``vision_extract_job._worker_heartbeat_loop``), so a fresh key shows the
+loop is running and can write to Redis, which is what ``/readyz`` reports as
+``"worker": "ok"``. The task does not wait for a job slot, so a worker busy
+with long extractions stays healthy.
 
 The key is shared by every worker on the same Redis. Each stack runs one
 worker, so a fresh key means this worker; with replicas, one live replica

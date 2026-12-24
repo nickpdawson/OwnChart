@@ -117,10 +117,11 @@ def test_bad_heartbeat_fails(raw: object, reason: str) -> None:
     assert exc.value.reason == reason
 
 
-def test_uses_the_writer_ttl() -> None:
-    # The writer stores the key with the same TTL the probe uses for age;
-    # both come from routes.health.
+def test_limits_are_pinned() -> None:
+    # The writer stores the key with the TTL the probe uses for age (both
+    # from routes.health); the future-skew allowance stays small.
     assert TTL == 180
+    assert hc.MAX_FUTURE_SKEW_SECONDS == 30
 
 
 # --- main() end to end with a fake Redis -----------------------------------------
@@ -255,5 +256,93 @@ def test_cli_exit_code_against_unreachable_redis() -> None:
     )
     assert proc.returncode == 1
     assert proc.stdout == ""
-    assert proc.stderr.startswith("worker healthcheck failed: ")
+    assert proc.stderr == "worker healthcheck failed: redis unreachable\n"
     assert "hunter2" not in proc.stderr and "redis://" not in proc.stderr
+
+
+# --- the writer: heartbeat task in the arq worker --------------------------------
+
+
+class RecordingRedis:
+    def __init__(self, *, fail_first: int = 0) -> None:
+        self.sets: list[tuple[str, str, int]] = []
+        self.deleted: list[str] = []
+        self.fail_first = fail_first
+
+    async def set(self, key: str, value: str, ex: int) -> None:
+        if self.fail_first:
+            self.fail_first -= 1
+            raise ConnectionError("redis://:hunter2@redis:6379/0 down")
+        self.sets.append((key, value, ex))
+
+    async def delete(self, key: str) -> None:
+        self.deleted.append(key)
+
+
+def test_heartbeat_is_not_an_arq_cron() -> None:
+    # arq starts crons only while job_counter < max_jobs, so a cron heartbeat
+    # expires while two long extractions hold both slots (#109).
+    from ownchart.workers import vision_extract_job as vej
+
+    names = [getattr(c, "name", "") for c in vej.WorkerSettings.cron_jobs]
+    assert not any("heartbeat" in n for n in names)
+    assert vej.WorkerSettings.on_shutdown is vej._on_shutdown
+    assert vej.WORKER_HEARTBEAT_INTERVAL_SECONDS * 2 < TTL
+
+
+async def test_heartbeat_written_by_writer_passes_the_probe() -> None:
+    from ownchart.workers import vision_extract_job as vej
+
+    r = RecordingRedis()
+    await vej.write_worker_heartbeat(r)
+    (key, value, ex), = r.sets
+    assert (key, ex) == (WORKER_HEARTBEAT_KEY, TTL)
+    hc.evaluate_heartbeat(value, time.time(), TTL)
+
+
+async def test_startup_starts_heartbeat_before_recovery_and_shutdown_stops_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ownchart.workers import vision_extract_job as vej
+
+    r = RecordingRedis(fail_first=1)
+    heartbeat_running_at_recovery: list[bool] = []
+
+    async def _recovery(ctx: dict[str, Any]) -> None:
+        heartbeat_running_at_recovery.append(vej._HEARTBEAT_TASK in ctx)
+
+    async def _noop(ctx: dict[str, Any]) -> int:
+        return 0
+
+    monkeypatch.setattr(vej, "WORKER_HEARTBEAT_INTERVAL_SECONDS", 0.01)
+    from ownchart.core import config
+    monkeypatch.setattr(config, "effective_config_report", lambda: {})
+    monkeypatch.setattr(vej, "_reenqueue_stranded_jobs", _recovery)
+    monkeypatch.setattr(vej, "reenqueue_stranded_pdf_renders", _noop)
+    monkeypatch.setattr(vej, "reenqueue_stranded_exports", _noop)
+    monkeypatch.setattr(vej, "retry_deletion_ledger_cron", _noop)
+
+    ctx: dict[str, Any] = {"redis": r}
+    await vej._on_startup(ctx)
+    assert heartbeat_running_at_recovery == [True]
+    task = ctx[vej._HEARTBEAT_TASK]
+    # The first write failed; the loop must survive it and keep writing.
+    for _ in range(200):
+        if len(r.sets) >= 2:
+            break
+        await asyncio.sleep(0.01)
+    assert len(r.sets) >= 2
+    assert not task.done()
+
+    await vej._on_shutdown(ctx)
+    assert task.cancelled()
+    assert r.deleted == [WORKER_HEARTBEAT_KEY]
+    writes = len(r.sets)
+    await asyncio.sleep(0.05)
+    assert len(r.sets) == writes
+
+
+async def test_shutdown_without_startup_is_safe() -> None:
+    from ownchart.workers import vision_extract_job as vej
+
+    await vej._on_shutdown({})

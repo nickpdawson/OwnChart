@@ -35,9 +35,10 @@ router = APIRouter()
 log = get_logger("ownchart.routes.health")
 
 # Worker liveness. The arq worker refreshes this key once a minute (see
-# ``workers/vision_extract_job.py::worker_heartbeat_cron``) with a TTL just
-# over the cron interval, so a dead worker's key expires on its own and
-# ``/readyz`` reports the worker degraded without any explicit teardown.
+# ``workers/vision_extract_job.py::_worker_heartbeat_loop``) with a TTL of
+# three intervals, so a dead worker's key expires on its own and
+# ``/readyz`` reports the worker degraded; a clean shutdown deletes it.
+# ``workers/healthcheck.py`` reads the same key for the container probe.
 WORKER_HEARTBEAT_KEY = "ownchart:worker:heartbeat"
 WORKER_HEARTBEAT_TTL_SECONDS = 180
 
