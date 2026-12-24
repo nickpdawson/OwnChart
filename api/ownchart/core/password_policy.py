@@ -24,6 +24,11 @@ from fastapi import HTTPException, status
 
 PASSWORD_MIN_LENGTH = 8
 PASSWORD_MAX_LENGTH = 256
+# Wire cap on every password field, including login and re-confirm sites
+# that never run the policy (ownchart#125). Above PASSWORD_MAX_LENGTH so a
+# set-password site still answers 257..1024 with the structured
+# ``password_policy`` 422; past this, pydantic rejects it before Argon2 runs.
+PASSWORD_FIELD_MAX_CHARS = 1024
 
 
 def password_policy_violations(password: str | None) -> list[str]:

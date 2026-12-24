@@ -274,6 +274,14 @@ def test_only_web_is_published_beyond_loopback(name: str) -> None:
     assert len(api_ports) == 1 and api_ports[0].endswith(":8000")
 
 
+def test_web_bind_address_is_configurable() -> None:
+    # ownchart#125: a single-host operator sets OWNCHART_WEB_BIND=127.0.0.1 so
+    # only the local proxy reaches web; unset keeps the remote-proxy hosts
+    # (crosscut, levi) on all interfaces.
+    services = _services("docker-compose.yml")
+    assert services["web"]["ports"] == ["${OWNCHART_WEB_BIND:-0.0.0.0}:8800:3000"]
+
+
 @pytest.mark.parametrize("name", STACKS)
 def test_services_that_use_the_data_tier_are_on_it(name: str) -> None:
     services = _services(name)

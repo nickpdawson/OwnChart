@@ -19,15 +19,16 @@ const nextConfig = {
     proxyTimeout: 240_000,
   },
   async headers() {
-    // P1-8b security headers. Applied to every response the web tier
-    // serves. Deliberately conservative on CSP: we set frame-ancestors /
-    // object-src / base-uri (safe for Next.js) but do NOT attempt a full
-    // script-src lockdown in this pass — Next's inline bootstrap + chunk
-    // loading would need nonces/hashes wired through, a separate change.
+    // P1-8b security headers, applied to every response the web tier serves.
     //
     // HSTS is sent unconditionally: browsers only honor it over HTTPS, so
     // it's a no-op for a plain-HTTP localhost dev instance and correct for
     // every TLS-terminated deployment.
+    //
+    // The page Content-Security-Policy (default-src, nonce'd script-src,
+    // etc.) is set per request in middleware.ts, because the nonce has to
+    // change on every response. Middleware does not run on the api proxy
+    // paths (see the comment there), so those keep the static policy below.
     const securityHeaders = [
       {
         key: "Strict-Transport-Security",
@@ -39,17 +40,27 @@ const nextConfig = {
         key: "Permissions-Policy",
         value: "camera=(), microphone=(), geolocation=()",
       },
+    ];
+    const apiCsp = [
       {
         key: "Content-Security-Policy",
         value: "frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
       },
     ];
-    return [{ source: "/:path*", headers: securityHeaders }];
+    return [
+      { source: "/:path*", headers: securityHeaders },
+      { source: "/api/:path*", headers: apiCsp },
+      { source: "/healthz", headers: apiCsp },
+      { source: "/readyz", headers: apiCsp },
+    ];
   },
   async rewrites() {
     // The web container talks to the api container over the docker network.
     // Browser-originated /api/* calls are proxied to the FastAPI service,
     // which keeps cookies same-origin and avoids CORS entirely.
+    // /openapi.json is deliberately not proxied (ownchart#125): it mapped
+    // every route to anyone on the internet, and the api turns it off in
+    // prod anyway.
     const apiBase = process.env.OWNCHART_API_INTERNAL_URL || "http://api:8000";
     return [
       {
@@ -63,10 +74,6 @@ const nextConfig = {
       {
         source: "/readyz",
         destination: `${apiBase}/readyz`,
-      },
-      {
-        source: "/openapi.json",
-        destination: `${apiBase}/openapi.json`,
       },
     ];
   },

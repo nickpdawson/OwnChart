@@ -7,7 +7,7 @@ if TYPE_CHECKING:
     from ..models.agreement_acceptance import AgreementAcceptance
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,7 +25,7 @@ from ..core.auth_context import (
 from ..core.config import get_settings
 from ..core.db import get_session
 from ..core.logger import get_logger
-from ..core.password_policy import enforce_password_policy
+from ..core.password_policy import PASSWORD_FIELD_MAX_CHARS, enforce_password_policy
 from ..core.rate_limit import RateLimited, enforce_rate_limit
 from ..core.security import (
     hash_password,
@@ -106,7 +106,7 @@ def _verification_expiry_note() -> str:
 
 class LoginRequest(BaseModel):
     email: EmailStr
-    password: str
+    password: str = Field(max_length=PASSWORD_FIELD_MAX_CHARS)
 
 
 class RegisterRequest(LoginRequest):
@@ -1223,8 +1223,8 @@ class ChangePasswordRequest(BaseModel):
     """Body of ``POST /api/auth/password`` — authenticated self-service
     password change. Requires the current password so a stolen but
     still-valid session can't silently rotate the credential."""
-    current_password: str
-    new_password: str
+    current_password: str = Field(max_length=PASSWORD_FIELD_MAX_CHARS)
+    new_password: str = Field(max_length=PASSWORD_FIELD_MAX_CHARS)
 
 
 @router.post("/password")

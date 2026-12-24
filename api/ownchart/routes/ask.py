@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.auth_context import AuthContext, get_auth_context
+from ..core.body_limit import QUESTION_MAX_CHARS
 from ..core.consent import require_phi_consent
 from ..core.db import get_session
 from ..core.demo_session import apply_demo_session_scope, require_demo_session_id
@@ -73,8 +74,11 @@ def _is_self_harm(text: str) -> bool:
     return any(re.search(p, t) for p in _SELF_HARM_PATTERNS)
 
 
+ASK_QUESTION_MAX_CHARS = QUESTION_MAX_CHARS  # ownchart#125
+
+
 class AskRequest(BaseModel):
-    question: str
+    question: str = Field(max_length=ASK_QUESTION_MAX_CHARS)
 
 
 class Citation(BaseModel):

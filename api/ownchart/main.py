@@ -1,11 +1,13 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import TypedDict
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from .core.body_limit import BodySizeLimitMiddleware
 from .core.config import effective_config_report, get_settings
 from .core.db import SessionLocal
 from .core.demo_calendar_seed import seed_demo_calendar_if_needed
@@ -223,11 +225,30 @@ async def _demo_readonly_middleware(request: Request, call_next):
     )
 
 
+class ApiDocsUrls(TypedDict):
+    openapi_url: str | None
+    docs_url: str | None
+    redoc_url: str | None
+
+
+def api_docs_urls(env: str) -> ApiDocsUrls:
+    """OpenAPI schema and docs UIs are off in prod (ownchart#125).
+
+    The schema maps every route and request model, which helps nobody on a
+    production instance but an attacker. Dev and test keep it: local tooling
+    and the openapi contract tests read /openapi.json.
+    """
+    if env == "prod":
+        return {"openapi_url": None, "docs_url": None, "redoc_url": None}
+    return {"openapi_url": "/openapi.json", "docs_url": "/docs", "redoc_url": "/redoc"}
+
+
 app = FastAPI(
     title="OwnChart API",
     version=VERSION,
     description="Patient-owned longitudinal health intelligence.",
     lifespan=lifespan,
+    **api_docs_urls(settings.env),
 )
 
 if settings.cors_allow_origins:
@@ -248,6 +269,12 @@ app.middleware("http")(_demo_readonly_middleware)
 # without this, every visitor's Ask chat lands on the same shared
 # demo user_id and ends up visible to subsequent visitors.
 app.add_middleware(DemoSessionMiddleware)
+
+# Refuse oversized request bodies before FastAPI buffers and parses them
+# (ownchart#125). Outside the demo guard and session issuer so a 413 costs
+# no session work; inside the security-header middleware below so the 413
+# still carries nosniff / no-store. Caps and exemptions: core/body_limit.py.
+app.add_middleware(BodySizeLimitMiddleware)
 
 
 # P1-8b: security headers on every /api response. The web tier sets the

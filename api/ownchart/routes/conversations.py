@@ -27,6 +27,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.auth_context import AuthContext, get_auth_context, require_role
+from ..core.body_limit import QUESTION_MAX_CHARS
 from ..core.config import get_settings
 from ..core.db import get_session
 from ..core.demo_session import (
@@ -170,11 +171,11 @@ class CreateRequest(BaseModel):
     kind: str = "ask"
     title: str | None = None
     scope: dict[str, Any] | None = None
-    first_message: str | None = None  # optional convenience
+    first_message: str | None = Field(default=None, max_length=QUESTION_MAX_CHARS)
 
 
 class SendRequest(BaseModel):
-    content: str
+    content: str = Field(max_length=QUESTION_MAX_CHARS)
     # Q-B2 (2026-05-11 PM): optional per-turn overrides. When omitted,
     # we fall through to ai.default_provider from settings.
     provider: str | None = None
