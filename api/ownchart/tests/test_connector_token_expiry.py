@@ -76,6 +76,13 @@ def test_token_auth_only_with_secret():
 def _install_transport(monkeypatch, handler):
     real = httpx.AsyncClient
 
+    async def _public(url: str) -> None:
+        return None
+
+    # ehr.example does not resolve; the destination policy has its own
+    # tests in test_connector_ssrf_oauth.py.
+    monkeypatch.setattr(fhir, "assert_public_https", _public)
+
     def factory(**kw):
         kw.pop("transport", None)
         return real(transport=httpx.MockTransport(handler), **kw)
@@ -174,6 +181,11 @@ async def test_exchange_sends_basic_auth_only_with_secret(monkeypatch):
         return httpx.Response(200, json={"access_token": "a", "expires_in": 3600})
 
     _install_transport(monkeypatch, handler)
+
+    async def _public(url: str) -> None:
+        return None
+
+    monkeypatch.setattr(fhir, "assert_public_https", _public)
     await fhir.exchange_code_for_token(
         token_endpoint="https://ehr.example/oauth2/token",
         client_id="cid",
@@ -186,6 +198,8 @@ async def test_exchange_sends_basic_auth_only_with_secret(monkeypatch):
         client_id="cid",
         refresh_token="r",
         client_secret="sec",
+        fhir_base="https://ehr.example/api/FHIR/R4/",
+        ehr_vendor="epic",
     )
     assert seen[0] is None
     assert seen[1] is not None and seen[1].startswith("Basic ")
@@ -253,6 +267,11 @@ def _wire(app, monkeypatch, *, expires_at, refresh=None):
 
     app.dependency_overrides[get_session] = _session
     monkeypatch.setattr(connectors, "decrypt_str", lambda v: "tok" if v else None)
+
+    async def _public(url: str) -> None:
+        return None
+
+    monkeypatch.setattr(fhir, "assert_public_https", _public)
     client = authed_client(app, user_id=uid, active_record_id=rid, role="owner")
     return client, db
 

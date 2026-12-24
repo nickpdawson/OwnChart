@@ -21,11 +21,16 @@ import hashlib
 import secrets
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urljoin, urlsplit
 
 import httpx
 
 from ..core.logger import get_logger
+from ..core.net_guard import (
+    UnsafeDestinationError,
+    avalidate_public_https_url,
+    same_origin,
+)
 
 log = get_logger("ownchart.ingest.fhir")
 
@@ -80,7 +85,23 @@ def _smart_config_url(fhir_base: str) -> str:
     return f"{_strip_slash(fhir_base)}/.well-known/smart-configuration"
 
 
+async def assert_public_https(url: str) -> None:
+    """Raise UnsafeDestinationError unless `url` is https and its host
+    resolves only to public addresses. Module-level so tests can stub
+    DNS in one place."""
+    await avalidate_public_https_url(url)
+
+
 async def discover_smart_config(fhir_base: str) -> SmartConfig:
+    """Fetch the SMART configuration for `fhir_base`.
+
+    The FHIR base and both advertised endpoints must be https on
+    public hosts. The configuration document is attacker-controlled
+    when the FHIR base is: without these checks it could point the
+    token exchange (and the client secret) at an internal service.
+    Raises UnsafeDestinationError on a policy violation.
+    """
+    await assert_public_https(fhir_base)
     url = _smart_config_url(fhir_base)
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_S) as c:
         r = await c.get(url, headers={"Accept": "application/json"})
@@ -88,8 +109,10 @@ async def discover_smart_config(fhir_base: str) -> SmartConfig:
         raw = r.json()
     auth = raw.get("authorization_endpoint")
     tok = raw.get("token_endpoint")
-    if not auth or not tok:
+    if not auth or not tok or not isinstance(auth, str) or not isinstance(tok, str):
         raise RuntimeError(f"smart-configuration missing authorization/token endpoint at {url}")
+    await assert_public_https(auth)
+    await assert_public_https(tok)
     return SmartConfig(
         fhir_base=_strip_slash(fhir_base),
         authorize_endpoint=auth,
@@ -130,6 +153,88 @@ def build_authorize_url(
     return f"{authorize_endpoint}{sep}{urlencode(params)}"
 
 
+# Registrable domains that may receive a vendor's confidential-client
+# secret even when the token endpoint is on a different host than the
+# connector's FHIR base. Cerner is the case that needs it: FHIR on
+# fhir-myrecord.cerner.com, tokens on authorization.cerner.com. Epic,
+# Athena and ModMed serve the token endpoint from the FHIR host itself
+# (Epic: each health system's own host, so no Epic-wide domain list
+# could cover them; the same-host rule does).
+VENDOR_TOKEN_DOMAINS: dict[str, tuple[str, ...]] = {
+    "epic": ("epic.com",),
+    "cerner": ("cerner.com",),
+    "athena": ("athenahealth.com",),
+    "modmed": ("ema-api.com", "modmed.com"),
+}
+
+
+def _host_in_domains(host: str, domains: tuple[str, ...]) -> bool:
+    return any(host == d or host.endswith("." + d) for d in domains)
+
+
+def client_secret_allowed(
+    *,
+    token_endpoint: str,
+    fhir_base: str | None,
+    ehr_vendor: str | None,
+) -> bool:
+    """May the vendor's client secret be sent to `token_endpoint`?
+
+    The secret is one per vendor (OWNCHART_<VENDOR>_CLIENT_SECRET) and
+    shared by every connector of that vendor, while the token endpoint
+    comes from a SMART configuration document fetched from the
+    connector's FHIR base. Sending the secret wherever that document
+    points would hand it to anyone who can add or poison a catalog row.
+
+    Allowed only over https, and only when the token host either
+    equals the connector's FHIR base host (https) or sits under one
+    of the vendor's domains in VENDOR_TOKEN_DOMAINS.
+    """
+    try:
+        tok = urlsplit(token_endpoint.strip())
+        tok_host = (tok.hostname or "").lower()
+    except ValueError:
+        return False
+    if tok.scheme.lower() != "https" or not tok_host:
+        return False
+    if fhir_base:
+        try:
+            base = urlsplit(fhir_base.strip())
+            if base.scheme.lower() == "https" and (base.hostname or "").lower() == tok_host:
+                return True
+        except ValueError:
+            pass
+    domains = VENDOR_TOKEN_DOMAINS.get((ehr_vendor or "").lower(), ())
+    return _host_in_domains(tok_host, domains)
+
+
+def _guarded_secret(
+    *,
+    token_endpoint: str,
+    client_secret: str | None,
+    fhir_base: str | None,
+    ehr_vendor: str | None,
+) -> str | None:
+    """Return `client_secret` if it may go to `token_endpoint`, else None.
+
+    Withholding (rather than failing) keeps PKCE public-client flows
+    working; the provider then either accepts the public client or
+    rejects the exchange, and the secret never leaves the server.
+    """
+    if not client_secret:
+        return None
+    if client_secret_allowed(
+        token_endpoint=token_endpoint, fhir_base=fhir_base, ehr_vendor=ehr_vendor,
+    ):
+        return client_secret
+    log.warning(
+        "fhir_client_secret_withheld",
+        ehr_vendor=ehr_vendor,
+        token_host=(urlsplit(token_endpoint).hostname or "")[:120],
+    )
+    return None
+
+
 def _token_auth(client_id: str, client_secret: str | None) -> httpx.BasicAuth | None:
     """Confidential-client auth for the token endpoint.
 
@@ -153,7 +258,23 @@ async def exchange_code_for_token(
     redirect_uri: str,
     pkce_verifier: str,
     client_secret: str | None = None,
+    fhir_base: str | None = None,
+    ehr_vendor: str | None = None,
 ) -> TokenResponse:
+    """Redeem an authorization code.
+
+    `client_secret` is sent only when `client_secret_allowed` passes
+    for (`token_endpoint`, `fhir_base`, `ehr_vendor`); otherwise the
+    exchange runs as a public PKCE client. The token endpoint itself
+    must be https on a public host.
+    """
+    await assert_public_https(token_endpoint)
+    client_secret = _guarded_secret(
+        token_endpoint=token_endpoint,
+        client_secret=client_secret,
+        fhir_base=fhir_base,
+        ehr_vendor=ehr_vendor,
+    )
     body = {
         "grant_type": "authorization_code",
         "code": code,
@@ -180,7 +301,18 @@ async def refresh_access_token(
     client_id: str,
     refresh_token: str,
     client_secret: str | None = None,
+    fhir_base: str | None = None,
+    ehr_vendor: str | None = None,
 ) -> TokenResponse:
+    """Refresh an access token. Same secret and destination rules as
+    `exchange_code_for_token`."""
+    await assert_public_https(token_endpoint)
+    client_secret = _guarded_secret(
+        token_endpoint=token_endpoint,
+        client_secret=client_secret,
+        fhir_base=fhir_base,
+        ehr_vendor=ehr_vendor,
+    )
     body = {
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
@@ -325,13 +457,40 @@ class FhirSnapshot:
         self.counts[rt] = self.counts.get(rt, 0) + 1
 
 
+async def next_link_target(current_url: str, next_url: Any, fhir_base: str) -> str:
+    """Resolve and vet a Bundle `next` link before the bearer token
+    goes to it.
+
+    The link comes from the server's response body, so a compromised
+    or hostile FHIR server could otherwise point the next request (and
+    the patient's access token) anywhere. The resolved URL must be
+    https, share scheme + host + port with `fhir_base`, and resolve to
+    public addresses only. Raises UnsafeDestinationError.
+    """
+    if not isinstance(next_url, str) or not next_url.strip():
+        raise UnsafeDestinationError("url_empty")
+    target = urljoin(current_url, next_url.strip())
+    if not same_origin(target, fhir_base):
+        raise UnsafeDestinationError("cross_origin")
+    await assert_public_https(target)
+    return target
+
+
 async def _fetch_paginated(
     client: httpx.AsyncClient,
     initial_url: str,
     *,
     max_pages: int = 50,
     snap: FhirSnapshot | None = None,
+    fhir_base: str | None = None,
 ) -> list[dict[str, Any]]:
+    """Follow a search Bundle's `next` links.
+
+    Every `next` link is checked by `next_link_target` against
+    `fhir_base` (default: the initial URL's origin). A rejected link
+    ends pagination for this query and is noted on `snap`.
+    """
+    origin_ref = fhir_base or initial_url
     out: list[dict[str, Any]] = []
     url: str | None = initial_url
     pages = 0
@@ -379,10 +538,16 @@ async def _fetch_paginated(
             res = entry.get("resource")
             if isinstance(res, dict):
                 out.append(res)
-        next_url = None
+        next_url: str | None = None
         for link in bundle.get("link", []) or []:
-            if link.get("relation") == "next":
-                next_url = link.get("url")
+            if isinstance(link, dict) and link.get("relation") == "next":
+                try:
+                    next_url = await next_link_target(url, link.get("url"), origin_ref)
+                except UnsafeDestinationError as e:
+                    if snap is not None:
+                        snap.note_failure(f"next link rejected: {e.reason}")
+                    log.warning("fhir_next_link_rejected", reason=e.reason)
+                    next_url = None
                 break
         url = next_url
         pages += 1
@@ -425,6 +590,8 @@ async def fetch_patient_record(
 
     `ehr_vendor` tunes the query manifest — see _queries_for_vendor.
     """
+    # The bearer token goes to this base on every request below.
+    await assert_public_https(fhir_base)
     base = _strip_slash(fhir_base)
     snap = FhirSnapshot()
     queries = _queries_for_vendor(ehr_vendor)
@@ -462,7 +629,7 @@ async def fetch_patient_record(
             url = f"{base}/{rt}?{urlencode(params)}"
             async with sem:
                 try:
-                    resources = await _fetch_paginated(client, url, snap=snap)
+                    resources = await _fetch_paginated(client, url, snap=snap, fhir_base=base)
                     for r in resources:
                         snap.add(r)
                 except FhirAuthError:

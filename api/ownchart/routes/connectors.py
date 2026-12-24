@@ -32,18 +32,19 @@ from ..core.db import get_session
 from ..core.device_auth import get_user_from_device_token_or_session
 from ..core.error_sanitize import safe_error_summary
 from ..core.logger import get_logger
+from ..core.net_guard import UnsafeDestinationError
 from ..core.oauth_state import (
     OAuthStateError,
     decode_oauth_state,
     sign_oauth_state,
 )
+from ..core.record_access import active_write_membership
 from ..ingest import fhir as fhir_ingest
 from ..ingest import fhir_attachments, provider_directory, storage
 from ..ingest import pdf as pdf_ingest
 from ..ingest.fact_classifier import review_state_for_fhir
 from ..models.evidence_anchor import EvidenceAnchor
 from ..models.extracted_fact import ExtractedFact
-from ..models.membership import Membership
 from ..models.oauth_session import OAuthSession
 from ..models.provider_connection import ProviderConnection
 from ..models.provider_connector import ProviderConnector
@@ -110,6 +111,15 @@ class CreateConnectorRequest(BaseModel):
 
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9]+")
 
+# ehr_vendor values a connector may carry. The vendor string names the
+# OWNCHART_<VENDOR>_CLIENT_ID / _CLIENT_SECRET env vars, so an
+# unchecked value could read another integration's credentials (for
+# example OWNCHART_GOOGLE_CALENDAR_CLIENT_SECRET) and send them to the
+# connector's token endpoint.
+KNOWN_EHR_VENDORS: frozenset[str] = frozenset(
+    {"epic", "athena", "cerner", "modmed", "unknown"}
+)
+
 
 def _slugify(name: str) -> str:
     s = _SLUG_RE.sub("-", name.strip().lower()).strip("-")
@@ -135,9 +145,22 @@ def _client_secret_for(ehr_vendor: str | None) -> str | None:
     OWNCHART_EPIC_CLIENT_SECRET. Without it, every Epic connection
     needs a manual reconnect once the access token expires.
     """
-    if not ehr_vendor:
+    if not ehr_vendor or ehr_vendor.lower() not in KNOWN_EHR_VENDORS:
         return None
     return os.environ.get(_client_secret_env_for(ehr_vendor)) or None
+
+
+def _unsafe_destination(what: str, e: UnsafeDestinationError) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail={
+            "code": "unsafe_connector_url",
+            "message": (
+                f"The connector's {what} must be an https URL on a public "
+                f"host ({e.reason})."
+            ),
+        },
+    )
 
 
 # Per-vendor SMART scope defaults. Epic accepts the wildcard
@@ -428,19 +451,44 @@ async def directory_search(
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_connector(
     body: CreateConnectorRequest,
-    _ctx: AuthContext = Depends(require_role("caregiver")),
+    ctx: AuthContext = Depends(require_role("caregiver")),
     db: AsyncSession = Depends(get_session),
 ) -> ConnectorSummary:
     """Materialize a directory hit (or a manually-typed entry) into a
-    provider_connectors row this user can then Connect to."""
+    provider_connectors row users can then Connect to.
+
+    Instance-admin only, like DELETE. The catalog is instance-global:
+    a row added here is offered to every user, and its fhir_base
+    decides where OwnChart fetches SMART configuration and sends the
+    vendor's client credentials. The fhir_base must be https on a
+    public host.
+    """
+    if not ctx.user.is_instance_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "not_instance_admin",
+                "message": (
+                    "Only an instance admin can add provider catalog "
+                    "rows. Ask the person who hosts this OwnChart to "
+                    "add the provider."
+                ),
+            },
+        )
     if not body.name.strip() or not body.fhir_base.strip():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="name and fhir_base required"
         )
-    if not body.fhir_base.startswith(("https://", "http://")):
+    vendor = body.ehr_vendor.strip().lower()
+    if vendor not in KNOWN_EHR_VENDORS:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="fhir_base must be an absolute URL"
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"ehr_vendor must be one of {sorted(KNOWN_EHR_VENDORS)}",
         )
+    try:
+        await fhir_ingest.assert_public_https(body.fhir_base.strip())
+    except UnsafeDestinationError as e:
+        raise _unsafe_destination("FHIR base URL", e) from None
     slug = _slugify(body.name)
     existing = (await db.execute(
         select(ProviderConnector).where(ProviderConnector.slug == slug)
@@ -451,13 +499,13 @@ async def create_connector(
             detail=f"Connector '{slug}' already exists",
         )
 
-    client_id = os.environ.get(_client_id_env_for(body.ehr_vendor))
-    scopes = body.scopes or _default_scopes_for(body.ehr_vendor)
+    client_id = os.environ.get(_client_id_env_for(vendor))
+    scopes = body.scopes or _default_scopes_for(vendor)
 
     c = ProviderConnector(
         slug=slug,
         name=body.name.strip()[:255],
-        ehr_vendor=body.ehr_vendor,
+        ehr_vendor=vendor,
         fhir_base=body.fhir_base.strip(),
         scopes=scopes,
         client_id=client_id,
@@ -586,10 +634,21 @@ async def start_connect(
             ),
         )
 
+    # Re-check the FHIR base on every connect: rows created before the
+    # https/public-host rule (or edited in the DB) are not trusted.
+    try:
+        await fhir_ingest.assert_public_https(c.fhir_base)
+    except UnsafeDestinationError as e:
+        log.warning("connector_unsafe_fhir_base", slug=c.slug, reason=e.reason)
+        raise _unsafe_destination("FHIR base URL", e) from None
+
     # Discover authorize/token endpoints if we don't already have them cached.
     if not c.authorize_endpoint or not c.token_endpoint:
         try:
             smart = await fhir_ingest.discover_smart_config(c.fhir_base)
+        except UnsafeDestinationError as e:
+            log.warning("smart_discovery_unsafe", slug=c.slug, reason=e.reason)
+            raise _unsafe_destination("SMART configuration", e) from None
         except Exception as e:  # noqa: BLE001
             # Network or HTTP failure on the EHR's SMART config endpoint.
             # Surface a useful 502 instead of a bare 500 — this happens for
@@ -613,6 +672,14 @@ async def start_connect(
         c.token_endpoint = smart.token_endpoint
         c.smart_config_url = c.smart_config_url or fhir_ingest._smart_config_url(c.fhir_base)
         c.raw_config = smart.raw
+    else:
+        # Cached endpoints get the same check as freshly discovered ones.
+        try:
+            await fhir_ingest.assert_public_https(c.authorize_endpoint)
+            await fhir_ingest.assert_public_https(c.token_endpoint)
+        except UnsafeDestinationError as e:
+            log.warning("connector_unsafe_cached_endpoint", slug=c.slug, reason=e.reason)
+            raise _unsafe_destination("OAuth endpoint", e) from None
 
     verifier, challenge = fhir_ingest.generate_pkce_pair()
     sess = OAuthSession(
@@ -645,6 +712,13 @@ async def start_connect(
         pkce_challenge=challenge,
         aud=c.fhir_base,
     )
+    # The browser navigates to this URL; anything but https (a
+    # javascript: or data: URL from a poisoned row) is refused here
+    # and again in the web client.
+    if not authorize_url.lower().startswith("https://"):
+        raise _unsafe_destination(
+            "authorize URL", UnsafeDestinationError("not_https"),
+        )
     log.info(
         "connector_oauth_start",
         connector=slug,
@@ -751,19 +825,16 @@ async def oauth_callback(
     # from the SIGNED state, not the request.
     bound_person_record_id = payload.person_record_id
 
-    # P1-11: re-verify the user still holds an ACTIVE membership binding them
-    # to the record this grant will write into. Membership can be revoked
-    # between connect-start and this callback; without this re-check a
-    # just-revoked user's EHR tokens would still be persisted against the
-    # record. Done BEFORE the token exchange so a revoked user's code is never
-    # even redeemed. iOS/web surface the 403 as a lost-access state.
-    active_membership = (await db.execute(
-        select(Membership)
-        .where(Membership.user_id == user.id)
-        .where(Membership.person_record_id == bound_person_record_id)
-        .where(Membership.revoked_at.is_(None))
-        .limit(1)
-    )).scalar_one_or_none()
+    # P1-11 / #119: re-verify the user still holds an ACTIVE caregiver or
+    # owner membership on the record this grant will write into, and that
+    # the record is not disconnected. Membership can be revoked or
+    # downgraded to viewer between connect-start and this callback; a
+    # viewer must never bind a connector. Done BEFORE the token exchange so
+    # the code is never redeemed for a user without write access. iOS/web
+    # surface the 403 as a lost-access state.
+    active_membership = await active_write_membership(
+        db, user_id=user.id, person_record_id=bound_person_record_id,
+    )
     if active_membership is None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -784,6 +855,8 @@ async def oauth_callback(
             redirect_uri=_redirect_uri(),
             pkce_verifier=sess.pkce_verifier,
             client_secret=_client_secret_for(connector.ehr_vendor),
+            fhir_base=connector.fhir_base,
+            ehr_vendor=connector.ehr_vendor,
         )
     except Exception as e:  # noqa: BLE001
         log.warning("oauth_token_exchange_failed", connector=connector.slug, error=str(e))
@@ -1235,6 +1308,23 @@ async def sync_connection(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Connector missing"
         )
 
+    # The bearer token goes to fhir_base on every query. Rows created
+    # before the https/public-host rule (any caregiver could add one)
+    # are re-checked here, before a refresh or fetch sends anything.
+    try:
+        await fhir_ingest.assert_public_https(connector.fhir_base)
+    except UnsafeDestinationError as e:
+        conn.status = "error"
+        conn.last_error = f"unsafe_connector_url: {e.reason}"
+        await db.commit()
+        log.warning(
+            "connector_sync_unsafe_fhir_base",
+            connector=connector.slug,
+            connection_id=str(conn.id),
+            reason=e.reason,
+        )
+        raise _unsafe_destination("FHIR base URL", e) from None
+
     access_token = decrypt_str(conn.access_token_enc)
     if not access_token:
         raise HTTPException(
@@ -1272,6 +1362,8 @@ async def sync_connection(
                 client_id=connector.client_id,
                 refresh_token=refresh_token,
                 client_secret=_client_secret_for(connector.ehr_vendor),
+                fhir_base=connector.fhir_base,
+                ehr_vendor=connector.ehr_vendor,
             )
             access_token = tok.access_token
             conn.access_token_enc = encrypt(tok.access_token)
@@ -1331,6 +1423,13 @@ async def sync_connection(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"{connector.name} rejected OwnChart's access. Reconnect to keep syncing.",
         ) from e
+    except UnsafeDestinationError as e:
+        # The base passed the check above but resolved somewhere
+        # internal by fetch time (DNS changed in between). Nothing sent.
+        conn.status = "error"
+        conn.last_error = f"unsafe_connector_url: {e.reason}"
+        await db.commit()
+        raise _unsafe_destination("FHIR base URL", e) from None
     except fhir_ingest.FhirFetchError as e:
         # Token fine, nothing came back: outage, network, 5xx. Keep the
         # tokens, record the failure, do not write an empty snapshot.

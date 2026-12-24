@@ -43,6 +43,7 @@ from ..models.auto_export_token import AutoExportToken
 from ..models.person_record import PersonRecord
 from ..models.user import User
 from .config import get_settings
+from .record_access import active_write_membership
 
 # The scope a token must carry to authorize `POST /api/auto-export/push`.
 # The `scopes` column defaults to ['push']; enforcing it here means a
@@ -164,14 +165,33 @@ async def authenticate_auto_export_push(
                 ),
             )
         user = await db.get(User, token_row.user_id)
-        if user is None:
-            # Orphan token (user gone, FK cascade failed somehow).
-            # Treat as unauthenticated rather than leak existence.
+        if user is None or user.disabled:
+            # Orphan token (user gone, FK cascade failed somehow) or a
+            # disabled account. Treat as unauthenticated rather than
+            # leak which one.
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid Authorization token.",
                 headers={"WWW-Authenticate":
                          'Bearer realm="auto-export"'},
+            )
+        # #119: the token outlives the access it was minted under. A
+        # caregiver whose membership was revoked or downgraded to viewer,
+        # or whose record was disconnected, keeps the raw token on their
+        # phone; re-check write access on every push.
+        membership = await active_write_membership(
+            db, user_id=user.id, person_record_id=token_row.person_record_id,
+        )
+        if membership is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "record_access_revoked",
+                    "message": (
+                        "This token's access to the record was revoked or "
+                        "the record was disconnected."
+                    ),
+                },
             )
         # Stamp last_used_at. Best-effort — don't fail the auth if
         # this UPDATE collides with a concurrent push.
@@ -242,7 +262,7 @@ async def authenticate_auto_export_push(
                    "create one before pushing.",
         )
     only_user = await db.get(User, only_record.created_by_user_id)
-    if only_user is None:
+    if only_user is None or only_user.disabled:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="The active person_record has no creating user.",

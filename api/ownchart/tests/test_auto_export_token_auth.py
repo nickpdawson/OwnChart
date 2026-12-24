@@ -11,6 +11,7 @@ Three defects this guards:
 from __future__ import annotations
 
 import uuid
+from typing import Any, cast
 
 import pytest
 from fastapi import HTTPException
@@ -60,35 +61,58 @@ def test_create_token_requires_owner(app_fixture):
 
 
 class _Result:
-    def __init__(self, obj):
+    def __init__(self, obj: Any) -> None:
         self._obj = obj
 
-    def scalar_one_or_none(self):
+    def scalar_one_or_none(self) -> Any:
         return self._obj
 
 
 class _FakeDB:
     """Minimal async DB stand-in for the token path of
-    authenticate_auto_export_push."""
+    authenticate_auto_export_push. Execute calls, in order: the token
+    SELECT, the write-membership SELECT (#119), the last_used_at
+    UPDATE."""
 
-    def __init__(self, token_row, user):
+    def __init__(
+        self, token_row: Any, user: Any, *, membership: bool = True, record: Any = None,
+    ) -> None:
+        from types import SimpleNamespace
+
         self._token = token_row
         self._user = user
+        self._membership = SimpleNamespace(role="caregiver") if membership else None
+        self._record = record if record is not None else SimpleNamespace(
+            disconnected_at=None,
+        )
         self.execute_calls = 0
 
-    async def execute(self, _stmt):
-        # First call = the token SELECT; later calls (last_used_at
-        # UPDATE) return an ignored result.
+    async def execute(self, _stmt: Any) -> _Result:
         self.execute_calls += 1
         if self.execute_calls == 1:
             return _Result(self._token)
+        if self.execute_calls == 2:
+            return _Result(self._membership)
         return _Result(None)
 
-    async def get(self, _model, _pk):
-        return self._user
+    async def get(self, model: Any, _pk: Any) -> Any:
+        from ownchart.models.person_record import PersonRecord
+        from ownchart.models.user import User
+
+        if model is User:
+            return self._user
+        if model is PersonRecord:
+            return self._record
+        return None
 
 
-def _token(scopes):
+def _user(tok: AutoExportToken, *, disabled: bool = False) -> Any:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(id=tok.user_id, disabled=disabled)
+
+
+def _token(scopes: list[str]) -> AutoExportToken:
     return AutoExportToken(
         id=uuid.uuid4(),
         user_id=uuid.uuid4(),
@@ -102,13 +126,7 @@ def _token(scopes):
 @pytest.mark.asyncio
 async def test_push_token_with_push_scope_authenticates():
     tok = _token([PUSH_SCOPE])
-
-    class _User:
-        pass
-
-    user = _User()
-    user.id = tok.user_id
-    db = _FakeDB(tok, user)
+    db = _FakeDB(tok, _user(tok))
     result = await authenticate_auto_export_push(
         db, authorization_header="Bearer whatever",
     )
@@ -136,3 +154,58 @@ async def test_push_token_empty_scopes_rejected():
             db, authorization_header="Bearer whatever",
         )
     assert exc.value.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# #119 — a token stops working when its user loses write access
+
+
+@pytest.mark.asyncio
+async def test_push_token_disabled_user_rejected() -> None:
+    tok = _token([PUSH_SCOPE])
+    db = _FakeDB(tok, _user(tok, disabled=True))
+    with pytest.raises(HTTPException) as exc:
+        await authenticate_auto_export_push(cast(Any, db), authorization_header="Bearer t")
+    assert exc.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_push_token_without_write_membership_rejected() -> None:
+    # Revoked membership, or one downgraded to viewer: the membership
+    # query (revoked_at IS NULL AND role IN caregiver/owner) finds nothing.
+    tok = _token([PUSH_SCOPE])
+    db = _FakeDB(tok, _user(tok), membership=False)
+    with pytest.raises(HTTPException) as exc:
+        await authenticate_auto_export_push(cast(Any, db), authorization_header="Bearer t")
+    assert exc.value.status_code == 403
+    assert cast(dict[str, Any], exc.value.detail)["code"] == "record_access_revoked"
+    # The last_used_at UPDATE never ran.
+    assert db.execute_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_push_token_disconnected_record_rejected() -> None:
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    tok = _token([PUSH_SCOPE])
+    db = _FakeDB(
+        tok, _user(tok),
+        record=SimpleNamespace(disconnected_at=datetime.now(UTC)),
+    )
+    with pytest.raises(HTTPException) as exc:
+        await authenticate_auto_export_push(cast(Any, db), authorization_header="Bearer t")
+    assert exc.value.status_code == 403
+
+
+def test_write_membership_query_filters_revoked_and_role() -> None:
+    """The membership SELECT must exclude revoked rows and viewers."""
+    import inspect
+
+    from ownchart.core import record_access
+
+    src = inspect.getsource(record_access.active_write_membership)
+    assert "Membership.revoked_at.is_(None)" in src
+    assert "Membership.role.in_(WRITE_ROLES)" in src
+    assert "disconnected_at is not None" in src
+    assert record_access.WRITE_ROLES == ("caregiver", "owner")

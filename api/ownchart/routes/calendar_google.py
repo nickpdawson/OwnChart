@@ -59,11 +59,13 @@ from ..core.crypto import encrypt
 from ..core.db import get_session
 from ..core.error_sanitize import safe_error_summary
 from ..core.logger import get_logger
+from ..core.oauth_nonce import NonceStoreUnavailable, claim_oauth_nonce
 from ..core.oauth_state import (
     OAuthStateError,
     decode_oauth_state,
     sign_oauth_state,
 )
+from ..core.record_access import active_write_membership
 from ..ingest.calendar_eventkit import PrivacyMode
 from ..ingest.google_calendar import (
     GoogleAuthError,
@@ -214,6 +216,41 @@ async def callback(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="oauth_state_user_mismatch",
+        )
+
+    # #119: the credential binds to the SIGNED record, which may not be
+    # the record `ctx` resolved. Re-check caregiver+ access on that
+    # record (membership not revoked or downgraded, record not
+    # disconnected) before the code is redeemed.
+    if await active_write_membership(
+        db, user_id=ctx.user.id, person_record_id=payload.person_record_id,
+    ) is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "record_access_revoked",
+                "message": (
+                    "Your access to this record was revoked. Connect "
+                    "Google Calendar again once access is restored."
+                ),
+            },
+        )
+
+    # Single-use state: the first callback claims the nonce, a replay of
+    # the same state inside its 10-minute window is refused. Fails closed
+    # when the nonce store is down.
+    try:
+        first_use = await claim_oauth_nonce("google_calendar", payload.csrf_nonce)
+    except NonceStoreUnavailable:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="oauth_state_store_unavailable: try connecting again shortly.",
+        ) from None
+    if not first_use:
+        log.warning("calendar_google_callback_state_replayed")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="oauth_state_already_used",
         )
 
     # Exchange the code for tokens.

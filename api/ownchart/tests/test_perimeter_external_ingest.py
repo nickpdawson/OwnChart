@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import inspect
 import uuid
+from typing import Any
 
 import pytest
 
@@ -255,6 +256,19 @@ def test_connectors_directory_403_on_denial(app_fixture):
     assert r.status_code == 403
 
 
+def test_connectors_create_403_for_non_admin_caregiver(app_fixture: Any) -> None:
+    """#111: the catalog is instance-global, so adding a row is
+    instance-admin only (same as DELETE). A caregiver or owner who is
+    not an instance admin gets 403 not_instance_admin."""
+    for role in ("caregiver", "owner"):
+        c = authed_client(app_fixture, role=role)
+        r = c.post("/api/connectors", json={
+            "name": "x", "fhir_base": "https://x.example", "ehr_vendor": "epic",
+        })
+        assert r.status_code == 403, role
+        assert r.json()["detail"]["code"] == "not_instance_admin"
+
+
 def test_connectors_create_403_on_denial(app_fixture):
     c = denied_client(app_fixture, code="record_access_revoked")
     r = c.post("/api/connectors", json={
@@ -372,9 +386,10 @@ def test_connectors_callback_rechecks_active_membership_before_persisting():
     easily round-tripped via TestClient)."""
     from ownchart.routes.connectors import oauth_callback
     src = inspect.getsource(oauth_callback)
-    # Re-checks an active (non-revoked) membership for the bound record.
-    assert "Membership.revoked_at.is_(None)" in src
-    assert "Membership.person_record_id == bound_person_record_id" in src
+    # Re-checks an active (non-revoked, caregiver+) membership for the
+    # bound record and a non-disconnected record (#119).
+    assert "active_write_membership(" in src
+    assert "person_record_id=bound_person_record_id" in src
     # The recheck happens BEFORE the code→token exchange.
     assert src.index("active_membership") < src.index("exchange_code_for_token")
     # Refuses with the stable code, no token persistence.

@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import type { ConnectorSummary } from "@/lib/api";
+import { httpsUrlOrNull } from "@/lib/safeUrl";
 
 function fmtDate(iso: string | null): string {
   if (!iso) return "never";
@@ -47,7 +48,10 @@ export function ConnectorRow({
         let detail = "";
         try {
           const j = await r.json();
-          detail = j?.detail ? ` — ${j.detail}` : "";
+          const d = j?.detail;
+          const text =
+            typeof d === "string" ? d : typeof d?.message === "string" ? d.message : "";
+          detail = text ? ` — ${text}` : "";
         } catch {
           /* ignore */
         }
@@ -55,8 +59,15 @@ export function ConnectorRow({
         return;
       }
       const body = await r.json();
+      const target = httpsUrlOrNull(body?.authorize_url);
+      if (!target) {
+        setError(
+          "Connect failed: the provider's sign-in address is not a secure https link. Ask your OwnChart admin to check this provider's settings.",
+        );
+        return;
+      }
       // EHR will redirect back to /api/connectors/callback → /connectors?connected=slug
-      window.location.href = body.authorize_url;
+      window.location.href = target;
     } finally {
       setBusy(null);
     }
