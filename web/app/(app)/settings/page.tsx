@@ -1,4 +1,9 @@
-import { getEffectiveSettings, getMe, getSettingsRegistry } from "@/lib/api";
+import {
+  getEffectiveSettings,
+  getInstanceInfo,
+  getMe,
+  getSettingsRegistry,
+} from "@/lib/api";
 import { SettingsClient } from "./SettingsClient";
 
 export const dynamic = "force-dynamic";
@@ -9,10 +14,11 @@ export const dynamic = "force-dynamic";
 // arrive when there's a second user to admin.
 
 export default async function SettingsPage() {
-  const [me, registry, effective] = await Promise.all([
+  const [me, registry, effective, instance] = await Promise.all([
     getMe(),
     getSettingsRegistry(),
     getEffectiveSettings(),
+    getInstanceInfo(),
   ]);
 
   return (
@@ -29,6 +35,7 @@ export default async function SettingsPage() {
         initialValues={effective.values}
         email={me?.email ?? null}
         phiConsent={me?.phi_consent_granted ?? false}
+        demoMode={instance?.demo_mode ?? false}
       />
     </div>
   );

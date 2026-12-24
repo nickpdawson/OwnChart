@@ -57,7 +57,7 @@ settings:
     scope: user
     storage: database
     type: enum
-    choices: [off, metadata_only, selected_evidence, full_source]
+    choices: ["off", metadata_only, selected_evidence, full_source]
     default: selected_evidence
     ui_writable: true
     file_writable: false
@@ -165,7 +165,7 @@ settings:
     scope: user
     storage: database
     type: enum
-    choices: [off, daily, weekly, monthly]
+    choices: ["off", daily, weekly, monthly]
     default: weekly
     ui_writable: true
     file_writable: false

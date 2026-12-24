@@ -73,6 +73,7 @@ class _Registry:
                 ) from e
             if setting.key in self._by_key:
                 raise SettingsError(f"Duplicate settings key: {setting.key}")
+            _check_enum_choices(setting)
             self._by_key[setting.key] = setting
 
     def get(self, key: str) -> Setting:
@@ -82,6 +83,41 @@ class _Registry:
 
     def all(self) -> list[Setting]:
         return list(self._by_key.values())
+
+
+def _check_enum_choices(setting: Setting) -> None:
+    """Refuse to load an enum whose choices are not all strings.
+
+    YAML 1.1 reads an unquoted off/on/yes/no as a boolean. An unquoted
+    `off` in `ai.privacy_mode` became False, so the egress gate's
+    `== "off"` check never matched and Off sent data anyway
+    (ownchart#113). Failing at load turns that into a startup error.
+    """
+    if setting.type != "enum":
+        return
+    bad = [c for c in setting.choices if not isinstance(c, str)]
+    if bad or not setting.choices:
+        raise SettingsError(
+            f"Settings registry enum {setting.key!r} has non-string choices "
+            f"{bad!r}; quote YAML keywords such as \"off\" in registry.yaml"
+        )
+    if not isinstance(setting.default, str) or setting.default not in setting.choices:
+        raise SettingsError(
+            f"Settings registry enum {setting.key!r} default "
+            f"{setting.default!r} is not one of its choices"
+        )
+
+
+def _normalize_stored(setting: Setting, value: Any) -> Any:
+    """Map a stored legacy boolean back to the enum string it meant.
+
+    While registry.yaml listed an unquoted `off`, the registry accepted
+    JSON false as that choice, so a row may hold it. Such rows read back
+    as "off", the string the registry advertises now.
+    """
+    if setting.type == "enum" and value is False and "off" in setting.choices:
+        return "off"
+    return value
 
 
 @lru_cache(maxsize=1)
@@ -147,7 +183,7 @@ async def effective(
     row = (await db.execute(stmt)).scalar_one_or_none()
     if row is None:
         return setting.default
-    return row.value
+    return _normalize_stored(setting, row.value)
 
 
 async def effective_all(
@@ -169,4 +205,7 @@ async def effective_all(
     if keys is not None:
         overrides_q = overrides_q.where(UserSetting.key.in_(list(keys)))
     overrides = {row.key: row.value for row in (await db.execute(overrides_q)).scalars().all()}
-    return {s.key: overrides.get(s.key, s.default) for s in settings}
+    return {
+        s.key: _normalize_stored(s, overrides[s.key]) if s.key in overrides else s.default
+        for s in settings
+    }

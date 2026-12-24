@@ -499,6 +499,9 @@ async def test_s1_vision_job_stops_at_the_page_after_consent_is_withdrawn(
         job = ExtractionJob(source_document_id=src.id, person_record_id=rec.id,
                             user_id=user.id, status="pending")
         s.add(job)
+        # Page images need Full source (ownchart#112); the withdrawal
+        # under test is consent, not the privacy tier.
+        s.add(UserSetting(user_id=user.id, key="ai.privacy_mode", value="full_source"))
         await s.commit()
         uid, rid, job_id = user.id, rec.id, job.id
 
@@ -754,6 +757,8 @@ async def test_s2_clinical_note_injection_cannot_auto_confirm_a_fabricated_fact(
             raw_metadata={"plaintext_excerpt": note, "title": "ED discharge"},
         )
         s.add(src)
+        # A whole note needs Full source (ownchart#112).
+        s.add(UserSetting(user_id=user.id, key="ai.privacy_mode", value="full_source"))
         await s.commit()
         uid, rid, sid = user.id, rec.id, src.id
 

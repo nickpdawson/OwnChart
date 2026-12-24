@@ -1,14 +1,22 @@
 "use client";
 
 import { useState } from "react";
+import { useRouter } from "next/navigation";
 import type { SettingShape } from "@/lib/api";
+import { errorDetail } from "@/lib/errors";
 
 type Props = {
   registry: SettingShape[];
   initialValues: Record<string, unknown>;
   email: string | null;
   phiConsent: boolean;
+  demoMode: boolean;
 };
+
+// Recorded with each consent change (ownchart#127) so the audit row
+// says which wording the person saw. Bump when the copy in
+// ConsentControl changes.
+const CONSENT_COPY_VERSION = "settings-2026-12-24";
 
 const SECTIONS: { key: string; label: string; blurb: string }[] = [
   {
@@ -40,6 +48,7 @@ export function SettingsClient({
   initialValues,
   email,
   phiConsent,
+  demoMode,
 }: Props) {
   const [values, setValues] = useState<Record<string, unknown>>(initialValues);
   const [saving, setSaving] = useState<string | null>(null);
@@ -79,16 +88,10 @@ export function SettingsClient({
         <dl className="mt-3 grid grid-cols-1 gap-2 rounded-xl border border-muted/15 bg-surface p-4 text-sm sm:grid-cols-[8rem_1fr]">
           <dt className="text-muted">Email</dt>
           <dd className="font-mono text-xs">{email ?? "—"}</dd>
-          <dt className="text-muted">PHI / LLM consent</dt>
-          <dd>
-            {phiConsent ? (
-              <span className="text-evidence">Granted</span>
-            ) : (
-              <span className="text-caution">Not granted</span>
-            )}
-          </dd>
         </dl>
       </section>
+
+      <ConsentControl initialGranted={phiConsent} demoMode={demoMode} />
 
       {/* AI providers — link out to the BYOK page. Inline editor
           would dwarf the rest of Settings; keep it on its own. */}
@@ -191,6 +194,166 @@ export function SettingsClient({
   );
 }
 
+function ConsentControl({
+  initialGranted,
+  demoMode,
+}: {
+  initialGranted: boolean;
+  demoMode: boolean;
+}) {
+  const router = useRouter();
+  const [granted, setGranted] = useState(initialGranted);
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  async function change(next: boolean) {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const r = await fetch("/api/consent", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ granted: next, copy_version: CONSENT_COPY_VERSION }),
+      });
+      if (!r.ok) {
+        const body: unknown = await r.json().catch(() => null);
+        setError(
+          errorDetail(body) ||
+            `Couldn't change this setting (HTTP ${r.status}). Nothing changed.`,
+        );
+        return;
+      }
+      const out = (await r.json()) as { granted: boolean };
+      setGranted(out.granted);
+      setConfirming(false);
+      setNotice(
+        out.granted
+          ? "AI is on. OwnChart can send data to your AI provider, within the LLM privacy mode below."
+          : "AI is off. OwnChart will not send anything to an AI provider.",
+      );
+      // Server components (the app shell, other pages) read consent too.
+      router.refresh();
+    } catch {
+      setError("Something went wrong. Check your connection and try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section id="ai-consent">
+      <h2 className="text-xs uppercase tracking-widest text-muted">
+        AI and your health information
+      </h2>
+      <div className="mt-3 rounded-xl border border-muted/15 bg-surface p-4 text-sm">
+        <div className="flex flex-wrap items-baseline justify-between gap-3">
+          <div className="max-w-2xl">
+            <p className="font-medium">
+              Send health information to an AI provider:{" "}
+              {granted ? (
+                <span className="text-evidence">On</span>
+              ) : (
+                <span className="text-caution">Off</span>
+              )}
+            </p>
+            <p className="mt-1 text-muted">
+              {granted
+                ? "Extraction, summaries and Ask can send parts of your record to the AI provider configured for this instance. LLM privacy mode below limits how much."
+                : "Nothing is sent to an AI provider. You can still view, correct and export your records. Extraction, summaries and Ask stay off."}
+            </p>
+          </div>
+          {!confirming && (
+            <button
+              type="button"
+              disabled={busy || demoMode}
+              onClick={() => {
+                setConfirming(true);
+                setNotice(null);
+                setError(null);
+              }}
+              className={
+                "rounded-md border px-3 py-1.5 text-sm disabled:opacity-50 " +
+                (granted
+                  ? "border-caution/40 text-caution hover:bg-caution/10"
+                  : "border-accent/40 text-accent hover:bg-accent/10")
+              }
+            >
+              {granted ? "Turn off AI…" : "Turn on AI…"}
+            </button>
+          )}
+        </div>
+
+        {demoMode && (
+          <p className="mt-3 text-muted">
+            The public demo keeps AI on so you can try Ask. You can change
+            this on your own OwnChart instance.
+          </p>
+        )}
+
+        {confirming && !demoMode && (
+          <div className="mt-4 rounded-lg border border-muted/20 bg-bg/40 p-3">
+            {granted ? (
+              <p>
+                Turn off AI? OwnChart stops sending anything to AI providers.
+                A job already running stops at its next AI request. Your
+                records stay as they are.
+              </p>
+            ) : (
+              <>
+                <p>Turn on AI? OwnChart may send your AI provider:</p>
+                <ul className="mt-2 list-disc space-y-1 pl-6 text-muted">
+                  <li>page images and OCR text from your documents,</li>
+                  <li>extracted clinical context and your annotations,</li>
+                  <li>your questions and the evidence excerpts found for them.</li>
+                </ul>
+                <p className="mt-2 text-muted">
+                  The provider&apos;s retention and security terms apply to
+                  what is sent. LLM privacy mode below limits how much.
+                </p>
+              </>
+            )}
+            <div className="mt-3 flex gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => change(!granted)}
+                className={
+                  "rounded-md border px-4 py-2 text-sm font-medium disabled:opacity-50 " +
+                  (granted
+                    ? "border-caution/50 bg-caution/10 text-caution hover:bg-caution/20"
+                    : "border-accent/50 bg-accent/10 text-accent hover:bg-accent/20")
+                }
+              >
+                {busy ? "Saving…" : granted ? "Turn off AI" : "Turn on AI"}
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setConfirming(false);
+                  setError(null);
+                }}
+                className="rounded-md border border-muted/30 px-4 py-2 text-sm text-muted hover:bg-muted/10"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div aria-live="polite">
+          {notice && <p className="mt-3 text-evidence">{notice}</p>}
+          {error && <p className="mt-3 text-caution">{error}</p>}
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function DeleteAccountSection({ email }: { email: string | null }) {
   const [open, setOpen] = useState(false);
   const [confirmEmail, setConfirmEmail] = useState("");
@@ -223,8 +386,19 @@ function DeleteAccountSection({ email }: { email: string | null }) {
         window.location.assign("/account-deleted");
         return;
       }
-      if (r.status === 403) {
-        setError("That password is incorrect.");
+      if (r.status === 403 || r.status === 409) {
+        // 403 is a wrong password or the read-only demo; 409 is the last
+        // admin with other users still on the instance. Show the API's
+        // own message so the person knows which.
+        const body: unknown = await r.json().catch(() => null);
+        const message = errorDetail(body);
+        if (message) {
+          setError(message);
+        } else if (r.status === 403) {
+          setError("That password is incorrect.");
+        } else {
+          setError(`Couldn't delete your account (HTTP ${r.status}).`);
+        }
       } else {
         setError(`Couldn't delete your account (HTTP ${r.status}).`);
       }

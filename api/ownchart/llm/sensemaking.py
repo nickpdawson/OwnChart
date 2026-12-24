@@ -288,6 +288,9 @@ async def summarize_source(
         input_source_ids=[source_id],
         person_record_id=person_record_id,
         tool_name="emit_source_sensemaking",
+        # Without excerpts the prompt holds fact labels, types, dates
+        # and counts only, which metadata_only allows (ownchart#112).
+        payload_tier="selected_evidence" if excerpts else "metadata",
     )
 
     job.model_run_id = result.model_run_id
