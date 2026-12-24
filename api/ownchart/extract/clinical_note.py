@@ -31,6 +31,7 @@ from ..core.config import get_settings
 from ..core.logger import get_logger
 from ..ingest.fact_classifier import review_state_for_vision
 from ..llm import call_with_tool, get_registry
+from ..llm.egress import LlmEgressDenied
 from ..models.evidence_anchor import EvidenceAnchor
 from ..models.extracted_fact import ExtractedFact
 from ..models.source_document import SourceDocument
@@ -282,21 +283,35 @@ async def extract_clinical_note(
         content_date = str(source.raw_metadata.get("creation") or "")
 
     prompt = get_registry().get("extract_clinical_note")
-    result = await call_with_tool(
-        db, user, prompt,
-        user_vars={
-            "note_title": title or source.original_filename or "(untitled)",
-            "source_label": source.source_label or "(unlabeled)",
-            "source_system": source.source_system or "(unknown)",
-            "content_date": content_date or "(unknown)",
-            "plaintext": plaintext,
-        },
-        purpose="extract_clinical_note",
-        input_source_ids=[source.id],
-        person_record_id=source.person_record_id,
-        tool_name="emit_clinical_note_extraction",
-        max_tokens=8192,
-    )
+    try:
+        result = await call_with_tool(
+            db, user, prompt,
+            user_vars={
+                "note_title": title or source.original_filename or "(untitled)",
+                "source_label": source.source_label or "(unlabeled)",
+                "source_system": source.source_system or "(unknown)",
+                "content_date": content_date or "(unknown)",
+                "plaintext": plaintext,
+            },
+            purpose="extract_clinical_note",
+            input_source_ids=[source.id],
+            person_record_id=source.person_record_id,
+            tool_name="emit_clinical_note_extraction",
+            max_tokens=8192,
+            payload_tier="full_source",
+        )
+    except LlmEgressDenied as e:
+        # Refused before anything left the host: consent, AI off, or a
+        # privacy mode below Full source. The note stays on disk and the
+        # stable code is the error, never the message text. Callers stamp
+        # the source as failed; nothing re-queues it when the setting
+        # changes yet (follow-up to ownchart#112).
+        log.info("clinical_note_egress_refused", source_id=str(source.id), code=e.code)
+        return ClinicalNoteExtractionResult(
+            source_id=source.id, model_run_id=None, fact_count=0,
+            error=f"ai_refused:{e.code}",
+            notes_to_reviewer=None,
+        )
 
     if result.error or not result.tool_input:
         return ClinicalNoteExtractionResult(

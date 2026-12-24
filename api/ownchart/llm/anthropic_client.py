@@ -35,6 +35,7 @@ from ..core.logger import get_logger
 from ..models.llm_provider_credential import LlmProviderCredential
 from ..models.model_run import ModelRun
 from ..models.user import User
+from ..settings.registry import effective as setting_effective
 from .budget import (
     RESERVATION_KEY,
     STATE_SETTLED,
@@ -194,17 +195,24 @@ async def call_with_tool(
     image_media_type: str | None = None,
     max_tokens: int = 4096,
     provider: str | None = None,
+    payload_tier: str | None = None,
 ) -> LlmCallResult:
     """Call an LLM with optional tool-use enforcement and one image input.
 
     `tool_name` (when set) MUST match a tool defined in the prompt YAML;
     the provider will force structured emission via that tool.
 
-    `provider` (optional) pins to a specific provider key. Defaults to
-    the registry's resolution chain (anthropic → openai → local_echo).
-    Per-user provider preference (from `ai.default_provider` setting)
-    should be passed here by the caller — we don't peek at settings
-    inside this module to keep it pure.
+    `provider` (optional) pins to a specific provider key. When it is
+    None, the acting user's `ai.default_provider` setting decides, so
+    every call site honors that choice without passing it (ownchart#118).
+    A named provider is binding either way: unconfigured raises
+    ProviderUnavailable instead of falling back. Only `auto` walks the
+    registry chain (anthropic → openai → local_echo).
+
+    `payload_tier` (optional) is what the payload carries: `metadata`,
+    `selected_evidence` or `full_source` (see `llm/egress.py`). Any
+    image, and whole-document purposes, are full_source whatever is
+    declared; an undeclared call counts as selected_evidence.
 
     `person_record_id` (optional) is the active record at call time. It
     is stamped on the ModelRun for attribution; pass it where a record
@@ -226,7 +234,17 @@ async def call_with_tool(
     # UI but must not rely on their own checks.
     await authorize_egress(
         db, user, person_record_id=person_record_id, purpose=purpose,
+        payload_tier=payload_tier, has_image=bool(image_b64),
     )
+
+    if provider is None:
+        # Read fresh: a long-lived job session must see a provider
+        # change made after it loaded the setting.
+        preferred = await setting_effective(
+            db, user, "ai.default_provider", fresh=True,
+        )
+        if isinstance(preferred, str):
+            provider = preferred
 
     rendered_user = prompt.render(**user_vars)
 

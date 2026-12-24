@@ -25,6 +25,8 @@ from ..core.error_sanitize import safe_error_summary
 from ..core.logger import get_logger
 from ..ingest.fact_classifier import review_state_for_vision
 from ..llm import call_with_tool, get_registry
+from ..llm.egress import LlmEgressDenied
+from ..llm.providers.base import ProviderUnavailable
 from ..models.evidence_anchor import EvidenceAnchor
 from ..models.extracted_fact import ExtractedFact
 from ..models.source_document import SourceDocument
@@ -124,6 +126,7 @@ async def extract_page(
         tool_name="emit_extraction",
         image_b64=image_b64,
         image_media_type=media_type,
+        payload_tier="full_source",
     )
 
     if result.error or not result.tool_input:
@@ -361,6 +364,14 @@ async def extract_source_pages(
                 page_anchor=anchor,
                 patient_context=patient_context,
             )
+        except LlmEgressDenied as e:
+            # Every later page would be refused the same way; stop and
+            # report the stable code, never the page text.
+            out.append(VisionPageResult(
+                page_number=page_n, model_run_id=None,
+                error=f"ai_refused:{e.code}", fact_count=0,
+            ))
+            break
         except Exception as e:  # noqa: BLE001
             log.warning("vision_page_failed", source_id=str(source.id), page=page_n, error=str(e))
             res = VisionPageResult(
@@ -428,22 +439,43 @@ async def extract_personal_photo(
     captured_str = captured.isoformat() if captured else "unknown"
 
     prompt = get_registry().get("personal_photo_vision")
-    result = await call_with_tool(
-        db,
-        user,
-        prompt,
-        user_vars={
-            "captured_at": captured_str,
-            "caption": source.user_supplied_caption or "(none)",
-            "filename": source.original_filename or "(unnamed)",
-        },
-        purpose="personal_photo_vision",
-        input_source_ids=[source.id],
-        person_record_id=source.person_record_id,
-        tool_name="emit_photo_description",
-        image_b64=image_b64,
-        image_media_type=media_type,
-    )
+    try:
+        result = await call_with_tool(
+            db,
+            user,
+            prompt,
+            user_vars={
+                "captured_at": captured_str,
+                "caption": source.user_supplied_caption or "(none)",
+                "filename": source.original_filename or "(unnamed)",
+            },
+            purpose="personal_photo_vision",
+            input_source_ids=[source.id],
+            person_record_id=source.person_record_id,
+            tool_name="emit_photo_description",
+            image_b64=image_b64,
+            image_media_type=media_type,
+            payload_tier="full_source",
+        )
+    except (LlmEgressDenied, ProviderUnavailable) as e:
+        # Refused before the image left the host: the privacy gate, or a
+        # chosen provider with no key (ownchart#118 makes the choice
+        # binding). The photo and its upload-time fact stay; only the
+        # description is skipped.
+        code = e.code if isinstance(e, LlmEgressDenied) else "ai_provider_unavailable"
+        log.info("personal_photo_egress_refused", source_id=str(source.id), code=code)
+        return PersonalPhotoResult(
+            model_run_id=None,
+            description=None,
+            body_parts_visible=[],
+            medical_devices=[],
+            setting=None,
+            recovery_signals=[],
+            relevance_score=0,
+            safety_response=None,
+            error=f"ai_refused:{code}",
+            structured_facts=[],
+        )
 
     if result.error and not result.tool_input:
         return PersonalPhotoResult(
