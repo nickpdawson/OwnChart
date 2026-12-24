@@ -28,6 +28,9 @@ import type {
 
 type Props = {
   initialJobs: ExportJob[];
+  // Non-owners (caregivers) confirm their password before a full export
+  // (ownchart#128). The API enforces it; this only shows the field.
+  requiresPassword?: boolean;
 };
 
 const POLL_INTERVAL_MS = 5_000;
@@ -105,7 +108,7 @@ function jobIsExpired(j: ExportJob): boolean {
   }
 }
 
-export function ExportClient({ initialJobs }: Props) {
+export function ExportClient({ initialJobs, requiresPassword = false }: Props) {
   const [jobs, setJobs] = useState<ExportJob[]>(initialJobs);
   const [open, setOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -118,6 +121,7 @@ export function ExportClient({ initialJobs }: Props) {
     useState<ExportDateRangeKind>("all");
   const [customStart, setCustomStart] = useState("");
   const [customEnd, setCustomEnd] = useState("");
+  const [password, setPassword] = useState("");
   const [domains, setDomains] = useState<Record<ExportDomain, boolean>>({
     clinical: true,
     body_signals: true,
@@ -205,8 +209,13 @@ export function ExportClient({ initialJobs }: Props) {
         method: "POST",
         headers: { "content-type": "application/json" },
         credentials: "include",
-        body: JSON.stringify({ requested_format: format, filters }),
+        body: JSON.stringify({
+          requested_format: format,
+          filters,
+          ...(requiresPassword ? { current_password: password } : {}),
+        }),
       });
+      setPassword("");
       if (!r.ok && r.status !== 504 && r.status !== 502) {
         let msg = `Create failed (${r.status}).`;
         try {
@@ -508,6 +517,26 @@ export function ExportClient({ initialJobs }: Props) {
               </div>
             </fieldset>
 
+            {requiresPassword && (
+              <label className="block text-sm">
+                <span className="text-xs uppercase tracking-widest text-muted">
+                  Your password
+                </span>
+                <span className="mt-1 block text-xs text-muted">
+                  You don&rsquo;t own this record, so confirm your password
+                  to export it.
+                </span>
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="mt-2 w-full rounded-md border border-muted/30 bg-bg/40 px-2 py-1.5 text-sm"
+                />
+              </label>
+            )}
+
             {error && (
               <p
                 role="alert"
@@ -523,6 +552,7 @@ export function ExportClient({ initialJobs }: Props) {
                 onClick={() => {
                   setOpen(false);
                   setError(null);
+                  setPassword("");
                 }}
                 disabled={activeRequestId !== null}
                 className="rounded-md border border-muted/30 px-3 py-1.5 text-sm hover:border-muted/60 hover:text-ink"

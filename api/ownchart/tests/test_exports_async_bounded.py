@@ -664,7 +664,7 @@ async def test_on_startup_runs_export_recovery_even_if_others_fail(
 @asynccontextmanager
 async def _client(
     app: FastAPI, store: Store, *, record_id: uuid.UUID, user_id: uuid.UUID | None = None,
-    role: str = "caregiver", cookies: dict[str, str] | None = None,
+    role: str = "owner", cookies: dict[str, str] | None = None,
 ) -> AsyncIterator[httpx.AsyncClient]:
     authed_client(app, role=role, active_record_id=record_id, user_id=user_id)
 
@@ -889,3 +889,95 @@ async def test_demo_in_flight_cap_counts_only_this_visitor(store: Store) -> None
         assert await exports_route._in_flight_count(db, rid, _req("b" * 32)) == 0
     finally:
         settings.demo_mode = original
+
+
+# ---------------------------------------------------------------------------
+# Re-auth for non-owners (ownchart#128)
+
+
+def _queue_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _enqueue(job_id: str) -> str:
+        return "arq-1"
+
+    monkeypatch.setattr(exports_route, "enqueue_export", _enqueue)
+
+
+async def test_caregiver_export_needs_password(
+    app_fixture: FastAPI, store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _queue_only(monkeypatch)
+    async with _client(app_fixture, store, record_id=uuid.uuid4(), role="caregiver") as c:
+        r = await c.post("/api/exports", json={"requested_format": "all"})
+        assert r.status_code == 403, r.text
+        assert r.json()["detail"]["code"] == "password_required"
+        r = await c.post("/api/exports", json={"current_password": ""})
+        assert r.json()["detail"]["code"] == "password_required"
+    assert store.jobs() == [] and store.audits() == []
+
+
+async def test_caregiver_export_wrong_password_refused(
+    app_fixture: FastAPI, store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _queue_only(monkeypatch)
+    secret = "wrong-SENTINEL-pw"  # noqa: S105 - test value
+    async with _client(app_fixture, store, record_id=uuid.uuid4(), role="caregiver") as c:
+        # The synthetic user's stored hash is not an argon2 hash; that is
+        # a mismatch, not a 500.
+        r = await c.post("/api/exports", json={"current_password": secret})
+    assert r.status_code == 403, r.text
+    assert r.json()["detail"]["code"] == "invalid_current_password"
+    assert secret not in r.text
+    assert store.jobs() == []
+
+
+async def test_caregiver_export_right_password_creates_job(
+    app_fixture: FastAPI, store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _queue_only(monkeypatch)
+    seen: list[str] = []
+
+    def _verify(plain: str, _hashed: str) -> bool:
+        seen.append(plain)
+        return plain == "right-pw"
+
+    monkeypatch.setattr(exports_route, "verify_password", _verify)
+    rid = uuid.uuid4()
+    async with _client(app_fixture, store, record_id=rid, role="caregiver") as c:
+        r = await c.post("/api/exports", json={"current_password": "right-pw"})
+    assert r.status_code == 201, r.text
+    assert seen == ["right-pw"]
+    [job] = store.jobs()
+    assert job.person_record_id == rid
+    # The password is never stored with the job or in its audit event.
+    assert "right-pw" not in json.dumps(job.filters, default=str)
+    assert all("right-pw" not in json.dumps(a.detail, default=str) for a in store.audits())
+
+
+async def test_owner_export_skips_password_check(
+    app_fixture: FastAPI, store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _queue_only(monkeypatch)
+
+    def _never(*_a: Any) -> bool:
+        raise AssertionError("owners are not asked for a password")
+
+    monkeypatch.setattr(exports_route, "verify_password", _never)
+    async with _client(app_fixture, store, record_id=uuid.uuid4(), role="owner") as c:
+        r = await c.post("/api/exports", json={})
+    assert r.status_code == 201, r.text
+
+
+async def test_caregiver_export_password_attempts_are_rate_limited(
+    app_fixture: FastAPI, store: Store, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _queue_only(monkeypatch)
+    monkeypatch.setattr(get_settings(), "rate_limit_auth_max_attempts", 2)
+    uid = uuid.uuid4()
+    async with _client(
+        app_fixture, store, record_id=uuid.uuid4(), role="caregiver", user_id=uid,
+    ) as c:
+        codes = [
+            (await c.post("/api/exports", json={"current_password": "nope"})).status_code
+            for _ in range(3)
+        ]
+    assert codes == [403, 403, 429]

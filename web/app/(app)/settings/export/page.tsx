@@ -67,7 +67,10 @@ export default async function ExportSettingsPage() {
         </ul>
       </div>
 
-      <ExportClient initialJobs={initial} />
+      <ExportClient
+        initialJobs={initial}
+        requiresPassword={activeRecordRole !== null && activeRecordRole !== "owner"}
+      />
     </div>
   );
 }
