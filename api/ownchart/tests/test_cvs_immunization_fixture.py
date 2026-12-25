@@ -11,10 +11,13 @@ import importlib.util
 import json
 import re
 from collections import Counter
+from collections.abc import Iterator
 from datetime import date, datetime
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 
-import fitz
+import fitz  # type: ignore[import-untyped]
 import pytest
 
 from ownchart.ingest.cvx import lookup_cvx, lookup_vaccine_name, resolve_vaccine_group
@@ -73,22 +76,27 @@ EXPECTED_PDF_ONLY = {
 
 FORBIDDEN_COLUMN_TERMS = re.compile(r"\b(lot|cvx|dose|ndc|manufacturer|mfr|expiration)\b", re.I)
 
+Row = tuple[str, str, str]
+Table = tuple[list[str], list[Row]]
+Resource = dict[str, Any]
 
-def _load_generator():
+
+def _load_generator() -> ModuleType:
     spec = importlib.util.spec_from_file_location("generate_cvs_fixture", GENERATOR_PATH)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-def _parse_table(doc: fitz.Document) -> tuple[list[str], list[tuple[str, str, str]]]:
+def _parse_table(doc: fitz.Document) -> Table:
     """Rebuild the Vaccine/Date/Source table from word positions on page 1.
 
     Columns are found from the header words' x positions, so this works on any
     PDF with the same layout, not just this generator's coordinates.
     """
     words = doc[0].get_text("words")
-    lines: dict[int, list] = {}
+    lines: dict[int, list[tuple[float, str]]] = {}
     for x0, y0, _x1, _y1, text, *_ in words:
         lines.setdefault(round(y0), []).append((x0, text))
     ordered = [sorted(v) for _, v in sorted(lines.items())]
@@ -99,7 +107,7 @@ def _parse_table(doc: fitz.Document) -> tuple[list[str], list[tuple[str, str, st
     header = ordered[header_idx]
     col_x = [x for x, _ in header]
 
-    rows = []
+    rows: list[Row] = []
     for ws in ordered[header_idx + 1:]:
         cells = ["", "", ""]
         for x, w in ws:
@@ -107,11 +115,11 @@ def _parse_table(doc: fitz.Document) -> tuple[list[str], list[tuple[str, str, st
             cells[col] = f"{cells[col]} {w}".strip()
         if not re.fullmatch(r"\d{2}/\d{2}/\d{4}", cells[1]):
             continue  # footer and other non-row text
-        rows.append(tuple(cells))
+        rows.append((cells[0], cells[1], cells[2]))
     return [w for _, w in header], rows
 
 
-def _resources(bundle: dict, resource_type: str) -> list[dict]:
+def _resources(bundle: Resource, resource_type: str) -> list[Resource]:
     resources = (e["resource"] for e in bundle["entry"])
     return [r for r in resources if r["resourceType"] == resource_type]
 
@@ -121,38 +129,39 @@ def _mdy(value: str) -> date:
 
 
 @pytest.fixture(scope="module")
-def pdf():
+def pdf() -> Iterator[fitz.Document]:
     doc = fitz.open(PDF_PATH)
     yield doc
     doc.close()
 
 
 @pytest.fixture(scope="module")
-def table(pdf):
+def table(pdf: fitz.Document) -> Table:
     return _parse_table(pdf)
 
 
 @pytest.fixture(scope="module")
-def bundle():
-    return json.loads(BUNDLE_PATH.read_text())
+def bundle() -> Resource:
+    data: Resource = json.loads(BUNDLE_PATH.read_text())
+    return data
 
 
 @pytest.fixture(scope="module")
-def immunizations(bundle):
+def immunizations(bundle: Resource) -> list[Resource]:
     return _resources(bundle, "Immunization")
 
 
 # --- PDF fixture -----------------------------------------------------------
 
 
-def test_fixture_is_a_single_page_pdf(pdf):
+def test_fixture_is_a_single_page_pdf(pdf: fitz.Document) -> None:
     assert PDF_PATH.read_bytes().startswith(b"%PDF-")
     assert pdf.page_count == 1
     assert not pdf.is_encrypted
     assert pdf.metadata["title"] == "Vaccination History"
 
 
-def test_text_layer_has_heading_and_patient(pdf):
+def test_text_layer_has_heading_and_patient(pdf: fitz.Document) -> None:
     text = pdf[0].get_text()
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     assert lines[0] == "Vaccination History"
@@ -160,24 +169,24 @@ def test_text_layer_has_heading_and_patient(pdf):
     assert "Date of birth: 04/18/1972" in lines
 
 
-def test_table_header_is_vaccine_date_source(table):
+def test_table_header_is_vaccine_date_source(table: Table) -> None:
     header, _ = table
     assert header == ["Vaccine", "Date", "Source"]
 
 
-def test_table_rows_match_expected(table):
+def test_table_rows_match_expected(table: Table) -> None:
     _, rows = table
     assert rows == EXPECTED_ROWS
 
 
-def test_both_sources_present_and_nothing_else(table):
+def test_both_sources_present_and_nothing_else(table: Table) -> None:
     _, rows = table
     sources = Counter(source for _, _, source in rows)
     assert set(sources) == SOURCES
     assert sources["CVS Pharmacy"] >= 1 and sources["Registry"] >= 1
 
 
-def test_no_lot_cvx_or_dose_columns(pdf, table):
+def test_no_lot_cvx_or_dose_columns(pdf: fitz.Document, table: Table) -> None:
     text = pdf[0].get_text()
     assert not FORBIDDEN_COLUMN_TERMS.search(text)
     _, rows = table
@@ -187,7 +196,7 @@ def test_no_lot_cvx_or_dose_columns(pdf, table):
         assert not re.search(r"\b(1st|2nd|3rd|\d+th|#\d)\b", vaccine, re.I)
 
 
-def test_rows_are_newest_first_and_dates_plausible(table):
+def test_rows_are_newest_first_and_dates_plausible(table: Table) -> None:
     _, rows = table
     dates = [_mdy(d) for _, d, _ in rows]
     assert dates == sorted(dates, reverse=True)
@@ -195,7 +204,7 @@ def test_rows_are_newest_first_and_dates_plausible(table):
     assert all(dob < d <= date(2026, 12, 6) for d in dates)
 
 
-def test_every_fixture_label_resolves_via_cvx(table):
+def test_every_fixture_label_resolves_via_cvx(table: Table) -> None:
     _, rows = table
     for vaccine, _, _ in rows:
         record = lookup_vaccine_name(vaccine)
@@ -206,7 +215,7 @@ def test_every_fixture_label_resolves_via_cvx(table):
         assert resolve_vaccine_group(vaccine) == group
 
 
-def test_parser_rejects_a_layout_with_extra_columns():
+def test_parser_rejects_a_layout_with_extra_columns() -> None:
     doc = fitz.open()
     page = doc.new_page()
     for x, title in zip((54, 200, 300, 400), ("Vaccine", "Date", "Source", "Lot"), strict=True):
@@ -216,7 +225,7 @@ def test_parser_rejects_a_layout_with_extra_columns():
     doc.close()
 
 
-def test_parser_skips_non_row_text():
+def test_parser_skips_non_row_text() -> None:
     doc = fitz.open()
     page = doc.new_page()
     for x, title in zip((54, 330, 440), ("Vaccine", "Date", "Source"), strict=True):
@@ -231,25 +240,25 @@ def test_parser_skips_non_row_text():
 # --- Generator ---------------------------------------------------------------
 
 
-def test_pdf_bytes_carry_no_local_paths_or_ids():
+def test_pdf_bytes_carry_no_local_paths_or_ids() -> None:
     raw = PDF_PATH.read_bytes()
     for needle in (b"/Users/", b"/home/", b"C:\\", b"<x:xmpmeta", b"/Author ("):
         assert needle not in raw, needle
     assert re.search(rb"/ID\s*\[", raw) is None
 
 
-def test_generator_rows_match_committed_pdf(table):
+def test_generator_rows_match_committed_pdf(table: Table) -> None:
     generator = _load_generator()
     assert list(generator.ROWS) == table[1]
     assert generator.FIXTURE_PATH == PDF_PATH
 
 
-def test_generator_is_deterministic():
+def test_generator_is_deterministic() -> None:
     generator = _load_generator()
     assert generator.build_pdf_bytes() == generator.build_pdf_bytes()
 
 
-def test_generator_reproduces_committed_text_layer(pdf):
+def test_generator_reproduces_committed_text_layer(pdf: fitz.Document) -> None:
     generator = _load_generator()
     rebuilt = fitz.open(stream=generator.build_pdf_bytes(), filetype="pdf")
     try:
@@ -260,7 +269,7 @@ def test_generator_reproduces_committed_text_layer(pdf):
         rebuilt.close()
 
 
-def test_generator_writes_to_given_path(tmp_path):
+def test_generator_writes_to_given_path(tmp_path: Path) -> None:
     generator = _load_generator()
     out = tmp_path / "out.pdf"
     assert generator.main(["generate_cvs_fixture.py", str(out)]) == 0
@@ -270,7 +279,7 @@ def test_generator_writes_to_given_path(tmp_path):
 # --- Demo bundle immunizations ---------------------------------------------------
 
 
-def test_bundle_has_one_synthetic_patient(bundle):
+def test_bundle_has_one_synthetic_patient(bundle: Resource) -> None:
     patients = _resources(bundle, "Patient")
     assert len(patients) == 1
     patient = patients[0]
@@ -281,12 +290,12 @@ def test_bundle_has_one_synthetic_patient(bundle):
     assert "synthetic" in patient["meta"]["source"].lower()
 
 
-def test_bundle_resource_ids_are_unique(bundle):
+def test_bundle_resource_ids_are_unique(bundle: Resource) -> None:
     ids = Counter((e["resource"]["resourceType"], e["resource"]["id"]) for e in bundle["entry"])
     assert [k for k, n in ids.items() if n > 1] == []
 
 
-def test_bundle_immunizations_are_valid_r4(immunizations):
+def test_bundle_immunizations_are_valid_r4(immunizations: list[Resource]) -> None:
     assert len(immunizations) == 14
     for imm in immunizations:
         assert imm["status"] in R4_IMMUNIZATION_STATUS
@@ -303,7 +312,7 @@ def test_bundle_immunizations_are_valid_r4(immunizations):
         assert isinstance(imm["vaccineCode"]["text"], str) and imm["vaccineCode"]["text"]
 
 
-def test_bundle_cvx_codes_are_in_the_snapshot(immunizations):
+def test_bundle_cvx_codes_are_in_the_snapshot(immunizations: list[Resource]) -> None:
     for imm in immunizations:
         for coding in imm["vaccineCode"]["coding"]:
             record = lookup_cvx(coding["code"])
@@ -312,7 +321,7 @@ def test_bundle_cvx_codes_are_in_the_snapshot(immunizations):
             assert record.code == coding["code"]
 
 
-def test_new_bundle_doses_are_present(immunizations):
+def test_new_bundle_doses_are_present(immunizations: list[Resource]) -> None:
     by_id = {imm["id"]: imm for imm in immunizations}
     expected = {
         "imm-zoster-1": ("187", "2022-11-03"),
@@ -323,7 +332,9 @@ def test_new_bundle_doses_are_present(immunizations):
         imm = by_id[imm_id]
         coding = imm["vaccineCode"]["coding"][0]
         assert coding["code"] == code
-        assert coding["display"] == lookup_cvx(code).short_name
+        record = lookup_cvx(code)
+        assert record is not None, code
+        assert coding["display"] == record.short_name
         assert imm["primarySource"] is False
         assert {"system": IMMUNIZATION_ORIGIN, "code": "record", "display": "Written Record"} in (
             imm["reportOrigin"]["coding"]
@@ -332,15 +343,18 @@ def test_new_bundle_doses_are_present(immunizations):
         assert imm["status"] == "completed"
 
 
-def _bundle_group_dates(immunizations) -> set[tuple[str, date]]:
-    out = set()
+def _bundle_group_dates(immunizations: list[Resource]) -> set[tuple[str, date]]:
+    out: set[tuple[str, date]] = set()
     for imm in immunizations:
-        group = lookup_cvx(imm["vaccineCode"]["coding"][0]["code"]).vaccine_group
-        out.add((group, datetime.fromisoformat(imm["occurrenceDateTime"]).date()))
+        record = lookup_cvx(imm["vaccineCode"]["coding"][0]["code"])
+        assert record is not None
+        out.add((record.vaccine_group, datetime.fromisoformat(imm["occurrenceDateTime"]).date()))
     return out
 
 
-def test_fixture_overlaps_bundle_on_group_and_date(table, immunizations):
+def test_fixture_overlaps_bundle_on_group_and_date(
+    table: Table, immunizations: list[Resource],
+) -> None:
     _, rows = table
     pdf_keys = {(resolve_vaccine_group(v), _mdy(d)) for v, d, _ in rows}
     overlap = pdf_keys & _bundle_group_dates(immunizations)
@@ -348,7 +362,9 @@ def test_fixture_overlaps_bundle_on_group_and_date(table, immunizations):
     assert len(overlap) >= 2
 
 
-def test_fixture_has_pdf_only_doses_from_each_source(table, immunizations):
+def test_fixture_has_pdf_only_doses_from_each_source(
+    table: Table, immunizations: list[Resource],
+) -> None:
     _, rows = table
     bundle_keys = _bundle_group_dates(immunizations)
     pdf_only = {
@@ -360,7 +376,7 @@ def test_fixture_has_pdf_only_doses_from_each_source(table, immunizations):
     assert {s for _, _, s in pdf_only} == SOURCES
 
 
-def test_bundle_immunizations_survive_connector_extraction(immunizations):
+def test_bundle_immunizations_survive_connector_extraction(immunizations: list[Resource]) -> None:
     """The demo seed and live sync label and date Immunizations with these helpers."""
     from ownchart.routes.connectors import _FHIR_TO_CLAIM, _date_for_with_fallback, _label_for
 
@@ -384,30 +400,31 @@ _SECRET = re.compile(
 
 
 @pytest.fixture(scope="module", params=["pdf", "bundle"])
-def corpus(request, pdf):
+def corpus(request: pytest.FixtureRequest, pdf: fitz.Document) -> str:
     if request.param == "pdf":
-        return pdf[0].get_text() + json.dumps(pdf.metadata)
+        text: str = pdf[0].get_text()
+        return text + json.dumps(pdf.metadata)
     return BUNDLE_PATH.read_text()
 
 
-def test_no_real_contact_details(corpus):
+def test_no_real_contact_details(corpus: str) -> None:
     assert set(_EMAIL.findall(corpus)) <= {"demo@ownchart.me"}
     assert _PHONE.findall(corpus) == []
     assert _SSN.findall(corpus) == []
 
 
-def test_no_secrets(corpus):
+def test_no_secrets(corpus: str) -> None:
     assert _SECRET.search(corpus) is None
 
 
-def test_pdf_names_only_the_synthetic_patient(pdf):
+def test_pdf_names_only_the_synthetic_patient(pdf: fitz.Document) -> None:
     text = pdf[0].get_text()
     patient_lines = [line for line in text.splitlines() if line.startswith("Patient:")]
     assert patient_lines == ["Patient: Avery Walker"]
     assert "not a real person" in text
 
 
-def test_bundle_phone_is_reserved_fiction_range(bundle):
+def test_bundle_phone_is_reserved_fiction_range(bundle: Resource) -> None:
     patient = _resources(bundle, "Patient")[0]
     phones = [t["value"] for t in patient.get("telecom", []) if t["system"] == "phone"]
     assert all(re.fullmatch(r"555-01\d\d", p) for p in phones)

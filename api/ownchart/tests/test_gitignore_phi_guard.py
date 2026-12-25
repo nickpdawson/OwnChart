@@ -42,7 +42,7 @@ PUBLIC = [
 
 
 @pytest.fixture
-def ignore_repo(tmp_path, monkeypatch):
+def ignore_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # A fresh index catches over-ignoring even when a public path is tracked
     # in the real checkout. No PHI fixtures are read or copied.
     for key in tuple(os.environ):
@@ -56,7 +56,7 @@ def ignore_repo(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("path", IGNORED)
-def test_private_artifacts_are_ignored(ignore_repo, path):
+def test_private_artifacts_are_ignored(ignore_repo: Path, path: str) -> None:
     result = subprocess.run(
         ["git", "check-ignore", "--no-index", "-q", "--", path], cwd=ignore_repo
     )
@@ -64,14 +64,14 @@ def test_private_artifacts_are_ignored(ignore_repo, path):
 
 
 @pytest.mark.parametrize("path", PUBLIC)
-def test_public_paths_are_not_ignored(ignore_repo, path):
+def test_public_paths_are_not_ignored(ignore_repo: Path, path: str) -> None:
     result = subprocess.run(
         ["git", "check-ignore", "--no-index", "-q", "--", path], cwd=ignore_repo
     )
     assert result.returncode == 1, path
 
 
-def test_add_all_stages_only_public_fixtures(ignore_repo):
+def test_add_all_stages_only_public_fixtures(ignore_repo: Path) -> None:
     for path in IGNORED + PUBLIC:
         target = ignore_repo / path
         target.parent.mkdir(parents=True, exist_ok=True)

@@ -1,10 +1,11 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import TypedDict
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .core.body_limit import BodySizeLimitMiddleware
@@ -64,7 +65,9 @@ log = get_logger("ownchart.main")
 settings = get_settings()
 
 
-async def _run_startup_step(name: str, step) -> object | None:
+async def _run_startup_step(
+    name: str, step: Callable[[AsyncSession], Awaitable[object]]
+) -> object | None:
     """Run one startup step in its own session.
 
     A failure is logged and rolled back (the session closes without a
@@ -81,12 +84,12 @@ async def _run_startup_step(name: str, step) -> object | None:
         return None
 
 
-async def _seed_connectors(db) -> None:
+async def _seed_connectors(db: AsyncSession) -> None:
     count = await seed_provider_connectors(db)
     log.info("startup_seed_done", connectors_upserted=count)
 
 
-async def _recover_clinical_notes(db) -> None:
+async def _recover_clinical_notes(db: AsyncSession) -> None:
     # Recover clinical-note extractions stranded by a mid-extraction
     # redeploy (the in-process BackgroundTask is lost on restart; vision
     # jobs get worker-startup recovery, clinical notes need this).
@@ -95,22 +98,22 @@ async def _recover_clinical_notes(db) -> None:
     log.info("clinical_note_recovery_done", reenqueued=reenqueued)
 
 
-async def _seed_demo_user(db) -> None:
+async def _seed_demo_user(db: AsyncSession) -> None:
     seeded_user = await seed_demo_user_if_needed(db)
     log.info("demo_user_seeded", seeded=seeded_user)
 
 
-async def _seed_demo_data(db) -> None:
+async def _seed_demo_data(db: AsyncSession) -> None:
     seeded_data = await seed_demo_data_if_needed(db)
     log.info("demo_data_seeded", sources=seeded_data)
 
 
-async def _seed_demo_calendar(db) -> None:
+async def _seed_demo_calendar(db: AsyncSession) -> None:
     seeded_cal = await seed_demo_calendar_if_needed(db)
     log.info("demo_calendar_seeded", events=seeded_cal)
 
 
-async def _purge_demo_state(db) -> None:
+async def _purge_demo_state(db: AsyncSession) -> None:
     # Bound leakage window: drop visitor chats / saved events older than
     # 24h on every restart. Per-visitor scoping in core/demo_session.py
     # is the primary defense; this is belt-and-suspenders + DB hygiene.
@@ -118,7 +121,7 @@ async def _purge_demo_state(db) -> None:
     log.info("demo_state_purged", **purged)
 
 
-async def _provision_setup_token(db) -> None:
+async def _provision_setup_token(db: AsyncSession) -> None:
     # P0-1: mint/clear the first-owner bootstrap setup token. Runs AFTER
     # any demo seed so a seeded demo user correctly closes the bootstrap
     # window. On a genuinely fresh self-host DB (zero users) this logs a
@@ -206,7 +209,9 @@ def _demo_write_allowed(path: str) -> bool:
     )
 
 
-async def _demo_readonly_middleware(request: Request, call_next):
+async def _demo_readonly_middleware(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
     if not settings.demo_mode:
         return await call_next(request)
     if request.method not in _DEMO_BLOCKED_METHODS:
@@ -286,7 +291,9 @@ app.add_middleware(BodySizeLimitMiddleware)
 # per-route Cache-Control intact (there are no public-cacheable /api routes
 # today — the FileResponse endpoints serve PHI and want no-store too).
 @app.middleware("http")
-async def _api_security_headers(request: Request, call_next):
+async def _api_security_headers(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
     response = await call_next(request)
     if request.url.path.startswith("/api"):
         response.headers.setdefault("X-Content-Type-Options", "nosniff")

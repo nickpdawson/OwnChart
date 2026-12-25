@@ -16,13 +16,18 @@ import copy
 import json
 import uuid
 from collections import Counter
+from collections.abc import Awaitable, Callable, Iterable
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ownchart.core import demo_data_seed
 from ownchart.core.demo_data_seed import _extract_facts_from_bundle
+from ownchart.ingest import storage
 from ownchart.models.evidence_anchor import EvidenceAnchor
 from ownchart.models.extracted_fact import ExtractedFact
 from ownchart.models.source_document import SourceDocument
@@ -34,17 +39,19 @@ from ownchart.routes.connectors import (
 
 BUNDLE_PATH = Path(__file__).resolve().parents[3] / "infra" / "demo_data" / "sample_patient.json"
 
+Resource = dict[str, Any]
+
 
 class FakeSession:
     """Records `add`; `flush` assigns ids the way the DB default would."""
 
-    def __init__(self, execute_results=()):
-        self.added: list = []
+    def __init__(self, execute_results: Iterable[_Result] = ()) -> None:
+        self.added: list[Any] = []
         self.commits = 0
         self.closed = False
         self._execute_results = list(execute_results)
 
-    def add(self, obj) -> None:
+    def add(self, obj: Any) -> None:
         self.added.append(obj)
 
     async def flush(self) -> None:
@@ -55,37 +62,38 @@ class FakeSession:
     async def commit(self) -> None:
         self.commits += 1
 
-    async def execute(self, _stmt):
+    async def execute(self, _stmt: object) -> _Result:
         return self._execute_results.pop(0)
 
-    def of(self, cls) -> list:
+    def of(self, cls: type[Any]) -> list[Any]:
         return [o for o in self.added if isinstance(o, cls)]
 
 
 class _Result:
-    def __init__(self, value):
+    def __init__(self, value: object) -> None:
         self._value = value
 
-    def scalar_one_or_none(self):
+    def scalar_one_or_none(self) -> object:
         return self._value
 
-    def scalar_one(self):
+    def scalar_one(self) -> object:
         return self._value
 
 
-def _load_bundle() -> dict:
-    return json.loads(BUNDLE_PATH.read_text(encoding="utf-8"))
+def _load_bundle() -> Resource:
+    data: Resource = json.loads(BUNDLE_PATH.read_text(encoding="utf-8"))
+    return data
 
 
 def _src(record_id: uuid.UUID) -> SourceDocument:
     return SourceDocument(id=uuid.uuid4(), person_record_id=record_id, source_type="fhir_bundle")
 
 
-def _resources(bundle: dict) -> list[dict]:
+def _resources(bundle: Resource) -> list[Resource]:
     return [e["resource"] for e in bundle["entry"]]
 
 
-def _expected_fact_resources(bundle: dict) -> list[dict]:
+def _expected_fact_resources(bundle: Resource) -> list[Resource]:
     return [r for r in _resources(bundle) if r["resourceType"] in _FHIR_TO_CLAIM]
 
 
@@ -93,12 +101,12 @@ def _expected_fact_resources(bundle: dict) -> list[dict]:
 # _extract_facts_from_bundle over the real bundle
 
 
-async def test_real_bundle_extracts_every_clinical_resource():
+async def test_real_bundle_extracts_every_clinical_resource() -> None:
     bundle = _load_bundle()
     record_id = uuid.uuid4()
     db = FakeSession()
 
-    count = await _extract_facts_from_bundle(db, _src(record_id), bundle)
+    count = await _extract_facts_from_bundle(cast(AsyncSession, db), _src(record_id), bundle)
 
     expected = _expected_fact_resources(bundle)
     facts = db.of(ExtractedFact)
@@ -123,14 +131,14 @@ async def test_real_bundle_extracts_every_clinical_resource():
     assert all(f.date_provenance == "explicit" for f in imm_facts)
 
 
-async def test_real_bundle_stamps_record_and_provenance_like_live_sync():
+async def test_real_bundle_stamps_record_and_provenance_like_live_sync() -> None:
     bundle = _load_bundle()
     record_id = uuid.uuid4()
     db = FakeSession()
 
-    await _extract_facts_from_bundle(db, _src(record_id), bundle)
+    await _extract_facts_from_bundle(cast(AsyncSession, db), _src(record_id), bundle)
 
-    snap: dict[str, list[dict]] = {}
+    snap: dict[str, list[Resource]] = {}
     for res in _resources(bundle):
         snap.setdefault(res["resourceType"], []).append(res)
     encounter_dates = _build_encounter_date_index(snap)
@@ -150,7 +158,7 @@ async def test_real_bundle_stamps_record_and_provenance_like_live_sync():
     assert provs == {"explicit": 67, None: 1}
 
 
-async def test_encounter_fallback_and_condition_lifecycle_match_live_sync():
+async def test_encounter_fallback_and_condition_lifecycle_match_live_sync() -> None:
     """The real bundle has no undated resources or non-active Conditions,
     so add synthetic ones that hit each branch of the live sync loop."""
     bundle = _load_bundle()
@@ -188,7 +196,7 @@ async def test_encounter_fallback_and_condition_lifecycle_match_live_sync():
     bundle["entry"].extend({"resource": r} for r in extra)
     db = FakeSession()
 
-    count = await _extract_facts_from_bundle(db, _src(uuid.uuid4()), bundle)
+    count = await _extract_facts_from_bundle(cast(AsyncSession, db), _src(uuid.uuid4()), bundle)
 
     assert count == 68 + 3  # refuted Condition is skipped
     anchors = {a.id: a.section_path for a in db.of(EvidenceAnchor)}
@@ -208,9 +216,12 @@ async def test_encounter_fallback_and_condition_lifecycle_match_live_sync():
     assert real_conditions and all(f.historical_status is None for f in real_conditions)
 
 
-async def test_empty_bundle_creates_nothing():
+async def test_empty_bundle_creates_nothing() -> None:
     db = FakeSession()
-    assert await _extract_facts_from_bundle(db, _src(uuid.uuid4()), {"entry": []}) == 0
+    count = await _extract_facts_from_bundle(
+        cast(AsyncSession, db), _src(uuid.uuid4()), {"entry": []}
+    )
+    assert count == 0
     assert db.added == []
 
 
@@ -218,7 +229,9 @@ async def test_empty_bundle_creates_nothing():
 # seed_demo_data_if_needed on a fresh DB
 
 
-async def test_fresh_db_seed_stamps_demo_record(monkeypatch, tmp_path):
+async def test_fresh_db_seed_stamps_demo_record(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     bundle_file = tmp_path / "sample_patient.json"
     bundle_file.write_bytes(BUNDLE_PATH.read_bytes())
     monkeypatch.setenv("OWNCHART_DEMO_BUNDLE_PATH", str(bundle_file))
@@ -228,17 +241,17 @@ async def test_fresh_db_seed_stamps_demo_record(monkeypatch, tmp_path):
         lambda: SimpleNamespace(demo_mode=True, demo_user_email="demo@ownchart.me"),
     )
 
-    async def _write_blob(_stream, suffix):
+    async def _write_blob(_stream: object, suffix: str) -> SimpleNamespace:
         return SimpleNamespace(
             storage_uri=str(bundle_file), sha256="0" * 64, already_existed=False, size_bytes=1,
         )
 
-    monkeypatch.setattr(demo_data_seed.storage, "write_blob", _write_blob)
+    monkeypatch.setattr(storage, "write_blob", _write_blob)
 
     record_id = uuid.uuid4()
-    ensured: list = []
+    ensured: list[object] = []
 
-    async def _ensure(_db, user):
+    async def _ensure(_db: object, user: object) -> uuid.UUID:
         ensured.append(user)
         return record_id
 
@@ -247,7 +260,7 @@ async def test_fresh_db_seed_stamps_demo_record(monkeypatch, tmp_path):
     demo_user = SimpleNamespace(id=uuid.uuid4())
     db = FakeSession(execute_results=[_Result(demo_user), _Result(0)])
 
-    assert await demo_data_seed.seed_demo_data_if_needed(db) == 1
+    assert await demo_data_seed.seed_demo_data_if_needed(cast(AsyncSession, db)) == 1
 
     assert ensured == [demo_user]
     assert db.commits == 1
@@ -259,14 +272,16 @@ async def test_fresh_db_seed_stamps_demo_record(monkeypatch, tmp_path):
     assert all(o.person_record_id == record_id for o in db.of(ExtractedFact))
 
 
-async def test_seed_skips_when_demo_user_already_has_sources(monkeypatch):
+async def test_seed_skips_when_demo_user_already_has_sources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(
         demo_data_seed,
         "get_settings",
         lambda: SimpleNamespace(demo_mode=True, demo_user_email="demo@ownchart.me"),
     )
     db = FakeSession(execute_results=[_Result(SimpleNamespace(id=uuid.uuid4())), _Result(3)])
-    assert await demo_data_seed.seed_demo_data_if_needed(db) == 0
+    assert await demo_data_seed.seed_demo_data_if_needed(cast(AsyncSession, db)) == 0
     assert db.added == [] and db.commits == 0
 
 
@@ -275,19 +290,19 @@ async def test_seed_skips_when_demo_user_already_has_sources(monkeypatch):
 
 
 class _SessionFactory:
-    def __init__(self):
+    def __init__(self) -> None:
         self.sessions: list[FakeSession] = []
 
-    def __call__(self):
+    def __call__(self) -> AbstractAsyncContextManager[FakeSession]:
         factory = self
 
         class _Ctx:
-            async def __aenter__(self_inner):
+            async def __aenter__(self_inner) -> FakeSession:
                 s = FakeSession(execute_results=[_Result(1)])
                 factory.sessions.append(s)
                 return s
 
-            async def __aexit__(self_inner, *exc):
+            async def __aexit__(self_inner, *exc: object) -> bool:
                 factory.sessions[-1].closed = True
                 return False
 
@@ -295,7 +310,7 @@ class _SessionFactory:
 
 
 @pytest.fixture
-def startup(monkeypatch):
+def startup(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     from ownchart import main
     from ownchart.core import setup_token
 
@@ -303,8 +318,10 @@ def startup(monkeypatch):
     factory = _SessionFactory()
     monkeypatch.setattr(main, "SessionLocal", factory)
 
-    def _step(name, result=None):
-        async def _fn(db):
+    def _step(
+        name: str, result: object = None
+    ) -> Callable[[FakeSession], Awaitable[object]]:
+        async def _fn(db: FakeSession) -> object:
             calls.append((name, db))
             return result
         return _fn
@@ -325,12 +342,14 @@ def startup(monkeypatch):
     return SimpleNamespace(main=main, calls=calls, factory=factory, step=_step, mp=monkeypatch)
 
 
-async def test_demo_seed_failure_does_not_skip_purge_or_setup_token(startup):
+async def test_demo_seed_failure_does_not_skip_purge_or_setup_token(
+    startup: SimpleNamespace,
+) -> None:
     main = startup.main
     startup.mp.setattr(main, "settings", SimpleNamespace(demo_mode=True, env="test"))
-    seed_db: list = []
+    seed_db: list[FakeSession] = []
 
-    async def _boom(db):
+    async def _boom(db: FakeSession) -> None:
         seed_db.append(db)
         db.add(object())  # half-written seed
         raise ValueError("too many values to unpack (expected 2)")
@@ -349,11 +368,11 @@ async def test_demo_seed_failure_does_not_skip_purge_or_setup_token(startup):
     assert seed_db[0].commits == 0 and seed_db[0].closed
 
 
-async def test_every_step_failing_still_provisions_setup_token(startup):
+async def test_every_step_failing_still_provisions_setup_token(startup: SimpleNamespace) -> None:
     main = startup.main
     startup.mp.setattr(main, "settings", SimpleNamespace(demo_mode=True, env="test"))
 
-    async def _boom(_db):
+    async def _boom(_db: object) -> None:
         raise RuntimeError("db down")
 
     for attr in (
@@ -370,17 +389,17 @@ async def test_every_step_failing_still_provisions_setup_token(startup):
     assert startup.calls == [("setup_token", True)]
 
 
-async def test_setup_token_failure_is_contained(startup):
+async def test_setup_token_failure_is_contained(startup: SimpleNamespace) -> None:
     main = startup.main
     startup.mp.setattr(main, "settings", SimpleNamespace(demo_mode=False, env="test"))
     from ownchart.core import setup_token
 
-    def _raise(*, has_users):
+    def _raise(*, has_users: bool) -> None:
         raise OSError("read-only data dir")
 
     startup.mp.setattr(setup_token, "provision_setup_token_if_needed", _raise)
 
-    async def _recover(_db):
+    async def _recover(_db: object) -> int:
         startup.calls.append(("recovery", None))
         return 0
 
@@ -392,11 +411,11 @@ async def test_setup_token_failure_is_contained(startup):
     assert [n for n, _ in startup.calls] == ["connectors", "recovery"]
 
 
-async def test_non_demo_mode_skips_demo_steps(startup):
+async def test_non_demo_mode_skips_demo_steps(startup: SimpleNamespace) -> None:
     main = startup.main
     startup.mp.setattr(main, "settings", SimpleNamespace(demo_mode=False, env="test"))
 
-    async def _recover(_db):
+    async def _recover(_db: object) -> int:
         startup.calls.append(("recovery", None))
         return 0
 

@@ -76,7 +76,7 @@ def final_stage() -> list[tuple[str, str]]:
     return _final_stage(_instructions(DOCKERFILE.read_text()))
 
 
-def test_final_stage_is_the_runtime_stage(final_stage):
+def test_final_stage_is_the_runtime_stage(final_stage: list[tuple[str, str]]) -> None:
     from_args = final_stage[0][1].lower().split()
     assert from_args[-2:] == ["as", "runtime"], (
         f"final stage should be `runtime`, got FROM {final_stage[0][1]}"
@@ -85,7 +85,7 @@ def test_final_stage_is_the_runtime_stage(final_stage):
     assert cmds and "server.js" in cmds[-1], "runtime stage must run the standalone server.js"
 
 
-def test_runtime_binds_all_interfaces_on_port_3000(final_stage):
+def test_runtime_binds_all_interfaces_on_port_3000(final_stage: list[tuple[str, str]]) -> None:
     env = _env(final_stage)
     # The container's own interfaces; only the published port reaches the host.
     assert env.get("HOSTNAME") == "0.0.0.0", (  # noqa: S104
@@ -95,7 +95,7 @@ def test_runtime_binds_all_interfaces_on_port_3000(final_stage):
     assert env.get("PORT") == "3000"
 
 
-def test_healthcheck_probes_loopback_on_port_3000(final_stage):
+def test_healthcheck_probes_loopback_on_port_3000(final_stage: list[tuple[str, str]]) -> None:
     checks = [args for kw, args in final_stage if kw == "HEALTHCHECK"]
     assert checks, "runtime stage must define a HEALTHCHECK"
     check = checks[-1]
@@ -110,13 +110,13 @@ def test_healthcheck_probes_loopback_on_port_3000(final_stage):
         )
 
 
-def test_runtime_runs_as_non_root(final_stage):
+def test_runtime_runs_as_non_root(final_stage: list[tuple[str, str]]) -> None:
     users = [args.split(":")[0] for kw, args in final_stage if kw == "USER"]
     assert users, "runtime stage must set USER"
     assert users[-1] not in {"root", "0"}, f"runtime stage runs as {users[-1]}"
 
 
-def test_runtime_strips_npm_npx_and_corepack(final_stage):
+def test_runtime_strips_npm_npx_and_corepack(final_stage: list[tuple[str, str]]) -> None:
     runs = " ".join(args for kw, args in final_stage if kw == "RUN")
     for path in (
         "/usr/local/lib/node_modules/npm",

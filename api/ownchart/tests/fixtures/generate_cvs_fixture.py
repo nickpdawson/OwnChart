@@ -18,7 +18,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-import fitz
+import fitz  # type: ignore[import-untyped]
 
 FIXTURE_PATH = Path(__file__).with_name("avery_walker_cvs_vaccination_history.pdf")
 
@@ -87,7 +87,7 @@ def build_pdf_bytes() -> bytes:
         "creationDate": _PDF_DATE,
         "modDate": _PDF_DATE,
     })
-    data = doc.tobytes(garbage=4, deflate=True, no_new_id=True)
+    data: bytes = doc.tobytes(garbage=4, deflate=True, no_new_id=True)
     doc.close()
     return data
 
