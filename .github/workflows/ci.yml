@@ -160,7 +160,12 @@ jobs:
 
       - name: Audit Python dependencies (pip-audit)
         working-directory: api
-        run: uvx pip-audit --strict --requirement requirements.audit.txt
+        # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9) is in PIL.ImageMath only, and no
+        # Pillow release past 13.0.0 fixes it as of 2026-12-25. OwnChart never
+        # imports PIL.ImageMath (test_pillow_imagemath_ban.py enforces that).
+        # Tracked in ownchart#110: drop this ignore once Pillow ships a fix and
+        # api/uv.lock is bumped.
+        run: uvx pip-audit --strict --requirement requirements.audit.txt --ignore-vuln CVE-2026-137940
 
       - name: Set up Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
