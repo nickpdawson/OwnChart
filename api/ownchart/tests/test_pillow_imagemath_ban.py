@@ -39,7 +39,7 @@ def _imagemath_uses(tree: ast.AST) -> list[int]:
     return lines
 
 
-def test_no_pil_imagemath_in_app_code():
+def test_no_pil_imagemath_in_app_code() -> None:
     offenders: list[str] = []
     for path in sorted(PACKAGE_ROOT.rglob("*.py")):
         if TESTS_DIR in path.parents:
@@ -52,7 +52,7 @@ def test_no_pil_imagemath_in_app_code():
     )
 
 
-def test_detector_flags_imagemath():
+def test_detector_flags_imagemath() -> None:
     samples = [
         "from PIL import ImageMath",
         "import PIL.ImageMath",
