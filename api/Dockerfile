@@ -37,7 +37,7 @@ COPY alembic ./alembic
 RUN uv sync --frozen --no-dev
 
 # --- runtime stage -----------------------------------------------------------
-FROM python:3.12.16-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS runtime
+FROM python:3.12.16-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2 AS runtime
 
 # Tesseract + poppler are intentionally NOT installed here.
 # The worker image (later) will install them; the API stays lean.
